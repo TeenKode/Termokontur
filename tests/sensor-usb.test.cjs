@@ -103,3 +103,69 @@ test('factory seed changes only reserved partition and contains CRC-protected JS
  assert.equal(head.getUint32(0x12008,true),(crc^0xffffffff)>>>0);
  assert.equal(bytes[0x12000],255);assert.throws(()=>factorySeedImage(out,settings),/чистый раздел/);
 });
+
+
+function serviceFactoryBytes(){
+ const bytes=factoryBytes(),view=new DataView(bytes.buffer);
+ bytes.fill(255,0x8000,0x9000);bytes.fill(255,0xf000,0x11000);
+ const partitions=[
+  ["nvs",1,2,0x9000,0x6000],["otadata",1,0,0xf000,0x2000],
+  ["phy_init",1,1,0x11000,0x1000],["factory_setup",1,0x41,0x12000,0x4000],
+  ["ota_0",0,0x10,0x20000,0x1c0000],["ota_1",0,0x11,0x1e0000,0x1c0000],
+  ["datalog",1,0x40,0x3a0000,0x60000]
+ ];
+ partitions.forEach(([name,type,subtype,offset,size],index)=>{
+  const pos=0x8000+index*32;bytes.fill(0,pos,pos+32);
+  view.setUint16(pos,0x50aa,true);bytes[pos+2]=type;bytes[pos+3]=subtype;
+  view.setUint32(pos+4,offset,true);view.setUint32(pos+8,size,true);
+  bytes.set(new TextEncoder().encode(name),pos+12);
+ });
+ return bytes;
+}
+function serviceSdk({tableHash="md5",chip="ESP32-C3",size=4096,fail=false}={}){
+ const calls=[];
+ return {calls,md5:()=>"md5",Transport:class{async disconnect(){calls.push("disconnect");}},
+ ESPLoader:class{
+  constructor(){this.chip={readMac:async()=>"01:23:45:67:89:ab"};}
+  async main(){return chip;}
+  async getFlashSize(){return size;}
+  async flashMd5sum(address,length){assert.equal(address,0x8000);assert.equal(length,0x1000);calls.push("layout");return tableHash;}
+  async writeFlash(opts){
+   calls.push("write");assert.equal(opts.eraseAll,false);
+   assert.deepEqual(opts.fileArray.map(x=>[x.address,x.data.length]),[[0x20000,256],[0xf000,0x2000]]);
+   assert.equal(opts.fileArray[0].data.charCodeAt(0),0xe9);
+   assert.ok([...opts.fileArray[1].data].every(c=>c.charCodeAt(0)===255));
+   assert.equal(opts.flashMode,"keep");assert.equal(opts.calculateMD5Hash(""),"md5");
+   if(fail)throw Error("write failed");
+   opts.reportProgress(0,256,256);opts.reportProgress(1,0x2000,0x2000);
+  }
+  async after(){calls.push("reset");}
+ }};
+}
+test("service USB flash only writes OTA0 and boot selection, never erases bound sensor data",async()=>{
+ const {flashExisting}=await module_();
+ const image=serviceFactoryBytes().buffer,metadata=await metadataFor(image);
+ const lib=serviceSdk();let progress=0;
+ assert.equal(await flashExisting({},image,metadata,{sdk:lib,expectedHardware:"0123456789ab",progress:n=>progress=n}),"0123456789ab");
+ assert.deepEqual(lib.calls,["layout","write","reset","disconnect"]);assert.equal(progress,100);
+});
+test("service USB rejects wrong board, wrong layout, corrupt bundle and failed writes",async()=>{
+ const {flashExisting}=await module_();
+ const bytes=serviceFactoryBytes(),image=bytes.buffer,metadata=await metadataFor(image);
+ for(const [options,hardware,pattern,expected] of [
+  [{}, "1123456789ab", /другая плата/, ["disconnect"]],
+  [{tableHash:"wrong"}, "0123456789ab", /Разметка/, ["layout","disconnect"]],
+  [{chip:"ESP32-S3"}, "0123456789ab", /ESP32-C3/, ["disconnect"]],
+  [{size:2048}, "0123456789ab", /Flash/, ["disconnect"]],
+  [{fail:true}, "0123456789ab", /write failed/, ["layout","write","disconnect"]]
+ ]){
+  const lib=serviceSdk(options);
+  await assert.rejects(flashExisting({},image,metadata,{sdk:lib,expectedHardware:hardware}),pattern);
+  assert.deepEqual(lib.calls,expected);
+ }
+ const lib=serviceSdk();
+ await assert.rejects(flashExisting({},image,{...metadata,sha256:"0".repeat(64)},{sdk:lib,expectedHardware:"0123456789ab"}),/Контрольная/);
+ const bad=bytes.slice();bad[0x8000+5]=0;
+ await assert.rejects(flashExisting({},bad.buffer,await metadataFor(bad.buffer),{sdk:lib,expectedHardware:"0123456789ab"}),/таблица разделов/);
+ assert.deepEqual(lib.calls,[]);
+});
