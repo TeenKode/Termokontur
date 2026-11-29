@@ -1,4 +1,5 @@
 "use strict";
+let sensorUsbUpdateBusy=false;
 let sensorDevices=[],sensorSelected=null,sensorRecords=[],sensorConfig=null,sensorLoadId=0,sensorRefreshId=0;
 const sensorPageSize=100;
 const sensorFirmwareBase="/api/sensors/firmware/bundled";
@@ -170,6 +171,7 @@ async function openSensor(id,reveal=false){
     select.value=String(d.target_firmware||"");
     $("sensor-ota-assign").disabled=!select.value;
     $("sensor-ota-cancel").disabled=!d.target_firmware;
+    $("sensor-usb-update").disabled=sensorUsbUpdateBusy||retired||!d.enabled||!d.identity_fingerprint||!d.hardware_id||!bundle||!navigator.serial||!isSecureContext;
     $("sensor-ota-state").textContent="Установлено: "+(d.firmware||"неизвестно")+" · неудачных попыток: "+d.ota_failures+". Обновление начнётся после передачи данных при достаточном заряде.";
     drawSensorChart();
     if(reveal){
@@ -268,6 +270,39 @@ onOperation($("sensor-ota-form"),"Назначаем обновление про
   if(!choice)return;
   const query=choice.startsWith("bundled:")?{bundled_version:choice.slice("bundled:".length)}:{firmware_id:choice};
   try{await api("/api/sensors/devices/"+sensorSelected+"/ota?"+new URLSearchParams(query),"PUT");await refreshSensors();await openSensor(sensorSelected);toast("Обновление назначено");}catch(e){toast(e.message,true);}
+});
+$("sensor-usb-update").addEventListener("click",async()=>{
+  if(sensorUsbUpdateBusy)return;
+  const device=sensorDevices.find(d=>d.id===sensorSelected);
+  if(!device?.enabled||!device.identity_fingerprint||!device.hardware_id||!navigator.serial||!isSecureContext)return;
+  const hardware=String(device.hardware_id).replace(/:/g,"").toLowerCase();
+  if(!confirm("Перепрошить датчик «"+device.name+"» текущей версией из комплекта панели? Настройки и журнал сохранятся. Отключите питание от аккумулятора и USB зарядки, подключите USB ESP32-C3. При необходимости удерживайте BOOT, коротко нажмите RESET и отпустите BOOT."+(device.target_firmware?" Назначенное OTA остаётся в очереди.":"")))return;
+  sensorUsbUpdateBusy=true;
+  const button=$("sensor-usb-update"),state=$("sensor-usb-update-state");
+  button.disabled=true;
+  try{
+    state.textContent="Выберите USB-порт датчика…";
+    const port=await navigator.serial.requestPort({filters:[{usbVendorId:0x303a}]});
+    const bundle=await api(sensorFirmwareBase);
+    if(!bundle?.factory)throw Error("Комплект текущей версии недоступен");
+    const response=await fetch(sensorFirmwareBase+"/"+encodeURIComponent(bundle.version)+"/esp32-c3-factory.bin",{credentials:"same-origin"});
+    if(!response.ok)throw Error("Не удалось скачать комплект прошивки");
+    const {flashExisting}=await import("./sensor-usb.mjs");
+    state.textContent="Проверяем MAC и разметку Flash. Не отключайте USB.";
+    await flashExisting(port,await response.arrayBuffer(),bundle.factory,{
+      expectedHardware:hardware,
+      progress:value=>{state.textContent="Записываем прошивку "+bundle.version+": "+value+" %. Не отключайте USB.";}
+    });
+    state.textContent="Прошивка "+bundle.version+" записана и проверена. Привязка сохранена. Версия в карточке обновится после связи датчика с сервером.";
+    toast("Прошивка записана по USB");
+  }catch(error){
+    state.textContent=error.name==="NotFoundError"?"Порт не выбран.":error.message+" При необходимости повторите через загрузчик BOOT + RESET; полное стирание не требуется.";
+    if(error.name!=="NotFoundError")toast(error.message,true);
+  }finally{
+    sensorUsbUpdateBusy=false;
+    if(sensorSelected===device.id)button.disabled=false;
+    else await openSensor(sensorSelected);
+  }
 });
 onOperation($("sensor-ota-cancel"),"Отменяем обновление прошивки…",async()=>{try{await api("/api/sensors/devices/"+sensorSelected+"/ota","PUT");await refreshSensors();await openSensor(sensorSelected);toast("Обновление отменено");}catch(e){toast(e.message,true);}});
 onOperation($("sensor-upload-form"),"Загружаем образ прошивки…",async event=>{

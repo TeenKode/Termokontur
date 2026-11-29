@@ -159,3 +159,63 @@ export async function flashFactory(port,image,metadata,{checkBoard,progress,log,
     return hardware;
   } finally {try{await transport.disconnect();}catch{}}
 }
+
+
+// In-place service flash: never write the merged factory image to a bound board.
+function binaryString(bytes) {
+  const pieces=[];
+  for(let offset=0;offset<bytes.length;offset+=8192)pieces.push(String.fromCharCode(...bytes.subarray(offset,offset+8192)));
+  return pieces.join("");
+}
+
+function validateServiceLayout(bytes) {
+  const expected=[
+    ["nvs",1,2,0x9000,0x6000],["otadata",1,0,0xf000,0x2000],
+    ["phy_init",1,1,0x11000,0x1000],["factory_setup",1,0x41,0x12000,0x4000],
+    ["ota_0",0,0x10,0x20000,0x1c0000],["ota_1",0,0x11,0x1e0000,0x1c0000],
+    ["datalog",1,0x40,0x3a0000,0x60000]
+  ];
+  const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+  for(const [index,[name,type,subtype,offset,size]] of expected.entries()){
+    const pos=0x8000+index*32;
+    const label=new TextDecoder().decode(bytes.subarray(pos+12,pos+28)).split("\0")[0];
+    if(view.getUint16(pos,true)!==0x50aa||label!==name||bytes[pos+2]!==type||bytes[pos+3]!==subtype||
+       view.getUint32(pos+4,true)!==offset||view.getUint32(pos+8,true)!==size||view.getUint32(pos+28,true)!==0)
+      throw Error("Несовместимая таблица разделов комплекта. Запись не начата.");
+  }
+  const end=view.getUint16(0x8000+expected.length*32,true);
+  if(end!==0xebeb&&end!==0xffff)throw Error("Неизвестные разделы комплекта. Запись не начата.");
+  if(!bytes.subarray(0xf000,0x11000).every(b=>b===255))
+    throw Error("Неверный начальный раздел OTA. Запись не начата.");
+}
+
+export async function flashExisting(port,image,metadata,{expectedHardware,progress=()=>{},log=()=>{},sdk=null}={}) {
+  if(!/^[a-f0-9]{12}$/.test(expectedHardware||""))throw Error("Неизвестный MAC выбранного датчика");
+  const digest=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",image)),b=>b.toString(16).padStart(2,"0")).join("");
+  if(image.byteLength!==metadata.size||digest!==metadata.sha256)throw Error("Контрольная сумма не совпадает. Запись не начата.");
+  const bytes=new Uint8Array(image);
+  validateFactoryHeader(bytes);
+  validateServiceLayout(bytes);
+  const {ESPLoader,Transport,md5}=sdk||await import("./vendor/esptool.bundle.js");
+  const transport=new Transport(port,true);
+  const loader=new ESPLoader({transport,baudrate:115200,terminal:{clean(){},write:log,writeLine:log},debugLogging:false});
+  try {
+    if(!String(await loader.main()).includes("ESP32-C3"))throw Error("Нужна ESP32-C3. Запись не начата.");
+    if(!((await loader.getFlashSize())>=4096))throw Error("Нужна Flash-память не меньше 4 МиБ. Запись не начата.");
+    const hardware=String(await loader.chip.readMac(loader)).replace(/:/g,"").toLowerCase();
+    if(hardware!==expectedHardware)throw Error("Подключена другая плата. Запись не начата.");
+    // Compare the actual on-device partition table before touching flash.
+    const table=binaryString(bytes.subarray(0x8000,0x9000));
+    if(String(await loader.flashMd5sum(0x8000,0x1000)).toLowerCase()!==String(md5(table)).toLowerCase())
+      throw Error("Разметка Flash платы отличается от комплекта. Запись не начата.");
+    // Write and verify OTA0 first, then select it via the initial OTA metadata.
+    // NVS, bootloader, partition table, factory seed, OTA1 and datalog are untouched.
+    await loader.writeFlash({fileArray:[
+      {address:0x20000,data:binaryString(bytes.subarray(0x20000))},
+      {address:0xf000,data:binaryString(bytes.subarray(0xf000,0x11000))}
+    ],flashMode:"keep",flashFreq:"keep",flashSize:"keep",eraseAll:false,compress:true,
+      reportProgress:(index,written,total)=>progress(Math.round((index===0?95:5)*written/total+(index===0?0:95))),calculateMD5Hash:md5});
+    try{await loader.after("hard_reset");}catch{log("Запись проверена; при необходимости нажмите RESET.");}
+    return hardware;
+  } finally {try{await transport.disconnect();}catch{}}
+}
