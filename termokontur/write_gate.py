@@ -76,12 +76,13 @@ def startup():
 
 
 @contextmanager
-def exclusive():
-    """Stop admitting writers before waiting for the active operations."""
+def exclusive(*, paused_update: bool = False):
+    """Drain writers during a restore or after stopping the update's services."""
     with _locked("admission.lock", fcntl.LOCK_EX):
-        if _update_paused():
+        allowed = _path("update-paused").is_file() if paused_update else not _update_paused()
+        if not allowed:
             raise Busy(BUSY_MESSAGE)
-        with _locked("writers.lock", fcntl.LOCK_EX, timeout=60):
+        with _locked("writers.lock", fcntl.LOCK_EX, timeout=5 if paused_update else 60):
             yield
 
 
@@ -91,6 +92,10 @@ def run(task):
 
 
 def pause_for_update():
-    # The native updater restarts both processes with this marker in place.
-    with exclusive():
+    # Close admission without waiting for active requests or network I/O.
+    # Native updaters through 1.5.52 also stop both services after this call.
+    # A restore keeps the admission lock throughout its snapshot and replacement.
+    with _locked("admission.lock", fcntl.LOCK_EX):
+        if _update_paused():
+            raise Busy(BUSY_MESSAGE)
         _path("update-paused").touch(mode=0o600, exist_ok=False)

@@ -1,8 +1,12 @@
 """Online backup/restore, retention and temperature alerts."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import sqlite3
 from threading import Event
+
+import pytest
 
 from termokontur import db, maintenance, max_delivery, migrations, settings, write_gate
 
@@ -80,6 +84,36 @@ def test_paused_update_allows_startup_and_refuses_writes(admin):
     finally:
         db.db_path().with_name(db.db_path().name + ".update-paused").unlink()
     assert room(admin, "101")
+
+
+def test_update_can_pause_before_a_writer_finishes_and_only_then_take_a_snapshot(admin, monkeypatch):
+    destination = maintenance.backup_dir() / ("pre-update-20260101T000000Z-" + "a" * 40 + ".sqlite3")
+    with pytest.raises(write_gate.Busy):
+        maintenance.create_update_backup(destination)
+
+    # Keep the kernel locks and shorten the wait for the deliberately held lock.
+    locked = write_gate._locked
+    monkeypatch.setattr(write_gate, "_locked", lambda name, mode, timeout=0: locked(name, mode))
+    with write_gate.activity():
+        write_gate.pause_for_update()
+        with pytest.raises(write_gate.Busy):
+            maintenance.create_update_backup(destination)
+        assert not destination.exists()
+        with pytest.raises(write_gate.Busy), write_gate.activity():
+            pytest.fail("new writer was admitted")
+        # A write that was already admitted must be part of the eventual snapshot.
+        db.create_room("Школа", "1", "222", "Кабинет", 18, 24)
+    maintenance.create_update_backup(destination)
+    with closing(sqlite3.connect(destination)) as snapshot:
+        assert snapshot.execute("SELECT name FROM rooms").fetchone() == ("222",)
+    assert destination.stat().st_mode & 0o777 == 0o600
+
+
+def test_update_pause_cannot_interrupt_a_restore(admin):
+    with write_gate.exclusive():
+        with pytest.raises(write_gate.Busy):
+            write_gate.pause_for_update()
+    assert not write_gate._update_paused()
 
 
 def test_first_upgrade_refuses_writes_until_legacy_updater_commits(admin):
@@ -221,9 +255,6 @@ def test_update_backups_visible_downloadable_and_rotated(admin):
 
 
 def test_backup_rejects_missing_primary_unique_and_foreign_keys(admin, tmp_path):
-    from contextlib import closing
-    import sqlite3
-    import pytest
     original = maintenance.backup_path(maintenance.create_backup()["name"])
     for table, ddl in (
         ("session_revocations", "CREATE TABLE session_revocations(digest TEXT, expires_at INTEGER NOT NULL)"),

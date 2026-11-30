@@ -71,10 +71,12 @@ jobs:
         with:
           ref: 8b8a754ff4f5892a579df4160876cd34db8551fe
           path: .legacy-ci
-      - name: Prepare 1.2.4 upgrade baseline
+      - name: Prepare 1.2.4 and 1.5.52 upgrade baselines
         run: |
           mkdir -p "$RUNNER_TEMP/termokontur-legacy"
           git -C .legacy-ci archive HEAD | tar -x -C "$RUNNER_TEMP/termokontur-legacy"
           rm -rf .legacy-ci
-      - name: Native Debian 13 upgrade from 1.2.4, update and rollback smoke
+          git fetch --depth=1 --no-tags origin 87a7b665614318875126294d988579bbaa9ae4c2
+          git show FETCH_HEAD:scripts/termokontur-apply-update > "$RUNNER_TEMP/termokontur-legacy/updater-1.5.52"
+      - name: Native Debian 13 upgrades, update and rollback smoke
         run: docker run --rm -v "$PWD:/src:ro" -v "$RUNNER_TEMP/termokontur-legacy:/legacy:ro" -w /src debian:trixie-slim bash tests/native-debian-smoke.sh

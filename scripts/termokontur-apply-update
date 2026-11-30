@@ -87,11 +87,11 @@ reuse_python_environment() {
   cmp -s "$APP/requirements.txt" "$STAGE/requirements.txt" || return 1
   # Keep a separate environment so staging and rollback do not edit the live one.
   cp -a --reflink=auto -- "$current" "$staged" || return 1
-  runuser -u termokontur -- "$staged/bin/python" -m pip --quiet check || return 1
+  runuser -u termokontur -- "$staged/bin/python" -m pip --no-cache-dir --quiet check || return 1
   # Check the top-level requirements too. An empty plan means every
   # requirement is already installed in the copy.
   runuser -u termokontur -- "$staged/bin/python" -m pip install \
-    --no-index --dry-run --quiet --report - -r "$STAGE/requirements.txt" |
+    --no-index --no-cache-dir --dry-run --quiet --report - -r "$STAGE/requirements.txt" |
     /usr/bin/python3 -c 'import json, sys; plan = sys.stdin.read(); sys.exit(not plan or json.loads(plan)["install"] != [])'
 }
 restore_db() {
@@ -276,7 +276,7 @@ chmod 0755 "$STAGE"
 # candidate commit and validate the image, version and manifest.
 record installing "Загружаем комплект прошивки и сверяем его с ревизией панели…" firmware
 if ! (
-  cd "$STAGE"
+  cd "$STAGE" || exit 1
   runuser -u termokontur -- env TERMOKONTUR_DB="$DATA/termokontur.sqlite3" "$STAGE/.venv/bin/python" - "$REVISION" <<'PY'
 import asyncio
 import logging
@@ -295,16 +295,23 @@ PY
   UPDATE_FAILURE_MESSAGE="Не удалось загрузить или сохранить проверенный комплект прошивки. Действующая версия сохранена. Подробности в журнале termokontur-update.service."
   exit 1
 fi
-record installing "Комплект прошивки проверен. Подготавливаем резервную копию…" backup
+record installing "Комплект прошивки проверен. Приостанавливаем запись перед резервным копированием…" backup
 
-# Quiesce both SQLite writers before taking the rollback snapshot. If any
-# later preparation fails, cleanup restarts the unchanged installation.
+# Close admission before stopping the writers. A blocked network request in a
+# service can only be drained reliably after systemd has stopped the service.
 if ! (
-  cd "$STAGE"
+  cd "$STAGE" || exit 1
   runuser -u termokontur -- env TERMOKONTUR_DB="$DATA/termokontur.sqlite3" /usr/bin/python3 \
-    -c 'from termokontur.write_gate import pause_for_update; pause_for_update()'
+    - <<'PY'
+from termokontur import write_gate
+
+try:
+    write_gate.pause_for_update()
+except (write_gate.Busy, OSError) as exc:
+    raise SystemExit(str(exc)) from None
+PY
 ); then
-  UPDATE_FAILURE_MESSAGE="Не удалось приостановить запись в базу. Проверьте, не идёт ли восстановление."
+  UPDATE_FAILURE_MESSAGE="Не удалось приостановить новые записи. Проверьте состояние обслуживания базы."
   exit 1
 fi
 WRITES_PAUSED=1
@@ -312,13 +319,27 @@ SERVICES_STOPPED=1
 systemctl stop termokontur-max.service
 systemctl stop termokontur.service
 install -o termokontur -g termokontur -m 0700 -d "$BACKUPS"
-BACKUP_FILE="$BACKUPS/pre-update-$(date -u +%Y%m%dT%H%M%SZ)-$REVISION.sqlite3"
-runuser -u termokontur -- /usr/bin/python3 - "$DATA/termokontur.sqlite3" "$BACKUP_FILE" <<'PY'
-import sqlite3, sys
-with sqlite3.connect(sys.argv[1]) as source, sqlite3.connect(sys.argv[2]) as target:
-    source.backup(target)
+backup_target="$BACKUPS/pre-update-$(date -u +%Y%m%dT%H%M%SZ)-$REVISION.sqlite3"
+if ! (
+  cd "$STAGE" || exit 1
+  runuser -u termokontur -- env TERMOKONTUR_DB="$DATA/termokontur.sqlite3" /usr/bin/python3 \
+    - "$backup_target" <<'PY'
+from pathlib import Path
+import sqlite3
+import sys
+
+from termokontur import maintenance, write_gate
+
+try:
+    maintenance.create_update_backup(Path(sys.argv[1]))
+except (write_gate.Busy, sqlite3.Error, OSError) as exc:
+    raise SystemExit(str(exc)) from None
 PY
-runuser -u termokontur -- chmod 0600 "$BACKUP_FILE"
+); then
+  UPDATE_FAILURE_MESSAGE="Не удалось подтвердить остановку записи или сохранить резервную копию. Действующая версия сохранена, подробности в журнале termokontur-update.service."
+  exit 1
+fi
+BACKUP_FILE="$backup_target"
 record installing "Резервная копия сохранена. Переключаем приложение…" switching
 
 if [[ -d "$PREV" ]]; then rm -rf -- "$PREV"; fi

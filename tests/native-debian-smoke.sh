@@ -41,6 +41,11 @@ case "$verb" in
         runuser -u termokontur -- python3 -c 'import sqlite3; c=sqlite3.connect("/var/lib/termokontur/termokontur.sqlite3"); c.execute("INSERT INTO readings(room_id,value,source,observed_at) SELECT id,23.5,\x27manual\x27,\x272026-01-01T00:00:00+00:00\x27 FROM rooms WHERE name=\x27101\x27"); c.commit()'
       fi
       stop_web
+    elif [[ "${1:-}" == "termokontur-max.service" && -s /tmp/tk-active-max.pid ]]; then
+      test -f /var/lib/termokontur/termokontur.sqlite3.update-paused
+      kill -TERM "$(cat /tmp/tk-active-max.pid)"
+      flock --exclusive --wait 5 /var/lib/termokontur/termokontur.sqlite3.writers.lock true
+      rm -f /tmp/tk-active-max.pid
     fi ;;
   restart)
     if [[ "${1:-}" == "termokontur.service" ]]; then
@@ -207,6 +212,44 @@ cmp /src/deploy/systemd/termokontur-update.service /etc/systemd/system/termokont
 cmp /src/scripts/termokontur-apply-update /usr/local/sbin/termokontur-apply-update
 curl --silent --show-error --fail -b /tmp/termokontur-ci-cookies \
   http://127.0.0.1:8092/api/rooms | grep -q 'CI Test'
+
+if [[ -f /legacy/updater-1.5.52 ]]; then
+  echo "Testing the installed 1.5.52 updater with a busy MAX worker"
+  install -o root -g root -m 0755 /legacy/updater-1.5.52 /usr/local/sbin/termokontur-apply-update
+  runuser -u termokontur -- env TERMOKONTUR_DB=/var/lib/termokontur/termokontur.sqlite3 \
+    /usr/bin/python3 - <<'PY' &
+import os
+from pathlib import Path
+import sys
+from time import sleep
+
+sys.path.insert(0, "/opt/termokontur")
+from termokontur import write_gate
+
+# Model a MAX network operation that won't release admission on its own.
+with write_gate.activity():
+    Path("/tmp/tk-active-max.pid").write_text(str(os.getpid()))
+    sleep(120)
+PY
+  max_worker="$!"
+  for i in $(seq 1 50); do
+    if [[ -s /tmp/tk-active-max.pid ]]; then break; fi
+    sleep 0.1
+  done
+  test -s /tmp/tk-active-max.pid
+  if flock --exclusive --nonblock /var/lib/termokontur/termokontur.sqlite3.writers.lock true; then
+    echo "MAX stub did not hold the writers lock" >&2
+    exit 1
+  fi
+  runuser -u termokontur -- sh -c 'umask 077; printf "%040d\n" 0 > /var/lib/termokontur/installed-revision'
+  runuser -u termokontur -- touch /var/lib/termokontur/update-request
+  TEST_HTTP_BUNDLE=1 TEST_NO_BUNDLE=1 PIP_NO_INDEX=1 /usr/local/sbin/termokontur-apply-update
+  wait "$max_worker" || true
+  grep -q '"state": "success"' /var/lib/termokontur/update-status.json
+  test ! -e /tmp/tk-active-max.pid
+  test ! -e /var/lib/termokontur/termokontur.sqlite3.update-paused
+  cmp /src/scripts/termokontur-apply-update /usr/local/sbin/termokontur-apply-update
+fi
 
 # Inject a startup failure into the staged application; rollback must bring
 # back the previous working files and SQLite data.
