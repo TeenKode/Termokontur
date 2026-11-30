@@ -1,7 +1,7 @@
 import {SensorSerial, parseSerialCommand, verifyIdentity} from "./sensor-usb.mjs";
 import {createSerialLog} from "./sensor-log.mjs";
 import {runBenchTest, manualChecks} from "./firmware-test.mjs";
-import {runDeliveryTest} from "./firmware-delivery.mjs";
+import {runDeliveryTest, summarizeDelivery} from "./firmware-delivery.mjs";
 
 const field = name => document.getElementById("debug-" + name);
 const panelVersion = field("panel-version").textContent;
@@ -18,8 +18,21 @@ const measurementErrors = {
 };
 const deliveryErrors = {
   wifi_below_battery_threshold: "Напряжение аккумулятора ниже порога Wi-Fi.",
+  wifi_modem_sleep_disable_failed: "Плата не смогла отключить Modem Sleep.",
   measurements_disabled: "Измерения отключены в настройках датчика.",
   sleep: "Плата ушла в сон до завершения отправки.",
+  reset: "Плата перезапустилась до завершения отправки.",
+};
+const deliveryErrorLabels = {
+  sensor_crc:"CRC датчика", sensor_io:"связь с датчиком",
+  sync:"синхронизация", wake:"сон или перезапуск", journal:"чтение журнала",
+};
+const batteryErrors = {
+  adc_input_unreliable:"нет стабильного сигнала на ADC",
+  adc_init_failed:"сбой запуска ADC",
+  adc_config_failed:"сбой настройки ADC",
+  adc_calibration_failed:"сбой калибровки ADC",
+  adc_read_failed:"сбой чтения ADC",
 };
 
 let serial = null;
@@ -78,6 +91,7 @@ function controls() {
   field("test-stop").disabled = !testing || testCancelled;
   field("test-report").disabled = !testReport || testing;
   field("delivery-start").disabled = commandsDisabled || !uartMode || Boolean(queuedCommand);
+  field("delivery-cycles").disabled = Boolean(delivery);
   field("delivery-stop").disabled = !delivery || delivery.signal.aborted;
   field("clear").disabled = log.textContent.length === 0;
   field("save").disabled = field("clear").disabled;
@@ -161,6 +175,8 @@ function showMeasurement(sample) {
   field("humidity").textContent = format(sample.humidity, "%");
   const voltage = sample.battery_mv >= 2000 && sample.battery_mv <= 5000 ? sample.battery_mv / 1000 : null;
   field("battery").textContent = format(voltage, "В");
+  const batteryError = voltage === null ? batteryErrors[sample.battery_error] : "";
+  if (batteryError) field("battery").textContent += " · " + batteryError;
   const attempts = Number.isInteger(sample.attempts) ? " · попыток: "+sample.attempts : "";
   if (sample.sensor_error) return (measurementErrors[sample.sensor_error] || "Датчик сообщил об ошибке измерения.") + attempts;
   return "Пробный замер · " + field("temperature").textContent + " · влажность " +
@@ -336,13 +352,17 @@ field("delivery-start").addEventListener("click", async () => {
   if (field("delivery-start").disabled) return;
   const controller = new AbortController();
   delivery = controller;
+  const cycles = Number(field("delivery-cycles").value);
   const state = field("delivery-state"), results = field("delivery-results");
+  const totals = field("delivery-summary"), seen = [];
   results.replaceChildren(); results.hidden = true;
+  totals.hidden = true;
   state.textContent = "Загружаем список датчиков…";
   controls();
   try {
     const attempts = await runDeliveryTest(serial, serialLines, {
       signal:controller.signal,
+      cycles,
       listDevices:signal => deliveryApi("/api/sensors/devices", signal),
       readRecord:async (id, seq, signal) => (await deliveryApi(
         `/api/sensors/devices/${encodeURIComponent(id)}/records?limit=1&before_seq=${seq + 1}`, signal))[0],
@@ -351,18 +371,35 @@ field("delivery-start").addEventListener("click", async () => {
         const ok = trial.stored && trial.acknowledged;
         const row = results.children[trial.index - 1] || document.createElement("li");
         const result = trial.recovered ? "Запись догружена при повторной отправке" : ok ? "Запись подтверждена сервером" :
+          trial.journalUnavailable ? "Журнал сервера недоступен" :
           trial.stored ? "Запись на сервере, плата не получила подтверждение" :
           trial.acknowledged ? "Плата получила подтверждение, запись в журнале сервера не найдена" : "Запись пока не доставлена";
-        const reason = trial.measurementError ? measurementErrors[trial.measurementError] :
-          !ok && trial.stage ? "Сбой на этапе " + trial.stage :
-          !ok && trial.error && trial.error !== "-" ? deliveryErrors[trial.error] || trial.error : "";
-        row.textContent = `№${trial.seq} · ${result}${reason ? ". " + reason : ""}`;
+        const reason = !ok && (deliveryErrors[trial.error] ||
+          (trial.stage ? "Сбой на этапе " + trial.stage : trial.error !== "-" && trial.error));
+        const retries = [
+          trial.httpRetries && "HTTPS " + trial.httpRetries,
+          trial.wifiRetries && "Wi-Fi " + trial.wifiRetries,
+          trial.measurementRetries && "замер " + trial.measurementRetries,
+        ].filter(Boolean);
+        row.textContent = [
+          "№" + trial.seq, result, reason, measurementErrors[trial.measurementError],
+          retries.length && "повторы — " + retries.join(", "),
+        ].filter(Boolean).join(" · ");
         if (!row.parentNode) results.append(row);
         results.hidden = false;
+        seen[trial.index - 1] = trial;
+        const summary = summarizeDelivery(seen);
+        const errors = Object.entries(summary.errors)
+          .map(([kind, total]) => (deliveryErrorLabels[kind] || kind) + " " + total);
+        totals.textContent = `Циклы ${summary.completed}/${cycles} · в журнале ${summary.stored} · ` +
+          `без подтверждения платы ${summary.stored - summary.immediate - summary.recovered} · ` +
+          `замеры с ошибкой ${summary.measurementErrors}. ` +
+          `Повторы — HTTPS ${summary.httpRetries}, Wi-Fi ${summary.wifiRetries ?? "недоступно"}, ` +
+          `замеры ${summary.measurementRetries}. Ошибки — ${errors.join(", ") || "0"}.`;
+        totals.hidden = false;
       },
     });
-    const immediate = attempts.filter(trial => trial.stored && trial.acknowledged).length;
-    const recovered = attempts.filter(trial => trial.recovered).length;
+    const {immediate, recovered} = summarizeDelivery(attempts);
     state.textContent = `Сразу подтверждено ${immediate} из ${attempts.length} записей.` +
       (recovered ? ` С повторной доставкой — ${immediate + recovered} из ${attempts.length}.` : "");
   } catch (error) {

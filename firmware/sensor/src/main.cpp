@@ -69,11 +69,13 @@ static constexpr char MODEL[] = "c3-sht40-v1";
 static const char *firmware_version() { return esp_app_get_description()->version; }
 static nvs_handle_t nv;
 static bool net_started = false;
-static bool debug_radio = false;
+static bool station_started = false;
 static EventGroupHandle_t events;
+static constexpr EventBits_t WIFI_HAS_IP = BIT0, WIFI_DISCONNECTED = BIT1, WIFI_STOPPED = BIT2;
 static esp_netif_t *ap_netif = nullptr, *sta_netif = nullptr;
 static int64_t deadline = 0;
 static std::string last_error;
+static std::string battery_error;
 static Config cfg{.version = 0};
 static State state;
 static sensor::StateCheckpoint state_checkpoint;
@@ -316,8 +318,13 @@ static void reset_post_client();
 static void stop_network() {
   reset_post_client();
   if (net_started) {
-    esp_wifi_stop();
+    if (station_started) xEventGroupClearBits(events, WIFI_STOPPED);
+    if (esp_wifi_stop() == ESP_OK && station_started) {
+      // Drain the old station's disconnect/stop events before a retry starts.
+      xEventGroupWaitBits(events, WIFI_STOPPED, pdTRUE, pdFALSE, pdMS_TO_TICKS(100));
+    }
     esp_wifi_deinit();
+    station_started = false;
     net_started = false;
   }
 }
@@ -349,13 +356,22 @@ static void stop_network() {
 }
 static void wifi_event(void *, esp_event_base_t base, int32_t id, void *data) {
   if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP)
-    xEventGroupSetBits(events, 1);
-  if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+    xEventGroupSetBits(events, WIFI_HAS_IP);
+  else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
     const auto *disconnected = static_cast<const wifi_event_sta_disconnected_t *>(data);
     if (disconnected) printf("WIFI: disconnected reason=%u\n", (unsigned)disconnected->reason);
-    xEventGroupClearBits(events, 1);
-    xEventGroupSetBits(events, 2);
+    xEventGroupClearBits(events, WIFI_HAS_IP);
+    xEventGroupSetBits(events, WIFI_DISCONNECTED);
+  } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_STOP) {
+    xEventGroupClearBits(events, WIFI_HAS_IP);
+    xEventGroupSetBits(events, WIFI_STOPPED);
   }
+}
+static bool wifi_has_ip() {
+  return events && (xEventGroupGetBits(events) & WIFI_HAS_IP);
+}
+static bool exchange_cancelled() {
+  return charging() || !wifi_has_ip();
 }
 static bool start_wifi(bool ap = false) {
   if (charging())
@@ -375,11 +391,12 @@ static bool start_wifi(bool ap = false) {
                                nullptr);
     esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED,
                                wifi_event, nullptr);
+    esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_STOP, wifi_event, nullptr);
   }
   auto &netif = ap ? ap_netif : sta_netif;
   if (!netif)
     netif = ap ? esp_netif_create_default_wifi_ap() : esp_netif_create_default_wifi_sta();
-  xEventGroupClearBits(events, 3);
+  xEventGroupClearBits(events, WIFI_HAS_IP | WIFI_DISCONNECTED | WIFI_STOPPED);
   wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
   if (esp_wifi_init(&init) != ESP_OK)
     return false;
@@ -457,7 +474,7 @@ static void log_wifi_link() {
   if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK)
     printf("WIFI: RSSI=%d dBm channel=%u\n", (int)ap.rssi, (unsigned)ap.primary);
 }
-static bool wifi_up() {
+static bool wifi_up(int64_t connect_end) {
   if (!available()) return false;
   if (!start_wifi() || !available()) {
     last_error = "wifi_unavailable";
@@ -474,28 +491,35 @@ static bool wifi_up() {
     last_error = "wifi_unavailable";
     return false;
   }
+  station_started = true;
+  if (esp_wifi_set_ps(WIFI_PS_NONE) != ESP_OK) {
+    puts("TK WIFI result=failed reason=modem_sleep");
+    last_error = "wifi_modem_sleep_disable_failed";
+    return false;
+  }
+  puts("TK WIFI power_save=off");
   if (esp_wifi_set_max_tx_power(cfg.tx_qdbm) != ESP_OK)
     puts("WIFI: configured transmit power rejected");
-  if (debug_radio && esp_wifi_set_ps(WIFI_PS_NONE) != ESP_OK)
-    puts("WIFI: could not disable modem sleep for USB registration/debug");
-  for (int tries = 0; tries < 3 && available(); tries++) {
-    xEventGroupClearBits(events, 2);
+  for (int tries = 0; tries < 3 && available() && esp_timer_get_time() < connect_end; tries++) {
+    xEventGroupClearBits(events, WIFI_DISCONNECTED);
+    puts("TK WIFI attempt=connect");
     const auto connected = esp_wifi_connect();
     if (connected != ESP_OK)
       printf("WIFI: connect failed: %s\n", esp_err_to_name(connected));
-    const int64_t attempt = std::min<int64_t>(deadline, esp_timer_get_time() + 10000000);
+    const int64_t attempt = std::min<int64_t>(connect_end, esp_timer_get_time() + 10000000);
     while (connected == ESP_OK && available() && esp_timer_get_time() < attempt) {
       const auto bits = xEventGroupGetBits(events);
-      if (bits & 1) {
+      if (bits & WIFI_HAS_IP) {
         log_wifi_link();
         return prepare_dns();
       }
-      if (bits & 2) break;
+      if (bits & WIFI_DISCONNECTED) break;
       radio_pause(100);
     }
-    if (available()) {
-      esp_wifi_disconnect();
-      radio_pause(200);
+    if (!available()) break;
+    puts("TK WIFI result=failed reason=association");
+    if (!(xEventGroupGetBits(events) & WIFI_DISCONNECTED) && esp_wifi_disconnect() == ESP_OK) {
+      xEventGroupWaitBits(events, WIFI_DISCONNECTED, pdFALSE, pdFALSE, pdMS_TO_TICKS(200));
     }
   }
   last_error = "wifi_unavailable";
@@ -554,10 +578,22 @@ static void reset_post_client() {
   post_ca.clear();
 }
 static std::string post_once(const std::string &path, const std::string &body,
-                             bool auth, bool replay_safe, bool &retryable, std::string &failure) {
+                             bool auth, bool replay_safe, bool &retryable,
+                             bool &transport_failed, std::string &failure) {
   retryable = false;
-  if (!available()) { reset_post_client(); return ""; }
-  const sensor::network::Budget radio_window(deadline, charging);
+  transport_failed = false;
+  failure.clear();
+  const int64_t started_us = esp_timer_get_time();
+  const sensor::network::Budget request_window(
+      sensor::post_attempt_end(started_us, deadline), exchange_cancelled);
+  const auto request_timeout = [&] { return sensor::http_timeout_ms(request_window.remaining_us()); };
+  if (!request_window.remaining_us()) {
+    reset_post_client();
+    transport_failed = !wifi_has_ip();
+    retryable = transport_failed;
+    failure = transport_failed ? "wifi_unavailable" : "https_deadline_or_timeout";
+    return "";
+  }
   if (post_client && (post_server != server || post_ca != ca))
     reset_post_client();
   post_diagnostic = {};
@@ -572,7 +608,6 @@ static std::string post_once(const std::string &path, const std::string &body,
   const std::string bearer = "Bearer " + token;
   // Never carry authorization from a previous authenticated request.
   if (esp_http_client_set_url(h, url.c_str()) != ESP_OK ||
-      esp_http_client_set_timeout_ms(h, timeout_ms()) != ESP_OK ||
       esp_http_client_set_method(h, HTTP_METHOD_POST) != ESP_OK ||
       esp_http_client_set_header(h, "Content-Type", "application/json") != ESP_OK ||
       esp_http_client_set_header(h, "Authorization", auth ? bearer.c_str() : "") != ESP_OK) {
@@ -584,24 +619,21 @@ static std::string post_once(const std::string &path, const std::string &body,
   if (path == "/api/sensors/bootstrap")
     printf("TLS: clock epoch=%lld; trust=%s (%u bytes)\n", (long long)time(nullptr),
            ca.empty() ? "public CA bundle" : "provisioned CA", (unsigned)ca.size());
-  const int64_t started_us = esp_timer_get_time();
-  printf("HTTPS: opening %s, timeout=%d ms\n", path.c_str(), timeout_ms());
-  if (!available() || esp_http_client_set_timeout_ms(h, timeout_ms()) != ESP_OK) {
-    reset_post_client();
-    failure = "https_deadline_or_timeout";
-    return "";
-  }
-  esp_err_t err = esp_http_client_open(h, body.size());
+  printf("HTTPS: opening %s, timeout=%d ms\n", path.c_str(), request_timeout());
+  const auto err = request_window.remaining_us() &&
+      esp_http_client_set_timeout_ms(h, request_timeout()) == ESP_OK
+      ? esp_http_client_open(h, body.size()) : ESP_ERR_TIMEOUT;
   printf("HTTPS: open %s: %s in %lld ms\n", path.c_str(), esp_err_to_name(err),
          (long long)((esp_timer_get_time() - started_us) / 1000));
   int status = -1;
-  bool complete = false;
+  bool body_attempted = false;
   const char *stage = "open";
   if (err == ESP_OK) {
     stage = "request_body";
     size_t sent = 0;
-    while (sent < body.size() && available()) {
-      if (esp_http_client_set_timeout_ms(h, timeout_ms()) != ESP_OK) break;
+    while (sent < body.size() && request_window.remaining_us()) {
+      if (esp_http_client_set_timeout_ms(h, request_timeout()) != ESP_OK) break;
+      body_attempted = true;
       int n = esp_http_client_write(h, body.data() + sent,
                                     std::min((size_t)2048, body.size() - sent));
       if (n <= 0)
@@ -609,17 +641,17 @@ static std::string post_once(const std::string &path, const std::string &body,
       sent += n;
     }
     int64_t headers = -1;
-    if (sent == body.size() && available()) {
+    if (sent == body.size() && request_window.remaining_us()) {
       stage = "response_headers";
-      if (esp_http_client_set_timeout_ms(h, timeout_ms()) == ESP_OK)
+      if (esp_http_client_set_timeout_ms(h, request_timeout()) == ESP_OK)
         headers = esp_http_client_fetch_headers(h);
     }
     if (headers >= 0) status = esp_http_client_get_status_code(h);
     if (headers >= 0 && status == 200) {
       stage = "response_body";
       char b[1024];
-      while (available()) {
-        if (esp_http_client_set_timeout_ms(h, timeout_ms()) != ESP_OK) break;
+      while (request_window.remaining_us()) {
+        if (esp_http_client_set_timeout_ms(h, request_timeout()) != ESP_OK) break;
         int n = esp_http_client_read(h, b, sizeof b);
         if (n < 0) {
           result.clear();
@@ -639,10 +671,10 @@ static std::string post_once(const std::string &path, const std::string &body,
     }
   }
   // Never reuse a partially consumed response or a failed connection.
-  complete = status == 200 && esp_http_client_is_complete_data_received(h);
+  const bool complete = status == 200 && esp_http_client_is_complete_data_received(h);
   if (!complete) result.clear();
   const int verify_flags = post_diagnostic.verify_flags;
-  const bool within_budget = available();
+  const bool within_budget = request_window.remaining_us() > 0;
   if (!sensor::http_accept_response(status, complete, !result.empty(),
                                      within_budget, verify_flags != 0)) {
     result.clear();
@@ -650,7 +682,8 @@ static std::string post_once(const std::string &path, const std::string &body,
   }
   if (auth && status == 401 && within_budget && !verify_flags) { token.clear(); save_provision(); }
   if (result.empty()) {
-    retryable = sensor::http_retryable(status, err != ESP_OK, replay_safe, verify_flags != 0);
+    transport_failed = status <= 0;
+    retryable = sensor::http_retryable(status, !body_attempted, replay_safe, verify_flags != 0);
     if (verify_flags) {
       failure = "tls_certificate_failed";
     } else if (status > 0 && status != 200) {
@@ -659,7 +692,8 @@ static std::string post_once(const std::string &path, const std::string &body,
     } else {
       printf("HTTPS: %s failed at %s (open=%s, HTTP %d)\n", path.c_str(), stage,
              esp_err_to_name(err), status);
-      failure = err == ESP_OK ? "https_response_failed" : "https_sync_failed";
+      failure = !wifi_has_ip() ? "wifi_unavailable" :
+          err == ESP_OK ? "https_response_failed" : "https_sync_failed";
     }
   }
   return result;
@@ -672,28 +706,29 @@ static std::string post(const std::string &path, const std::string &body,
       (path.rfind("/api/sensors/devices/", 0) == 0 &&
        path.size() >= 5 && path.compare(path.size()-5, 5, "/sync") == 0);
   std::string failure;
+  bool transport_failed = false;
   for (unsigned attempt = 1; attempt <= 3 && available(); ++attempt) {
+    const auto now = esp_timer_get_time();
+    const int64_t remaining = deadline - now;
+    if (sensor::reconnect_before_post(wifi_has_ip(), attempt, transport_failed, remaining)) {
+      // Leave part of the same radio budget for the actual HTTPS request.
+      if (remaining < 3000000) break;
+      stop_network();
+      if (!wifi_up(std::min<int64_t>(deadline - 1500000, now + 6000000))) return "";
+    }
+    if (attempt > 1)
+      printf("HTTPS: retry %u/3 for %s, remaining=%lld ms\n", attempt, path.c_str(),
+             (long long)((deadline - esp_timer_get_time()) / 1000));
     bool retryable = false;
-    auto response = post_once(path, body, auth, replay_safe, retryable, failure);
+    auto response = post_once(path, body, auth, replay_safe, retryable, transport_failed, failure);
     if (!response.empty()) return response;
     if (!retryable || attempt == 3) break;
-    const int64_t remaining = deadline - esp_timer_get_time();
-    if (remaining < 2000000 || charging()) break;
-    printf("HTTPS: retry %u/3 for %s, remaining=%lld ms\n", attempt+1,
-           path.c_str(), (long long)(remaining/1000));
+    if (deadline - esp_timer_get_time() < 2000000 || charging()) break;
     radio_pause(sensor::http_retry_pause_ms(attempt, esp_random()));
-    if (!available()) break;
-    // Reconnect after losing the IP or after repeated connection failure,
-    // without resetting the shared radio deadline or the journal cursor.
-    if (!(xEventGroupGetBits(events) & 1) ||
-        (attempt == 2 && deadline - esp_timer_get_time() >= 10000000)) {
-      stop_network();
-      if (!wifi_up()) return "";
-    }
   }
   // A transient HTTP failure belongs in the serial log, not in the status
   // sent to the panel after a successful retry. Keep unrelated device errors.
-  if (!failure.empty()) last_error = failure;
+  last_error = failure.empty() ? "https_deadline_or_timeout" : failure;
   return "";
 }
 static bool unique_json_keys(const cJSON *node);
@@ -787,7 +822,7 @@ static bool sync_time() {
   return true;
 }
 static uint16_t battery_mv() {
-  return sensor::measure_battery_mv(cfg.adc_scale_ppm, last_error);
+  return sensor::measure_battery_mv(cfg.adc_scale_ppm, battery_error);
 }
 static bool sensor_read(Record &r, unsigned *attempts = nullptr) {
   return sensor::read_sensor_retry(sensor_type.c_str(), r, [] { return charging(); }, attempts);
@@ -1013,7 +1048,7 @@ static bool ota(cJSON *meta, uint16_t mv) {
     last_error = "ota_deferred";
     return true;
   }
-  const sensor::network::Budget radio_window(deadline, charging);
+  const sensor::network::Budget radio_window(deadline, exchange_cancelled);
   ++attempt.ota_failures;
   bool recorded = false, checkpoint_failed = false;
   const auto record_attempt = [&] {
@@ -1190,7 +1225,7 @@ static bool sync(sensor::Journal &journal, uint16_t mv, bool time_prepared,
                  SyncProgress &progress) {
   // Reuse the trusted server time and Wi-Fi connection if already obtained.
   if (!time_prepared) {
-    if (!wifi_up())
+    if (!wifi_up(deadline))
       return false;
     if (!sync_time())
       return false;
@@ -1448,6 +1483,7 @@ static void serial_test_measurement(cJSON *out, bool setup_mode) {
   add_measurement(out, sample);
   add(out, "sensor_error", sensor_error_name(sample.error));
   num(out, "battery_mv", sample.battery);
+  add(out, "battery_error", battery_error);
   num(out, "attempts", attempts);
   if (sample.error && sensor::is_i2c(sensor_type.c_str()) && !charging())
     sensor::scan_i2c([] { return charging(); });
@@ -1648,7 +1684,6 @@ enum class ConsoleAction { none, resume, sample, sync, sleep, reboot };
 struct ConsoleSession {
   bool setup = false;
   sensor::Journal *journal = nullptr;
-  uint16_t battery = 0;
   bool wifi_allowed = false;
   int64_t until_us = 0;
   ConsoleAction action = ConsoleAction::none;
@@ -1776,6 +1811,7 @@ static void serial_command(const CommandSpec &spec, cJSON *request, cJSON *out,
     cJSON_AddBoolToObject(out, "verified_setup", session.setup);
     cJSON_AddBoolToObject(out, "provisioned", session.setup ? setup_provisioned : !ssid.empty());
     cJSON_AddBoolToObject(out, "delivery_test", !session.setup);
+    cJSON_AddBoolToObject(out, "delivery_stats", !session.setup);
     break;
   }
   case Command::status: {
@@ -1790,8 +1826,9 @@ static void serial_command(const CommandSpec &spec, cJSON *request, cJSON *out,
   }
   case Command::power: {
     std::lock_guard<std::mutex> lock(provision_mutex);
-    const auto mv = session.setup ? battery_mv() : session.battery;
+    const auto mv = battery_mv();
     num(out, "battery_mv", mv);
+    add(out, "battery_error", battery_error);
     cJSON_AddBoolToObject(out, "charging", charging());
     cJSON_AddBoolToObject(out, "usb_connected", usb_serial_jtag_is_connected());
     cJSON_AddBoolToObject(out, "battery_wifi_allowed", sensor::battery_wifi_allowed(mv, cfg.cutoff_mv, cfg.wifi_min_mv));
@@ -2058,11 +2095,11 @@ static void setup_serial_task(void *) {
   vTaskDelete(nullptr);
 }
 
-static ConsoleSession wake_serial_window(sensor::Journal &journal, uint16_t mv, bool wifi_allowed) {
+static ConsoleSession wake_serial_window(sensor::Journal &journal, bool wifi_allowed) {
   using sensor::serial::Port;
   const bool uart = sensor::serial::init_uart();
   const bool usb = usb_serial_jtag_is_connected();
-  ConsoleSession session{false, &journal, mv, wifi_allowed};
+  ConsoleSession session{false, &journal, wifi_allowed};
   if (!uart && !usb) { puts("TK COM UART0 unavailable"); return session; }
   if (usb) sensor::serial::init_usb();
   constexpr uint32_t window_ms = 350;
@@ -2388,11 +2425,10 @@ extern "C" void app_main() {
     // board can enroll, without inventing a battery reading or uploading data.
     // Externally powered enrollment needs several independent HTTPS requests.
     // Use the same extended budget as BOOT diagnostics, not battery policy.
-    debug_radio = true;
     const auto budget = sensor::radio_budget_s(cfg.wifi_budget_s, true);
     printf("FACTORY: USB registration, Wi-Fi budget=%u s\n", (unsigned)budget);
     deadline = esp_timer_get_time() + (int64_t)budget * 1000000;
-    const bool registered = wifi_up() && sync_time() && enroll();
+    const bool registered = wifi_up(deadline) && sync_time() && enroll();
     stop_network();
     if (!registered) {
       printf("FACTORY: registration not confirmed (%s); retry in 5 minutes or hold BOOT after RESET for manual setup\n", last_error.c_str());
@@ -2436,7 +2472,6 @@ extern "C" void app_main() {
       }
     }
     boot_debug = wait == BootWait::pressed;
-    debug_radio = boot_debug;
     last_error.clear();
     puts(boot_debug ? "BOOT: нажатие принято, выполняем пробную отправку."
                     : "BOOT: временная сессия активна.");
@@ -2451,9 +2486,10 @@ extern "C" void app_main() {
   if (settle_ms) vTaskDelay(pdMS_TO_TICKS(settle_ms) + 1);
   if (charging()) sleep_for(cfg.measure_s);
   uint16_t mv = battery_mv();
-  printf("TK POWER battery_mv=%u cutoff_mv=%u wifi_min_mv=%u ota_min_mv=%u charging=%d usb=%d\n",
+  printf("TK POWER battery_mv=%u cutoff_mv=%u wifi_min_mv=%u ota_min_mv=%u charging=%d usb=%d battery_error=%s\n",
          (unsigned)mv, (unsigned)cfg.cutoff_mv, (unsigned)cfg.wifi_min_mv,
-         (unsigned)cfg.ota_min_mv, charging(), usb_serial_jtag_is_connected());
+         (unsigned)cfg.ota_min_mv, charging(), usb_serial_jtag_is_connected(),
+         battery_error.empty() ? "-" : battery_error.c_str());
   // An explicitly armed BOOT test on a connected USB host is externally
   // powered; ADC readings may be floating or misleading without a battery.
   // Do not report a fabricated battery voltage or attempt OTA in this mode.
@@ -2508,7 +2544,7 @@ extern "C" void app_main() {
   }
   bool wifi_allowed = usb_without_battery || sensor::battery_wifi_allowed(mv, cfg.cutoff_mv, cfg.wifi_min_mv);
   // The first boot of a new OTA image has to complete self-test immediately.
-  const auto console = pending || boot_session_active ? ConsoleSession{} : wake_serial_window(journal, mv, wifi_allowed);
+  const auto console = pending || boot_session_active ? ConsoleSession{} : wake_serial_window(journal, wifi_allowed);
   if (charging()) sleep_for(cfg.measure_s);
   if (console.action == ConsoleAction::reboot) {
     stop_network();
@@ -2556,10 +2592,11 @@ extern "C" void app_main() {
     stop_network();
     puts("SENSOR: measurement before Wi-Fi");
   }
+  unsigned measurement_attempts = 0;
   bool measured = measurement_due && sensor::read_sensor_retry(
       sensor_type.c_str(), measurement, [session_end] {
         return !sensor::boot_work_allowed(esp_timer_get_time(), session_end, charging());
-      });
+      }, &measurement_attempts);
   const int64_t sampled_us = esp_timer_get_time();
   measurement.uptime = rt.uptime + sampled_us / 1000000;
   measurement.timestamp = time_quality ? time(nullptr) : 0;
@@ -2584,7 +2621,7 @@ extern "C" void app_main() {
   bool time_prepared = false;
   if (bootstrap_after_sample && !charging()) {
     deadline = sensor::boot_radio_end(esp_timer_get_time(), radio_budget, session_end);
-    if (wifi_up()) time_prepared = sync_time();
+    if (wifi_up(deadline)) time_prepared = sync_time();
     if (time_prepared && !measurement.quality) {
       const auto restored = sensor::sample_epoch(time(nullptr), sampled_us, esp_timer_get_time());
       if (restored) {
@@ -2636,6 +2673,7 @@ extern "C" void app_main() {
     }
     rt.pending = false;
     auto *record = measurement_json(measurement);
+    num(record, "attempts", measurement_attempts);
     printf("TK MEASURE %s\n", stringify(record).c_str());
     cJSON_Delete(record);
   } else if (measured && boot_debug) {
@@ -2740,7 +2778,6 @@ extern "C" void app_main() {
   else check_battery_for_operation(mv, true);
   wifi_allowed = usb_without_battery || sensor::battery_wifi_allowed(mv, cfg.cutoff_mv, cfg.wifi_min_mv);
   boot_debug = wait == BootWait::pressed;
-  debug_radio = boot_debug;
   requested_sample = false;
   requested_sync = false;
   first_cycle = false;
@@ -2753,11 +2790,9 @@ extern "C" void app_main() {
   // A send interval shorter than the sampling interval must wake the device
   // for its independent radio deadline, without forcing another sample.
   const auto interval = cfg.enabled && !usb_without_battery && remaining <= 0 ? 1 : cfg.measure_s;
-  const auto sleep_s = sensor::next_sleep_s(interval, cfg.enabled ? remaining : 0,
-      wifi_allowed, rt.next_send_uptime, uptime);
-  // A session may finish after a normal deadline; catch up promptly.
-  const bool overdue = boot_session_active && !rt.charging && !usb_without_battery &&
-      ((cfg.enabled && uptime >= rt.next_measure) ||
-       (wifi_allowed && uptime >= rt.next_send_uptime));
-  sleep_for(overdue ? 1 : console.repeat_delivery && !rt.charging ? std::min<uint32_t>(sleep_s, 10) : sleep_s);
+  const bool wake_for_radio = wifi_allowed && !rt.charging &&
+      (!usb_without_battery || rt.next_send_uptime > uptime);
+  sleep_for(sensor::next_sleep_s(interval, cfg.enabled ? remaining : 0,
+      wake_for_radio, rt.next_send_uptime, uptime,
+      console.repeat_delivery && !rt.charging));
 }

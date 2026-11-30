@@ -137,7 +137,10 @@ def test_release_pointer_advances_only_after_firmware_publication():
     assert 'gh release download "firmware-v$VERSION"' in workflow
     assert 'cmp "$download_dir/termokontur-firmware.zip" termokontur-firmware.zip' in workflow
     assert "needs: [firmware, browser, bundle-browser]" in workflow
-    assert 'git push origin "$GITHUB_SHA:refs/heads/stable"' in workflow
+    stable_push = workflow.index('git push origin "$GITHUB_SHA:refs/heads/stable"')
+    assert workflow.index("Publish the same archive over Git") < stable_push
+    assert workflow.index('cmp "$download_dir/termokontur-firmware.zip" termokontur-firmware.zip') < stable_push
+    assert workflow.index("cmp /tmp/published-firmware.zip termokontur-firmware.zip") < stable_push
     updater = (root / "scripts/termokontur-apply-update").read_text()
     assert "--branch stable" in updater
     assert updater.index("sensor_firmware._store_release(data)") < updater.rindex("systemctl stop termokontur.service")

@@ -211,7 +211,7 @@ html[data-theme] dialog{border-color:var(--tk-line);border-radius:12px}
 .firmware-test-result[data-status="fail"] strong{color:var(--tk-hot)}
 .firmware-test-result[data-status="warn"] strong{color:var(--tk-accent)}
 .firmware-test-result[data-status="skipped"] strong{color:var(--tk-muted)}
-#debug-delivery-results{padding-left:22px;overflow-wrap:anywhere;font-size:13px}
+#debug-delivery-results{padding-left:22px;max-height:22rem;overflow:auto;overflow-wrap:anywhere;font-size:13px}
 #debug-delivery-results li{padding:7px 0;border-bottom:1px solid var(--tk-line)}
 @media(min-width:1100px){
   .debug-workspace{grid-template-columns:minmax(0,1fr) minmax(0,1.15fr);grid-template-areas:"diagnostics console" "acceptance console";grid-template-rows:auto 1fr}

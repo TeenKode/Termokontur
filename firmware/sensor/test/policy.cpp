@@ -1,4 +1,5 @@
 #include "policy.hpp"
+#include "battery.hpp"
 #include "boot_debug.hpp"
 #include "serial_console.hpp"
 #include <cassert>
@@ -342,7 +343,42 @@ int main() {
   assert(!sensor::battery_wifi_allowed(5001, 3000, 0));
   assert(sensor::next_sleep_s(1800, 1500, true, 1010, 1000) == 10);
   assert(sensor::next_sleep_s(1800, 1500, false, 1010, 1000) == 1500);
-  assert(sensor::next_sleep_s(1, 0, true, 1000, 1000) == 1);
+  assert(sensor::next_sleep_s(1800, 0, true, 1000, 1000) == 1);
+  // An accelerated UART wake may shorten sleep, without moving either
+  // normal deadline. The scheduled send catches up when it becomes due.
+  for (const unsigned cycles : {3, 10, 30}) {
+    uint64_t now = 100;
+    auto schedule = planned;
+    for (unsigned cycle = 1; cycle <= cycles; ++cycle) {
+      const bool due = sensor::radio_due(now, schedule.next);
+      schedule = sensor::after_send(schedule, due, cycle % 2 == 0,
+                                    now, 86400, 86400, false);
+      assert(!due && schedule.next == planned.next && schedule.failures == planned.failures);
+      const bool repeat = cycle < cycles;
+      const auto sleep = sensor::next_sleep_s(1800, 1800 - now, true, schedule.next, now, repeat);
+      assert(sleep == (repeat ? 10 : 1800 - now));
+      now += sleep;
+    }
+    assert(now == 1800);
+  }
+  assert(sensor::next_sleep_s(1800, 1800, true, 1004, 1000, true) == 4);
+  assert(sensor::next_sleep_s(1800, 3, true, 2000, 1000, true) == 3);
+  assert(sensor::next_sleep_s(1800, 1800, false, 0, 1000) == 1800);
+  // The divider calibration is applied after trimming and rounded once.
+  sensor::BatterySamples battery;
+  battery.fill(1957);
+  assert(sensor::estimate_battery_mv(battery, 2000000) == 3914);
+  assert(sensor::estimate_battery_mv(battery, 2000300) == 3915);
+  std::fill_n(battery.begin(), 4, 0);
+  std::fill_n(battery.end() - 4, 4, 2501);
+  assert(sensor::estimate_battery_mv(battery, 2000000) == 3914);
+  battery[4] = 0;
+  assert(sensor::estimate_battery_mv(battery, 2000000) == 0);
+  battery.fill(1957);
+  std::fill_n(battery.begin(), 8, 1800);
+  assert(sensor::estimate_battery_mv(battery, 2000000) == 0);
+  battery.fill(2501);
+  assert(sensor::estimate_battery_mv(battery, 2000000) == 0);
   assert(sensor::reschedule_measurement(604900, 120, 604800, 5, true, true) == 105);
   assert(sensor::reschedule_measurement(150, 120, 50, 1000, true, true) == 1100);
   assert(sensor::reschedule_measurement(500, 120, 100, 5, false, true) == 120);
@@ -356,6 +392,13 @@ int main() {
   assert(sensor::http_timeout_ms(20000000) == 15000);
   assert(sensor::http_timeout_ms(3250000) == 3250);
   assert(sensor::http_timeout_ms(-1) == 1);
+  assert(sensor::post_attempt_end(9000000, 45000000) == 21000000);
+  assert(sensor::post_attempt_end(42000000, 45000000) == 45000000);
+  assert(sensor::reconnect_before_post(false, 1, false, 12000000));
+  assert(!sensor::reconnect_before_post(true, 2, true, 12000000));
+  assert(sensor::reconnect_before_post(true, 3, true, 8000000));
+  assert(!sensor::reconnect_before_post(true, 3, true, 7999999));
+  assert(!sensor::reconnect_before_post(true, 3, false, 12000000));
   assert(sensor::http_accept_response(200, true, true, true, false));
   assert(!sensor::http_accept_response(200, true, true, false, false));
   assert(!sensor::http_accept_response(200, true, true, true, true));
@@ -372,8 +415,11 @@ int main() {
   assert(sensor::http_retryable(-1, true, false, false));
   assert(!sensor::http_retryable(-1, false, false, false));
   assert(sensor::http_retryable(200, false, true, false));
+  assert(sensor::http_retryable(408, false, true, false));
   assert(sensor::http_retryable(503, false, true, false));
   assert(!sensor::http_retryable(401, false, true, false));
+  assert(!sensor::http_retryable(429, false, true, false));
+  assert(!sensor::http_retryable(503, false, false, false));
   assert(!sensor::http_retryable(-1, true, true, true));
   std::cout << "Policy: charging/cooling, 3996 ACK boundaries and retry "
                "budgets passed\n";

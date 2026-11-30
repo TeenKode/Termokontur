@@ -24,18 +24,42 @@ int main() {
     int io = ESP_OK;
     mock::fail_bus_init = true;
     assert(!read_sensor("sht4x", r, &io) && io == ESP_ERR_TIMEOUT);
-    assert(mock::live_bus == 0 && mock::live_dev == 0 && mock::transactions == 0);
+    assert(mock::live_bus == 0 && mock::transactions == 0);
     mock::fail_bus_init = false;
-    mock::fail_device_add = true;
-    assert(!read_sensor("sht4x", r, &io) && io == ESP_ERR_TIMEOUT);
-    assert(mock::live_bus == 0 && mock::live_dev == 0 && mock::transactions == 0);
-    mock::fail_device_add = false;
+    mock::fail_bus_install = true;
+    assert(!read_sensor("sht4x", r, &io) && io == ESP_ERR_NO_MEM);
+    assert(mock::live_bus == 0 && mock::transactions == 0);
+    mock::fail_bus_install = false;
     mock::timeout_address = 0x44;
     assert(!read_sensor("sht4x", r, &io) && io == ESP_ERR_TIMEOUT);
-    assert(mock::live_bus == 0 && mock::live_dev == 0 && mock::transactions == 0);
+    assert(mock::live_bus == 0 && mock::transactions == 0);
     mock::timeout_address = -1;
     assert(read_sensor("sht4x", r, &io) && io == ESP_OK && r.error == 0);
-    assert(mock::live_bus == 0 && mock::live_dev == 0);
+    assert(mock::live_bus == 0);
+  }
+  // Reproduce the logged failure sequence: probe timeout, bus release,
+  // a new driver at 50 kHz, then a successful command on the same address.
+  {
+    mock::clear();
+    mock::samples[0x44] = {0xbe,0xef,0x92,0xbe,0xef,0x92};
+    mock::probe_timeouts = 1;
+    Record sample{};
+    unsigned count = 0;
+    assert(read_sensor_retry("sht4x", sample, [] { return false; }, &count));
+    assert(count == 2 && sample.error == 0 && mock::live_bus == 0);
+    assert((mock::probes == std::vector<int>{0x44, 0x44}));
+    assert((mock::speeds == std::vector<uint32_t>{100000, 50000}));
+    assert(std::all_of(mock::timeouts.begin(), mock::timeouts.end(),
+                       [](unsigned ticks) { return ticks > 0 && ticks <= 50; }));
+    assert(mock::pin_pull_mode[GPIO_NUM_6] == GPIO_FLOATING);
+    assert(mock::pin_pull_mode[GPIO_NUM_7] == GPIO_FLOATING);
+    for (const auto pin : {GPIO_NUM_6, GPIO_NUM_7}) {
+      mock::clear();
+      mock::stuck_pin = pin;
+      assert(read_sensor_retry("sht4x", sample, [] { return false; }, &count));
+      assert(count == 3 && sample.error == 2 && mock::probes.empty());
+      assert(mock::live_bus == 0 && mock::pin_pull_mode[pin] == GPIO_FLOATING);
+    }
   }
   assert(!supported(nullptr) && !is_i2c(nullptr));
   {
@@ -44,7 +68,7 @@ int main() {
     assert(!recover_i2c(true, &cancel));
     I2C bus(100000, false, &cancel);
     assert(!bus.ready && !bus.probe(0x44));
-    assert(mock::live_bus == 0 && mock::live_dev == 0);
+    assert(mock::live_bus == 0);
   }
   // Cancellation during conversion must prevent any subsequent I2C read
   // or retry; DHT's two-second startup wait must also terminate promptly.
@@ -56,7 +80,7 @@ int main() {
     assert(!read_sensor_retry("sht4x", cancelled_sample,
         [] { return mock::delay_ticks >= 20; }, &count));
     assert(count == 1 && mock::transactions == 1);
-    assert(mock::live_bus == 0 && mock::live_dev == 0);
+    assert(mock::live_bus == 0);
     mock::clear();
     assert(!read_sensor_retry("dht22", cancelled_sample,
         [] { return mock::delay_ticks >= 60; }, &count));
@@ -91,12 +115,12 @@ int main() {
   assert(mock::speeds.front() == 100000 && mock::speeds.back() == 50000);
   assert(!mock::pullups.front() && mock::pullups.back());
   assert(mock::writes[mock::writes.size()-2] == std::vector<uint8_t>({0x94}));
-  assert(mock::live_bus == 0 && mock::live_dev == 0);
+  assert(mock::live_bus == 0);
   mock::stuck_pin = GPIO_NUM_7; assert(!recover_i2c(true));
   mock::stuck_pin = GPIO_NUM_6; assert(!recover_i2c(true));
   mock::stuck_pin = -1; assert(recover_i2c(true));
   scan_i2c([] { return false; });
-  assert(mock::live_bus == 0 && mock::live_dev == 0);
+  assert(mock::live_bus == 0);
   mock::clear();
   assert(read_sensor_retry("sht4x", retry, [] { return false; }, &attempts));
   assert(retry.error == 2 && attempts == 3);

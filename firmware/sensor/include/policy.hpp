@@ -67,6 +67,14 @@ inline uint32_t radio_budget_s(uint32_t configured, bool diagnostic) {
 inline int http_timeout_ms(int64_t remaining_us) {
   return static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(15000, remaining_us / 1000)));
 }
+// All stages of one POST, from DNS to response body, share this deadline.
+inline int64_t post_attempt_end(int64_t now_us, int64_t radio_end_us) {
+  return std::min<int64_t>(radio_end_us, now_us + 12000000);
+}
+inline bool reconnect_before_post(bool has_ip, unsigned attempt, bool transport_failed,
+                                  int64_t remaining_us) {
+  return !has_ip || (attempt >= 3 && transport_failed && remaining_us >= 8000000);
+}
 // A complete response arriving after the radio deadline must not be applied.
 inline bool http_accept_response(int status, bool complete, bool nonempty,
                                  bool radio_available, bool certificate_error) {
@@ -76,10 +84,12 @@ inline bool http_keep_connection(int status, bool complete, bool nonempty,
                                  bool radio_available, bool certificate_error) {
   return http_accept_response(status, complete, nonempty, radio_available, certificate_error);
 }
-inline bool http_retryable(int status, bool open_failed, bool replay_safe, bool certificate_error) {
+inline bool http_retryable(int status, bool body_not_attempted, bool replay_safe,
+                           bool certificate_error) {
   if (certificate_error) return false;
-  return (status <= 0 && (open_failed || replay_safe)) ||
-         (replay_safe && (status == 200 || status == 502 || status == 503 || status == 504));
+  return (status <= 0 && (body_not_attempted || replay_safe)) ||
+         (replay_safe && (status == 200 || status == 408 ||
+                          status == 502 || status == 503 || status == 504));
 }
 // USB diagnostics also need to confirm that the server accepts missing voltage.
 inline bool needs_bootstrap_after_sample(bool trusted_clock, bool measured,
@@ -130,11 +140,13 @@ inline uint64_t reschedule_measurement(uint64_t next, uint64_t now,
   return last + interval;
 }
 inline uint32_t next_sleep_s(uint32_t interval, int64_t measurement_remaining,
-                            bool wifi_allowed, int64_t next_send, int64_t now) {
+                            bool wifi_allowed, int64_t next_send, int64_t now,
+                            bool delivery_repeat = false) {
   uint32_t seconds = measurement_remaining > 0 ?
       static_cast<uint32_t>(std::min<int64_t>(interval, measurement_remaining)) : interval;
-  if (wifi_allowed && next_send > now)
-    seconds = static_cast<uint32_t>(std::min<int64_t>(seconds, next_send - now));
+  if (wifi_allowed)
+    seconds = static_cast<uint32_t>(std::min<int64_t>(seconds, std::max<int64_t>(1, next_send - now)));
+  if (delivery_repeat) seconds = std::min<uint32_t>(seconds, 10);
   return std::max<uint32_t>(1, seconds);
 }
 // This gate is shared by normal work, provisioning and pending OTA diagnostics.
