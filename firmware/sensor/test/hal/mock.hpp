@@ -35,12 +35,14 @@ inline std::vector<uint32_t> speeds;
 inline std::vector<bool> pullups;
 inline int stuck_pin = -1;
 inline int live_bus = 0;
+inline bool peripheral_gpio_reads_zero = false;
 inline std::map<int,int> pin_pull_mode;
 inline void clear() {
   samples.clear(); registers.clear(); writes.clear(); speeds.clear(); pullups.clear();
   pin_pull_mode.clear(); timeouts.clear(); probes.clear();
   fail_reads = 0; fail_bus_init = false; fail_bus_install = false; probe_timeouts = 0;
   timeout_address = -1; stuck_pin = -1; delay_ticks = 0; transactions = 0;
+  peripheral_gpio_reads_zero = false;
 }
 inline int copy(const std::vector<uint8_t> &data,uint8_t *out,size_t n) {
   if (data.size()<n) return -1;
@@ -97,4 +99,4 @@ inline int gpio_set_level(int,int) { return ESP_OK; }
 inline int gpio_set_direction(int,int) { return ESP_OK; }
 inline int gpio_set_pull_mode(int pin,int mode) { mock::pin_pull_mode[pin] = mode; return ESP_OK; }
 inline int gpio_reset_pin(int) { return ESP_OK; }
-inline int gpio_get_level(int pin) { return pin == mock::stuck_pin ? 0 : 1; }
+inline int gpio_get_level(int pin) { return pin == mock::stuck_pin || (mock::live_bus && mock::peripheral_gpio_reads_zero) ? 0 : 1; }
