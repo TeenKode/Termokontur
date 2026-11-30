@@ -56,7 +56,7 @@ jobs:
           node --check termokontur/static/building-accounts.js
           node --check termokontur/static/firmware-debug.mjs
           node --check termokontur/static/firmware-test.mjs
-          node --test tests/navigation-stability.test.cjs tests/theme.test.cjs tests/sensor-usb.test.cjs tests/firmware-test.test.cjs
+          node --test tests/navigation-stability.test.cjs tests/theme.test.cjs tests/sensor-usb.test.cjs tests/firmware-test.test.cjs tests/firmware-delivery.test.cjs
       - name: Test
         run: python -m pytest -q
 

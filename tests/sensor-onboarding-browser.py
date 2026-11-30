@@ -24,6 +24,11 @@ SIMULATED_USB=r'''(() => {
  async function sendTestSample(fixture,seq,bootId,repeat) {
    const record={seq,boot_id:bootId,uptime_s:seq*10,measured_at:Math.floor(Date.now()/1000),time_quality:'rtc',temperature:21.5,humidity:44.2,battery_mv:3950,interval_s:1800,error:''};
    fixture.pending.push(record);
+   window.emitSensorLog(['TK WIFI attempt=connect']);
+   if(seq===1)window.emitSensorLog(['SENSOR: sht4x attempt 1/3 failed: error=2 io_status=263',
+     'HTTPS: /api/sensors/bootstrap failed at response_headers (open=ESP_OK, HTTP -1)',
+     'HTTPS: retry 2/3 for /api/sensors/bootstrap, remaining=32000 ms']);
+   window.emitSensorLog(['TK MEASURE '+JSON.stringify({...record,attempts:seq===1?2:1})]);
    if(seq===2){
      window.emitSensorLog(['TK NET stage=tcp result=failed dns_ms=1 tcp_ms=1000 tls_ms=-1',
        'HTTPS: /api/sensors/devices/tk-fixture/sync failed at open (open=ESP_ERR_HTTP_CONNECT, HTTP 0)',
@@ -52,7 +57,7 @@ SIMULATED_USB=r'''(() => {
    if(req.cmd==='hello'){
     Object.assign(response,{protocol:1,public_key:hex(publicBytes),fingerprint:window.simWrongFingerprint?'0'.repeat(64):fp,hardware_id:'0123456789ab',sensor_type:'sht4x',firmware:window.simDebugFirmware||'0.1.5',pending_records:false,verified_setup:true});
     if(!window.simOmitProvisioned)response.provisioned=Boolean(window.savedUSB);
-    if(window.simDelivery)Object.assign(response,{hardware_id:'4423456789ab',delivery_test:true,provisioned:true});
+    if(window.simDelivery)Object.assign(response,{hardware_id:'4423456789ab',delivery_test:true,delivery_stats:true,provisioned:true});
    }
    else if(req.cmd==='delivery_test'){
      const fixture=window.simDelivery,seq=fixture.next++,bootId='00000000000000a1';
@@ -671,8 +676,19 @@ with tempfile.TemporaryDirectory(prefix='sensor-onboard-ui-') as tmp:
                     'Сразу подтверждено 2 из 3 записей. С повторной доставкой — 3 из 3.')
                 expect(page.locator('#debug-delivery-results li').nth(1)).to_contain_text('Сбой на этапе TCP')
                 expect(page.locator('#debug-delivery-results li').nth(1)).to_contain_text('Запись догружена')
+                expect(page.locator('#debug-delivery-summary')).to_contain_text('Повторы — HTTPS 1, Wi-Fi 0, замеры 1')
+                expect(page.locator('#debug-delivery-summary')).to_contain_text('TCP 1')
                 records=api.get(f"/api/sensors/devices/{bench['device_id']}/records").json()
                 assert [row['seq'] for row in records] == [3, 2, 1]
+                options=page.locator('#debug-delivery-cycles option')
+                assert options.all_text_contents() == ['3', '10', '30']
+                page.select_option('#debug-delivery-cycles', '10')
+                page.click('#debug-delivery-start')
+                expect(page.locator('#debug-delivery-state')).to_contain_text('Ждём пробуждения')
+                page.evaluate('window.emitSensorLog(["TK READY uart0=1 usb=0 window_ms=350"])')
+                expect(page.locator('#debug-delivery-summary')).to_contain_text('Циклы 10/10')
+                expect(page.locator('#debug-delivery-results li')).to_have_count(10)
+                expect(page.locator('#debug-delivery-state')).to_have_text('Сразу подтверждено 10 из 10 записей.')
                 page.click('#debug-disconnect')
                 assert page.evaluate('document.documentElement.scrollWidth <= innerWidth+1')
                 assert not errors,errors

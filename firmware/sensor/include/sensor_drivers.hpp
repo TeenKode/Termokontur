@@ -62,7 +62,7 @@ inline bool read_sensor_retry(const char *type, Record &r, Cancel cancelled,
     if (i < 3 && !cancelled()) {
       if (i2c && r.error == 2) {
         bool recovered = recover_i2c(true, &check);
-        printf("SENSOR: I2C recovery %s; SDA=%d SCL=%d; next=50kHz\n", recovered ? "OK" : "line stuck", gpio_get_level(GPIO_NUM_6), gpio_get_level(GPIO_NUM_7));
+        printf("SENSOR: I2C recovery %s; next=50kHz\n", recovered ? "OK" : "line stuck");
       }
       if (!wait_sensor_ms(50, &check)) return false;
     }

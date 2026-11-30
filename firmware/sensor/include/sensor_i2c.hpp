@@ -1,16 +1,26 @@
 #pragma once
 #include "sensor_common.hpp"
 #include "driver/gpio.h"
-#include "driver/i2c_master.h"
+#include "driver/i2c.h"
 #include "esp_rom_sys.h"
 #include <cstdio>
 #include <cstring>
 
 namespace sensor {
+constexpr auto I2C_SDA = GPIO_NUM_6, I2C_SCL = GPIO_NUM_7;
+
+inline void release_i2c_pins() {
+  for (auto pin : {I2C_SDA, I2C_SCL}) {
+    gpio_reset_pin(pin);
+    gpio_set_pull_mode(pin, GPIO_FLOATING);
+  }
+}
+
 // Release open-drain lines and clock a stuck slave out of a partial transfer.
 inline bool recover_i2c(bool pullup = false, const CancelCheck *check = nullptr) {
   if (cancelled(check)) return false;
-  constexpr auto sda = GPIO_NUM_6, scl = GPIO_NUM_7;
+  constexpr auto sda = I2C_SDA, scl = I2C_SCL;
+  struct ReleasePins { ~ReleasePins() { release_i2c_pins(); } } release;
   for (auto pin : {sda, scl}) {
     gpio_reset_pin(pin); // Restore GPIO mux after the peripheral releases it.
     gpio_set_level(pin, 1);
@@ -50,67 +60,74 @@ inline bool is_i2c(const char *type) {
          !strcmp(type,"bme280") || !strcmp(type,"bmp280");
 }
 struct I2C {
-  i2c_master_bus_handle_t bus = nullptr;
-  i2c_master_dev_handle_t dev = nullptr;
-  uint8_t address = 0;
-  uint32_t speed;
   bool ready = false;
-  int last_status = ESP_OK;
-  const CancelCheck *check;
+  esp_err_t last_status = ESP_OK;
   bool active() const { return !cancelled(check); }
   bool wait(unsigned ms) const { return wait_sensor_ms(ms, check); }
+
+  // ESP-IDF 5.3.1's esp_driver_i2c can spin on BUS_BUSY before applying
+  // its timeout. The legacy hardware driver resets the FSM and bounds
+  // the RTOS wait in i2c_master_cmd_begin(). This bus has a single owner.
   explicit I2C(uint32_t hz = 100000, bool pullup = false, const CancelCheck *cancel = nullptr)
-      : speed(hz), check(cancel) {
+      : check(cancel) {
     if (!active()) return;
-    i2c_master_bus_config_t c{};
-    c.i2c_port = I2C_NUM_0;
-    c.sda_io_num = GPIO_NUM_6; c.scl_io_num = GPIO_NUM_7;
-    c.clk_source = I2C_CLK_SRC_DEFAULT;
-    c.glitch_ignore_cnt = 7;
-    c.flags.enable_internal_pullup = pullup;
-    last_status = i2c_new_master_bus(&c, &bus);
+    pins_configured = true;
+    i2c_config_t c{};
+    c.mode = I2C_MODE_MASTER;
+    c.sda_io_num = I2C_SDA;
+    c.scl_io_num = I2C_SCL;
+    c.sda_pullup_en = pullup;
+    c.scl_pullup_en = pullup;
+    c.master.clk_speed = hz;
+    last_status = i2c_param_config(I2C_NUM_0, &c);
+    if (last_status == ESP_OK)
+      last_status = i2c_driver_install(I2C_NUM_0, I2C_MODE_MASTER, 0, 0, 0);
     ready = last_status == ESP_OK;
   }
   I2C(const I2C &) = delete;
   I2C &operator=(const I2C &) = delete;
   ~I2C() {
-    if (dev) i2c_master_bus_rm_device(dev);
-    if (bus) i2c_del_master_bus(bus);
-  }
-  bool select(uint8_t a) {
-    if (!ready || !active()) return false;
-    if (dev && address == a) return true;
-    if (dev) {
-      last_status = i2c_master_bus_rm_device(dev);
-      if (last_status != ESP_OK) return false;
-      dev = nullptr;
-    }
-    i2c_device_config_t config{};
-    config.dev_addr_length = I2C_ADDR_BIT_LEN_7;
-    config.device_address = a;
-    config.scl_speed_hz = speed;
-    last_status = i2c_master_bus_add_device(bus, &config, &dev);
-    if (last_status == ESP_OK) address = a;
-    return last_status == ESP_OK;
+    if (ready) i2c_driver_delete(I2C_NUM_0);
+    if (pins_configured) release_i2c_pins();
   }
   bool probe(uint8_t a) {
-    if (!ready || !active()) return false;
-    last_status = i2c_master_probe(bus, a, 40);
-    return last_status == ESP_OK;
+    if (!can_transfer()) return false;
+    alignas(void *) uint8_t storage[I2C_LINK_RECOMMENDED_SIZE(1)]{};
+    auto command = i2c_cmd_link_create_static(storage, sizeof storage);
+    if (!command) return transfer_result(ESP_ERR_NO_MEM);
+    auto status = i2c_master_start(command);
+    if (status == ESP_OK) status = i2c_master_write_byte(command, a << 1, true);
+    if (status == ESP_OK) status = i2c_master_stop(command);
+    if (status == ESP_OK) status = i2c_master_cmd_begin(I2C_NUM_0, command, transfer_ticks);
+    i2c_cmd_link_delete_static(command);
+    return transfer_result(status);
   }
   bool write(uint8_t a, const uint8_t *b, size_t n) {
-    if (!select(a) || !active()) return false;
-    last_status = i2c_master_transmit(dev, b, n, 150);
-    return last_status == ESP_OK;
+    return can_transfer() &&
+        transfer_result(i2c_master_write_to_device(I2C_NUM_0, a, b, n, transfer_ticks));
   }
   bool read(uint8_t a, uint8_t *b, size_t n) {
-    if (!select(a) || !active()) return false;
-    last_status = i2c_master_receive(dev, b, n, 150);
-    return last_status == ESP_OK;
+    return can_transfer() &&
+        transfer_result(i2c_master_read_from_device(I2C_NUM_0, a, b, n, transfer_ticks));
   }
   bool reg(uint8_t a, uint8_t reg, uint8_t *b, size_t n) {
-    if (!select(a) || !active()) return false;
-    last_status = i2c_master_transmit_receive(dev, &reg, 1, b, n, 150);
+    return can_transfer() &&
+        transfer_result(i2c_master_write_read_device(I2C_NUM_0, a, &reg, 1, b, n, transfer_ticks));
+  }
+
+private:
+  static constexpr auto transfer_ticks = pdMS_TO_TICKS(40) + 1;
+  const CancelCheck *check;
+  bool pins_configured = false;
+
+  bool can_transfer() {
+    if (!ready || !active() || last_status == ESP_ERR_TIMEOUT) return false;
+    if (gpio_get_level(I2C_SDA) && gpio_get_level(I2C_SCL)) return true;
+    last_status = ESP_ERR_TIMEOUT;
+    return false;
+  }
+  bool transfer_result(esp_err_t status) {
+    last_status = status == ESP_FAIL ? ESP_ERR_NOT_FOUND : status;
     return last_status == ESP_OK;
   }
 };
@@ -124,8 +141,9 @@ inline void scan_i2c(Cancel cancelled) {
   unsigned found = 0;
   for (unsigned a = 8; a <= 0x77 && !cancelled(); ++a) {
     if (bus.probe(a)) { printf("I2C scan: ACK 0x%02x\n", a); ++found; }
-    else if (bus.last_status == ESP_ERR_TIMEOUT) {
-      printf("I2C scan: timeout at 0x%02x\n", a); break;
+    else if (bus.last_status != ESP_ERR_NOT_FOUND) {
+      if (!cancelled()) printf("I2C scan: error=%d at 0x%02x\n", bus.last_status, a);
+      break;
     }
   }
   printf("I2C scan: %u address(es) found\n", found);

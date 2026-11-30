@@ -112,12 +112,20 @@
       <p id="debug-command-state" class="hint debug-message" role="status"></p>
       <div class="debug-delivery"><h3>Доставка на сервер</h3>
       <div class="heading-actions">
+        <label class="debug-interval">Циклы
+          <select id="debug-delivery-cycles">
+            <option value="3">3</option>
+            <option value="10">10</option>
+            <option value="30">30</option>
+          </select>
+        </label>
         <button type="button" id="debug-delivery-start" class="btn secondary" disabled>Проверить доставку</button>
         <button type="button" id="debug-delivery-stop" class="btn secondary" disabled>Остановить проверку доставки</button>
       </div>
-      <p class="hint">На тестовой плате с UART0. Запишет три замера в журнал подключённого датчика.</p>
+      <p class="hint">На тестовой плате с UART0. Каждый цикл добавляет замер в журнал подключённого датчика.</p>
       <p id="debug-delivery-state" role="status"></p>
-      <ol id="debug-delivery-results" hidden></ol></div>
+      <p id="debug-delivery-summary" class="hint" hidden></p>
+      <ol id="debug-delivery-results" aria-label="Результаты циклов доставки" hidden></ol></div>
     </section>
     <section class="panel firmware-debug-panel debug-acceptance" aria-labelledby="debug-test-title">
       <h2 id="debug-test-title">Приёмочный тест датчика</h2>
