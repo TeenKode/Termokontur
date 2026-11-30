@@ -120,18 +120,30 @@ def _copy_database(source: Path, dest: Path) -> None:
             reader.backup(writer, pages=128, sleep=0.1)
 
 
-def create_backup(kind: str = "manual") -> dict:
-    dest = backup_dir() / _filename(kind)
+def _publish_backup(dest: Path, *, validate: bool) -> None:
     with NamedTemporaryFile(dir=dest.parent, prefix=".backup-", delete=False) as temp:
         staged = Path(temp.name)
     try:
         _copy_database(db.db_path(), staged)
-        inspect(staged)
+        if validate:
+            inspect(staged)
         staged.replace(dest)
     finally:
         staged.unlink(missing_ok=True)
+
+
+def create_backup(kind: str = "manual") -> dict:
+    dest = backup_dir() / _filename(kind)
+    _publish_backup(dest, validate=True)
     return {"name": dest.name, "size": dest.stat().st_size,
             "created_at": datetime.fromtimestamp(dest.stat().st_mtime, timezone.utc).isoformat(timespec="seconds")}
+
+
+def create_update_backup(dest: Path) -> None:
+    with write_gate.exclusive(paused_update=True):
+        # Keep the current database image for rollback, including older schemas.
+        _publish_backup(dest, validate=False)
+
 
 def list_backups() -> list[dict]:
     result = []
