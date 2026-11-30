@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import ssl
 import struct
 import subprocess
 import tempfile
@@ -29,6 +30,7 @@ RELEASE_FILE = "termokontur-firmware.zip"
 REPOSITORY = "https://github.com/TeenKode/Termokontur"
 RELEASE_URL = f"{REPOSITORY}/releases/download/firmware-v{__version__}/{RELEASE_FILE}"
 BUNDLE_TAG = f"firmware-bundle-v{__version__}"
+BUNDLE_URL = f"https://raw.githubusercontent.com/TeenKode/Termokontur/refs/tags/{BUNDLE_TAG}/{RELEASE_FILE}"
 logger = logging.getLogger(__name__)
 
 
@@ -45,6 +47,10 @@ class FirmwareBundle:
     factory: FactoryImage
     esp32: bytes
     esp32_sha256: str
+
+
+class FirmwareDownloadError(RuntimeError):
+    """No published copy passed the download and validation checks."""
 
 
 def app_version(image: bytes) -> str:
@@ -190,11 +196,14 @@ def _store_release(data: bytes) -> None:
             temporary.unlink(missing_ok=True)
 
 
-async def _download_release() -> bytes:
+async def _download_http_bundle(url: str) -> bytes:
     import httpx
 
-    async with asyncio.timeout(18), httpx.AsyncClient(follow_redirects=True) as client:
-        async with client.stream("GET", RELEASE_URL) as response:
+    async with asyncio.timeout(18), httpx.AsyncClient(
+        follow_redirects=True, timeout=httpx.Timeout(12, connect=8),
+        verify=ssl.create_default_context(),
+    ) as client:
+        async with client.stream("GET", url) as response:
             response.raise_for_status()
             data = bytearray()
             async for chunk in response.aiter_bytes():
@@ -204,14 +213,14 @@ async def _download_release() -> bytes:
     return bytes(data)
 
 
-def _download_git_bundle() -> bytes:
-    # Use the same Git transport as the native updater if the asset CDN is unreachable.
+def _fetch_git_bundle() -> bytes:
+    # The Git route also works when archive download domains are inaccessible.
     with tempfile.TemporaryDirectory(prefix="termokontur-firmware-") as checkout:
         subprocess.run(
-            ["git", "clone", "--quiet", "--no-checkout", "--depth=1", "--single-branch",
+            ["git", "clone", "--quiet", "--no-checkout", "--depth=1", "--single-branch", "--no-tags",
              "--branch", BUNDLE_TAG, REPOSITORY + ".git", checkout],
             env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True, timeout=20,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True, timeout=90,
         )
         return subprocess.check_output(
             ["git", "-C", checkout, "show", f"HEAD:{RELEASE_FILE}"],
@@ -219,23 +228,50 @@ def _download_git_bundle() -> bytes:
         )
 
 
-async def fetch_current() -> bool:
-    """Load and validate one copy of the firmware for the installed panel."""
+async def download_release(expected_commit: str | None = None) -> bytes:
+    """Fetch a validated release bundle for the panel and, if supplied, its revision."""
     import httpx
 
+    sources = (
+        ("GitHub Release", lambda: _download_http_bundle(RELEASE_URL)),
+        ("GitHub raw tag", lambda: _download_http_bundle(BUNDLE_URL)),
+        ("Git tag", lambda: asyncio.to_thread(_fetch_git_bundle)),
+    )
+    for name, fetch in sources:
+        try:
+            data = await fetch()
+            bundle = read_release(data)
+            if expected_commit is not None and bundle.factory.source_commit != expected_commit:
+                raise ValueError("Комплект прошивки собран для другой ревизии панели")
+        except (httpx.HTTPError, subprocess.SubprocessError, OSError, ValueError, ImportError) as exc:
+            # Redirected asset URLs can contain signed query parameters.
+            if isinstance(exc, httpx.HTTPStatusError):
+                reason = f"HTTP {exc.response.status_code}"
+            elif isinstance(exc, httpx.RequestError):
+                reason = type(exc).__name__
+            else:
+                reason = str(exc) or type(exc).__name__
+            logger.warning("Cannot use firmware %s from %s: %s", __version__, name, reason)
+        else:
+            logger.info("Verified firmware %s from %s", __version__, name)
+            return data
+    raise FirmwareDownloadError("Готовый комплект прошивки не получен ни из одного источника.")
+
+
+def _download_git_bundle() -> bytes:
+    # Updaters through 1.5.51 call this name in the staged panel, then check
+    # the candidate commit themselves. Keep that upgrade path working.
+    return asyncio.run(download_release())
+
+
+async def fetch_current() -> bool:
+    """Load and cache one copy of the firmware for the installed panel."""
     if await asyncio.to_thread(current) is not None:
         return True
     try:
-        data = await _download_release()
-        read_release(data)
-    except (httpx.HTTPError, TimeoutError, OSError, ValueError, ImportError) as exc:
-        logger.warning("Cannot download firmware %s from the GitHub release: %s", __version__, exc)
-        try:
-            data = await asyncio.to_thread(_download_git_bundle)
-            read_release(data)
-        except (subprocess.SubprocessError, OSError, ValueError) as fallback_exc:
-            logger.warning("Cannot download firmware %s via Git: %s", __version__, fallback_exc)
-            return False
+        data = await download_release()
+    except FirmwareDownloadError:
+        return False
     # An administrator may have uploaded the package while the download ran.
     if await asyncio.to_thread(current) is not None:
         return True

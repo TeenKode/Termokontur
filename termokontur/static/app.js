@@ -144,6 +144,7 @@ window.addEventListener("offline",()=>{
 window.addEventListener("online",()=>{void api("/health").catch(()=>{});});
 function apiTimeout(path){
   if(path==="/api/backups/import")return 300000;
+  if(path==="/api/sensors/firmware/bundled/retry")return 150000;
   if(path.includes("/firmware/")||path.includes("/installer")||path.startsWith("/api/backups"))return 120000;
   return 30000;
 }

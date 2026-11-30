@@ -247,7 +247,8 @@ test("trend scale and label spacing",()=>{
 test("API deadlines distinguish routine calls and large imports",()=>{
   const timeout=vm.runInNewContext("("+extractFunction("apiTimeout")+")");
   assert.equal(timeout("/api/daily"),30000);
-  assert.equal(timeout("/api/sensors/firmware/bundled/retry"),120000);
+  assert.equal(timeout("/api/sensors/firmware/bundled/retry"),150000);
+  assert.equal(timeout("/api/sensors/firmware/bundled/1.5.52/esp32-c3.bin"),120000);
   assert.equal(timeout("/api/backups/import"),300000);
   assert.match(source,/AbortSignal\.timeout\(apiTimeout\(path\)\)/);
 });

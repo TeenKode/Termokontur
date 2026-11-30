@@ -286,7 +286,7 @@ def test_challenge_rate_and_invalid_curve(admin):
     assert admin.post('/api/sensors/auth/challenge',json=ident).status_code == 429
 
 
-def kit(version='0.1.4', mutate=None):
+def kit(version='0.1.4', mutate=None, *, source_commit='a'*40):
     image = bytearray(b'\xff'*0x21000)
     image[0]=0xe9
     struct.pack_into('<H',image,12,5)
@@ -310,7 +310,7 @@ def kit(version='0.1.4', mutate=None):
         struct.pack_into('<HBBII16sI',image,0x8000+32*i,0x50aa,kind,subtype,int(offset,0),int(size,0),name.encode().ljust(16,b'\0'),0)
         i += 1
     if mutate: mutate(image)
-    manifest={'version':version,'source_commit':'a'*40,'files':{'factory.bin':{'sha256':hashlib.sha256(image).hexdigest(),'size':len(image)}}}
+    manifest={'version':version,'source_commit':source_commit,'files':{'factory.bin':{'sha256':hashlib.sha256(image).hexdigest(),'size':len(image)}}}
     out=io.BytesIO()
     with zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED) as z:
         z.writestr('factory.bin',image);z.writestr('manifest.json',json.dumps(manifest))
@@ -322,17 +322,23 @@ def test_fetch_cache_and_download_current_firmware(admin, monkeypatch, tmp_path)
     stale = kit("0.8.0")
     asset = tmp_path / "firmware" / f"{__version__}.zip"
     client_class = httpx.AsyncClient
-    replies = iter([httpx.Response(404), httpx.Response(200, content=stale), httpx.Response(200, content=data)])
+    urls = [sensor_firmware.RELEASE_URL, sensor_firmware.BUNDLE_URL]
+    replies = iter(zip(urls * 2 + urls[:1], [
+        httpx.Response(404), httpx.Response(404),
+        httpx.Response(200, content=stale), httpx.Response(404),
+        httpx.Response(200, content=data),
+    ]))
 
     def respond(request):
-        assert str(request.url) == sensor_firmware.RELEASE_URL
-        return next(replies)
+        url, response = next(replies)
+        assert str(request.url) == url
+        return response
 
     def mocked_client(**kwargs):
         return client_class(transport=httpx.MockTransport(respond), **kwargs)
 
     monkeypatch.setattr(httpx, "AsyncClient", mocked_client)
-    monkeypatch.setattr(sensor_firmware, "_download_git_bundle", lambda: stale)
+    monkeypatch.setattr(sensor_firmware, "_fetch_git_bundle", lambda: stale)
     assert admin.get(BUNDLED).json() is None
     for _ in range(2):
         assert not asyncio.run(sensor_firmware.fetch_current())
@@ -350,6 +356,47 @@ def test_fetch_cache_and_download_current_firmware(admin, monkeypatch, tmp_path)
         assert downloaded.content == image
         assert f"termokontur-{target}-{__version__}.bin" in downloaded.headers["content-disposition"]
     assert admin.get(f"{BUNDLED}/0.8.0/esp32-c3.bin").status_code == 404
+
+
+def test_legacy_updater_downloads_release_over_https_without_git(monkeypatch):
+    data = kit(__version__)
+    seen = []
+
+    async def fetch(url):
+        seen.append(url)
+        return data
+
+    monkeypatch.setattr(sensor_firmware, "_download_http_bundle", fetch)
+    monkeypatch.setattr(sensor_firmware, "_fetch_git_bundle", lambda: pytest.fail("Git should not run"))
+    # This is the entry point used by the systemd updater installed by 1.5.51.
+    assert sensor_firmware._download_git_bundle() == data
+    assert seen == [sensor_firmware.RELEASE_URL]
+
+
+@pytest.mark.parametrize("primary", ["timeout", "wrong_revision", "oversize"])
+def test_update_checks_each_source_before_using_a_fallback(monkeypatch, primary):
+    revision = "b" * 40
+    archive = kit(__version__, source_commit=revision)
+    urls = []
+    client_class = httpx.AsyncClient
+
+    def respond(request):
+        url = str(request.url)
+        urls.append(url)
+        if url == sensor_firmware.RELEASE_URL:
+            if primary == "timeout":
+                raise httpx.ReadTimeout("simulated CDN timeout", request=request)
+            if primary == "wrong_revision":
+                return httpx.Response(200, content=kit(__version__))
+            return httpx.Response(200, content=bytes(sensor_firmware.MAX_RELEASE + 1))
+        assert url == sensor_firmware.BUNDLE_URL
+        return httpx.Response(200, content=archive)
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs:
+                        client_class(transport=httpx.MockTransport(respond), **kwargs))
+    monkeypatch.setattr(sensor_firmware, "_fetch_git_bundle", lambda: pytest.fail("Git should not run"))
+    assert asyncio.run(sensor_firmware.download_release(revision)) == archive
+    assert urls == [sensor_firmware.RELEASE_URL, sensor_firmware.BUNDLE_URL]
 
 
 def test_retry_downloads_exact_release_from_git_when_http_fails(admin, monkeypatch, tmp_path):
