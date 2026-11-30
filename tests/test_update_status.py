@@ -25,22 +25,24 @@ def test_history_and_duration_survive_api_reload(admin, monkeypatch, tmp_path):
         {"phase": "preparing", "message": "Проверка прав", "at": started.isoformat()},
         {"phase": "downloading", "message": "Скачивание GitHub", "at": started.isoformat()},
         {"phase": "dependencies", "message": "Установка зависимостей", "at": started.isoformat()},
+        {"phase": "firmware", "message": "Загрузка прошивки", "at": started.isoformat()},
     ]
     event = data / "update-status.json"
     event.write_text(json.dumps({
-        "state": "installing", "phase": "dependencies",
-        "message": "Зависимости", "started_at": started.isoformat(),
+        "state": "installing", "phase": "firmware",
+        "message": "Загрузка прошивки", "started_at": started.isoformat(),
         "target_revision": "b" * 40, "history": history,
     }), encoding="utf-8")
     result = admin.get("/api/update/status").json()
     assert result["state"] == "installing"
+    assert result["phase"] == "firmware"
     assert result["target_revision"] == "b" * 40
     assert result["started_at"] == started.isoformat()
     assert 90 <= result["duration_seconds"] <= 120
     assert [entry["phase"] for entry in result["history"]] == [
-        "preparing", "downloading", "dependencies",
+        "preparing", "downloading", "dependencies", "firmware",
     ]
-    assert result["history"][-1]["message"] == "Установка зависимостей"
+    assert result["history"][-1]["message"] == "Загрузка прошивки"
 
     event.write_text(json.dumps({
         "state": "success", "phase": "success", "message": "Готово",

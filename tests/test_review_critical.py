@@ -143,5 +143,6 @@ def test_release_pointer_advances_only_after_firmware_publication():
     assert workflow.index("cmp /tmp/published-firmware.zip termokontur-firmware.zip") < stable_push
     updater = (root / "scripts/termokontur-apply-update").read_text()
     assert "--branch stable" in updater
-    assert updater.index("sensor_firmware._store_release(data)") < updater.rindex("systemctl stop termokontur.service")
-    assert "bundle.factory.source_commit != sys.argv[1]" in updater
+    assert (updater.index("sensor_firmware.download_release(sys.argv[1])")
+            < updater.index("sensor_firmware._store_release(data)")
+            < updater.rindex("systemctl stop termokontur.service"))

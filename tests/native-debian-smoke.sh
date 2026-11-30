@@ -74,6 +74,16 @@ if [[ "${1:-}" == "clone" ]]; then
     fi
   done
   cp -r /src/. "$destination/"
+  # Keep both HTTPS sources deterministic even when this commit's release
+  # is already public. The smoke test controls the Git route separately.
+  cat >> "$destination/termokontur/sensor_firmware.py" <<'PY'
+
+
+async def _download_http_bundle(url):
+    if os.environ.get("TEST_HTTP_BUNDLE") == "1" and url == RELEASE_URL:
+        return Path("/tmp/tk-firmware.zip").read_bytes()
+    raise OSError("simulated firmware HTTP download failure")
+PY
   if [[ "${TEST_DOWNGRADE:-0}" == "1" ]]; then
     printf '__version__ = "0.0.1"\n' > "$destination/termokontur/__init__.py"
   fi
@@ -169,6 +179,8 @@ for broken in TEST_NO_BUNDLE TEST_WRONG_BUNDLE TEST_DOWNGRADE; do
   grep -q '"state": "failed"' /var/lib/termokontur/update-status.json
   if [[ "$broken" == "TEST_DOWNGRADE" ]]; then
     grep -q 'Понижение версии заблокировано' /var/lib/termokontur/update-status.json
+  else
+    grep -q 'Не удалось загрузить или сохранить проверенный комплект прошивки' /var/lib/termokontur/update-status.json
   fi
   test "$(cat /run/termokontur-test.pid)" = "$before_pid"
   test "$(cat /var/lib/termokontur/installed-revision)" = "$(printf '%040d' 0)"
@@ -176,13 +188,14 @@ for broken in TEST_NO_BUNDLE TEST_WRONG_BUNDLE TEST_DOWNGRADE; do
 done
 
 echo "Begin native updater smoke assertions"
-# Force a change to exercise the actual stage/swap path of the updater.
+# Exercise the stage/swap path with the public release ZIP and Git unavailable.
 runuser -u termokontur -- sh -c 'umask 077; printf "%040d\n" 0 > /var/lib/termokontur/installed-revision'
 runuser -u termokontur -- touch /var/lib/termokontur/update-request
-PIP_NO_INDEX=1 /usr/local/sbin/termokontur-apply-update
+TEST_HTTP_BUNDLE=1 TEST_NO_BUNDLE=1 PIP_NO_INDEX=1 /usr/local/sbin/termokontur-apply-update
 echo "Updater returned; validating post-update state"
 cat /var/lib/termokontur/update-status.json
 grep -q '"state": "success"' /var/lib/termokontur/update-status.json
+grep -q '"phase": "firmware"' /var/lib/termokontur/update-status.json
 cmp /tmp/tk-firmware.zip "/var/lib/termokontur/firmware/$release_version.zip"
 grep -q 'Готовое Python-окружение проверено и скопировано' /var/lib/termokontur/update-status.json
 echo "Checking previous application backup"

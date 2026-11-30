@@ -6,7 +6,8 @@ let updateRequesting=false, updatePolling=false, updateStartedHere=false;
 let updateSupported=false,updateActionRevision=0;
 const updatePhases=[
   ["preparing","Подготовка"],["downloading","Загрузка исходного кода"],
-  ["dependencies","Установка зависимостей"],["backup","Резервная копия"],
+  ["dependencies","Установка зависимостей"],["firmware","Загрузка прошивки"],
+  ["backup","Резервная копия"],
   ["switching","Переключение версии"],["verifying","Проверка запуска"],
   ["finishing","Завершение"]
 ];

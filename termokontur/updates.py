@@ -22,6 +22,10 @@ GITHUB_VERSION = "https://raw.githubusercontent.com/TeenKode/Termokontur/{sha}/t
 SHA_RE = re.compile(r"^[a-f0-9]{40}$")
 STALLED_SECONDS = 2100
 QUEUED_STALLED_SECONDS = 180
+UPDATE_PHASES = (
+    "preparing", "downloading", "dependencies", "firmware", "backup",
+    "switching", "verifying", "finishing", "success", "failed",
+)
 
 
 def directory() -> Path:
@@ -72,8 +76,7 @@ def status() -> dict:
             result["state"] = event["state"]
             result["message"] = str(event.get("message", ""))[:300]
             phase = event.get("phase")
-            if phase in ("preparing", "downloading", "dependencies", "backup",
-                         "switching", "verifying", "finishing", "success", "failed"):
+            if phase in UPDATE_PHASES:
                 result["phase"] = phase
             result["updated_at"] = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()
             started = event.get("started_at")
@@ -99,10 +102,7 @@ def status() -> dict:
                      "at": str(item.get("at", ""))[:40]}
                     for item in history[-12:]
                     if isinstance(item, dict)
-                    and item.get("phase") in (
-                        "preparing", "downloading", "dependencies", "backup",
-                        "switching", "verifying", "finishing", "success", "failed"
-                    )
+                    and item.get("phase") in UPDATE_PHASES
                 ]
             target = event.get("target_revision")
             if isinstance(target, str) and SHA_RE.fullmatch(target):
