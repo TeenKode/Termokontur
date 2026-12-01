@@ -71,6 +71,14 @@ struct I2C {
   explicit I2C(uint32_t hz = 100000, bool pullup = false, const CancelCheck *cancel = nullptr)
       : check(cancel) {
     if (!active()) return;
+    // Sample the physical bus with GPIO inputs enabled, before the legacy
+    // peripheral claims the pins. gpio_get_level is not a reliable idle
+    // check when the GPIO input path is disabled by a peripheral mux.
+    if (!recover_i2c(pullup, check)) {
+      last_status = ESP_ERR_TIMEOUT;
+      puts("I2C: pre-init bus recovery failed");
+      return;
+    }
     pins_configured = true;
     i2c_config_t c{};
     c.mode = I2C_MODE_MASTER;
@@ -100,6 +108,8 @@ struct I2C {
     if (status == ESP_OK) status = i2c_master_stop(command);
     if (status == ESP_OK) status = i2c_master_cmd_begin(I2C_NUM_0, command, transfer_ticks);
     i2c_cmd_link_delete_static(command);
+    if (status != ESP_OK && status != ESP_FAIL)
+      printf("I2C: probe address=0x%02x status=%d\n", unsigned(a), int(status));
     return transfer_result(status);
   }
   bool write(uint8_t a, const uint8_t *b, size_t n) {
@@ -121,10 +131,8 @@ private:
   bool pins_configured = false;
 
   bool can_transfer() {
-    if (!ready || !active() || last_status == ESP_ERR_TIMEOUT) return false;
-    if (gpio_get_level(I2C_SDA) && gpio_get_level(I2C_SCL)) return true;
-    last_status = ESP_ERR_TIMEOUT;
-    return false;
+    // The bounded hardware transaction detects a stuck bus after muxing.
+    return ready && active() && last_status != ESP_ERR_TIMEOUT;
   }
   bool transfer_result(esp_err_t status) {
     last_status = status == ESP_FAIL ? ESP_ERR_NOT_FOUND : status;

@@ -37,6 +37,18 @@ int main() {
     assert(read_sensor("sht4x", r, &io) && io == ESP_OK && r.error == 0);
     assert(mock::live_bus == 0);
   }
+  // A GPIO input path may read zero while the peripheral owns the mux.
+  // It must not prevent actual hardware transactions after a valid idle check.
+  {
+    mock::clear();
+    mock::peripheral_gpio_reads_zero = true;
+    mock::samples[0x44] = {0xbe,0xef,0x92,0xbe,0xef,0x92};
+    Record sample{};
+    int io = ESP_OK;
+    assert(read_sensor("sht4x", sample, &io));
+    assert(sample.error == 0 && io == ESP_OK && mock::transactions == 2);
+    assert(mock::live_bus == 0);
+  }
   // Reproduce the logged failure sequence: probe timeout, bus release,
   // a new driver at 50 kHz, then a successful command on the same address.
   {
