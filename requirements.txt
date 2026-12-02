@@ -1,14 +1,14 @@
 # Exact runtime versions verified by CI on Python 3.11 and 3.13.
 # Update these together with transitive dependencies and rerun both CI workflows.
 fastapi==0.165.0
-uvicorn==0.54.0
-httpx[socks]==0.28.1
+uvicorn==0.55.0
+httpx[socks]==0.29.0
 python-multipart==0.0.34
 cryptography==50.0.2
 tzdata==2026.6
 paho-mqtt==2.2.0
 xlsxwriter==3.3.4
-reportlab==5.1.0
+reportlab==5.1.2
 
 # Transitive runtime dependencies (keep native and Docker installs reproducible).
 annotated-doc==0.0.7
