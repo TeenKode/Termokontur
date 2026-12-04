@@ -24,7 +24,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable && rustup default stable && rustup component add clippy
-      - run: cargo generate-lockfile
+      - name: Resolve dependencies (bootstrap only)
+        run: |
+          if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi
+          echo 'LOCKFILE_BEGIN'
+          cat Cargo.lock
+          echo 'LOCKFILE_END'
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo build --locked --release
@@ -35,3 +40,43 @@ jobs:
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true' EXIT
           curl --fail --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:18092/health | python3 -c 'import json,sys; assert json.load(sys.stdin) == {"ok": True, "service": "termokontur"}'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install baseline dependencies
+        run: python -m pip install -r ../requirements.txt
+      - name: Compare health endpoints on disposable instances
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          export TERMOKONTUR_DB="$tmp/test.sqlite3"
+          export TERMOKONTUR_SECRET="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+          export TERMOKONTUR_ADMIN_PASSWORD="$(python -c 'import secrets; print(secrets.token_urlsafe(24))')"
+          export TERMOKONTUR_FETCH_FIRMWARE=0 MAX_BOT_TOKEN='' TERMOKONTUR_REMINDERS_ENABLED=0
+          export PYTHONPATH="$GITHUB_WORKSPACE"
+          python -m uvicorn termokontur.app:app --host 127.0.0.1 --port 8092 --log-level warning --no-access-log >"$tmp/python.log" 2>&1 &
+          py=$!
+          ./target/release/termokontur-prototype >"$tmp/rust.log" 2>&1 &
+          rs=$!
+          trap 'kill "$py" "$rs" 2>/dev/null || true; wait "$py" "$rs" 2>/dev/null || true; rm -rf "$tmp"' EXIT
+          for port in 8092 18092; do
+            if ! curl -fsS --retry 20 --retry-connrefused --retry-delay 1 "http://127.0.0.1:$port/health"; then
+              cat "$tmp/python.log" "$tmp/rust.log"
+              exit 1
+            fi
+          done
+          echo
+          rustc -V
+          python -V
+          uname -a
+          lscpu | grep -E '^CPU\(s\):|^Model name:'
+          ps -o pid,rss,comm -p "$py,$rs"
+          python benchmark.py --requests 2000 --workers 1
+          python benchmark.py --requests 10000 --workers 8
+          python benchmark.py --python http://127.0.0.1:18092/health --rust http://127.0.0.1:8092/health --requests 10000 --workers 8 | sed -e 's/^python /rust /' -e 't' -e 's/^rust /python /'
+          ps -o pid,rss,comm -p "$py,$rs"
+          echo "Binary bytes: $(stat -c %s target/release/termokontur-prototype)"
+          python -c 'import os, sqlite3; src=sqlite3.connect(os.environ["TERMOKONTUR_DB"]); dst=sqlite3.connect(os.environ["TERMOKONTUR_DB"]+".backup"); src.backup(dst); dst.close(); src.close()'
+          ./target/release/termokontur-prototype --check-db "$TERMOKONTUR_DB.backup"
