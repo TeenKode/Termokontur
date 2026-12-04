@@ -2,7 +2,7 @@
 # Debian 13 userland smoke: exercise native installer and updater using only
 # disposable root filesystem and a mock systemctl (CI has no systemd PID 1).
 set -Eeuo pipefail
-trap 'status=$?; echo "Debian smoke failed at line $LINENO (status=$status)" >&2; if [[ -f /var/lib/termokontur/update-status.json ]]; then cat /var/lib/termokontur/update-status.json >&2; fi; exit "$status"' ERR
+trap 'status=$?; echo "Debian smoke failed at line $LINENO (status=$status)" >&2; if [[ -f /tmp/tk-web.log ]]; then tail -n 100 /tmp/tk-web.log >&2; fi; if [[ -f /var/lib/termokontur/update-status.json ]]; then cat /var/lib/termokontur/update-status.json >&2; fi; exit "$status"' ERR
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq git ca-certificates curl python3 python3-venv python3-pip tzdata passwd util-linux >/dev/null
@@ -19,7 +19,7 @@ start_web() {
   source /etc/termokontur/termokontur.env
   set +a
   export TERMOKONTUR_DB=/var/lib/termokontur/termokontur.sqlite3
-  start-stop-daemon --start --background --make-pidfile \
+  start-stop-daemon --start --background --make-pidfile --output /tmp/tk-web.log \
     --pidfile /run/termokontur-test.pid --chuid termokontur \
     --chdir /opt/termokontur \
     --exec /opt/termokontur/.venv/bin/python -- \
