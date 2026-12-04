@@ -1,0 +1,37 @@
+name: Rust prototype
+on:
+  pull_request:
+    paths:
+      - 'rust-prototype/**'
+      - '.github/workflows/rust-prototype.yml'
+      - 'termokontur/__init__.py'
+  push:
+    branches: ['next/rust']
+    paths:
+      - 'rust-prototype/**'
+      - '.github/workflows/rust-prototype.yml'
+      - 'termokontur/__init__.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  prototype:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: rust-prototype
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable && rustup component add clippy
+      - run: cargo generate-lockfile
+      - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo build --locked --release
+      - run: python3 -m py_compile benchmark.py
+      - name: Smoke test HTTP
+        run: |
+          ./target/release/termokontur-prototype &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          curl --fail --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:18092/health | python3 -c 'import json,sys; assert json.load(sys.stdin) == {"ok": True, "service": "termokontur"}'
