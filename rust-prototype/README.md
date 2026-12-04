@@ -1,0 +1,53 @@
+# Rust feasibility experiment (not production)
+
+Baseline: Python 1.5.54, commit 461673ceeed111c96411197ab5b75b9d8e7c4499.
+Experimental branch only; do not deploy via the regular installer or promote to stable.
+Version 1.5.55 on this branch follows the repository versioning rule.
+
+## Run
+
+Install a current stable Rust toolchain on a disposable development host, then:
+
+    cd rust-prototype
+    cargo test
+    cargo clippy --all-targets -- -D warnings
+    cargo build --release
+    ./target/release/termokontur-prototype
+
+It listens only on 127.0.0.1:18092 and implements GET /health with the current
+Python JSON contract. All other API routes, auth, TLS, bot and firmware are
+deliberately absent. No database access occurs during HTTP serving.
+
+For an offline SQLite backup made using the existing backup mechanism (not a
+raw copy of a live WAL database), optionally run:
+
+    ./target/release/termokontur-prototype --check-db /path/to/offline-copy.sqlite3
+
+This opens an existing database read-only and checks that the rooms table is
+readable. Do not point it at production. It does not migrate the schema.
+
+## Compare
+
+Start a disposable instance of the existing Python application on port 8092
+and the release Rust binary on 18092 on the same host. Use synthetic data and
+disable external integrations. Run:
+
+    python3 benchmark.py --requests 1000 --workers 1
+    python3 benchmark.py --requests 10000 --workers 8
+
+Repeat with reversed order and record median, p95, throughput and process RSS
+(e.g. ps -o pid,rss,cmd -p PID). Record CPU, architecture, OS, build profile,
+toolchain and versions. Measure idle RSS separately; distinguish total service
+RSS from individual process RSS. Results are health-route microbenchmarks,
+not estimates of whole-product performance. A minimal Rust process does not
+perform all work of the Python application.
+
+## Migration gates
+
+1. Build/test/clippy and commit Cargo.lock before considering promotion.
+2. Inventory API contracts, DB migrations and transactions, credentials and
+   cryptographic formats, MAX durable delivery, sensor protocol, assets and reports.
+3. Implement one vertical slice on disposable copies with parity tests.
+4. Compare equivalent functionality and resource usage before deciding to migrate.
+5. Retain existing stable release, updater, ESP-IDF firmware, and rollback
+   path until complete compatibility is demonstrated.
