@@ -46,6 +46,14 @@ jobs:
           python-version: '3.13'
       - name: Install baseline dependencies
         run: python -m pip install -r ../requirements.txt
+      - name: Generate API and database baseline
+        run: |
+          PYTHONPATH="$GITHUB_WORKSPACE" python inventory.py > contract.json
+          python -c 'import json; d=json.load(open("contract.json")); assert "/api/session" in d["openapi"]["paths"]; assert "rooms" in d["foreign_keys"]; print("API paths:", len(d["openapi"]["paths"]), "SQLite tables:", len(d["foreign_keys"]))'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-contract
+          path: rust-prototype/contract.json
       - name: Compare health endpoints on disposable instances
         shell: bash
         run: |
