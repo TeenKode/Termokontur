@@ -2,7 +2,7 @@
 
 Baseline: Python 1.5.54, commit 461673ceeed111c96411197ab5b75b9d8e7c4499.
 Experimental branch only; do not deploy via the regular installer or promote to stable.
-Version 1.5.55 on this branch follows the repository versioning rule.
+Version 1.5.56 on this branch follows the repository versioning rule.
 
 ## Run
 
@@ -15,7 +15,9 @@ Install a current stable Rust toolchain on a disposable development host, then:
     ./target/release/termokontur-prototype
 
 It listens only on 127.0.0.1:18092 and implements GET /health with the current
-Python JSON contract. All other API routes, auth, TLS, bot and firmware are
+Python JSON contract, including method rejection. CI compares the status, body
+and relevant headers against the Python server for GET, HEAD and other methods.
+All other API routes, auth, TLS, bot and firmware are
 deliberately absent. No database access occurs during HTTP serving.
 
 For an offline SQLite backup made using the existing backup mechanism (not a

@@ -1,17 +1,26 @@
 //! Isolated experiment, not a production replacement.
 use axum::{
-    http::{header, HeaderValue},
+    http::{header, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
-    response::Response,
-    routing::get,
+    response::{IntoResponse, Response},
+    routing::any,
     Json, Router,
 };
 use rusqlite::{Connection, OpenFlags};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::{error::Error, path::Path, time::Duration};
 
-async fn health() -> Json<Value> {
-    Json(json!({"ok": true, "service": "termokontur"}))
+async fn health(method: Method) -> Response {
+    if method == Method::GET {
+        Json(json!({"ok": true, "service": "termokontur"})).into_response()
+    } else {
+        (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, "GET")],
+            Json(json!({"detail": "Method Not Allowed"})),
+        )
+            .into_response()
+    }
 }
 
 async fn security_headers(request: axum::extract::Request, next: Next) -> Response {
@@ -29,7 +38,7 @@ async fn security_headers(request: axum::extract::Request, next: Next) -> Respon
 
 fn app() -> Router {
     Router::new()
-        .route("/health", get(health))
+        .route("/health", any(health))
         .layer(middleware::from_fn(security_headers))
 }
 
@@ -65,6 +74,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
     use axum::{body::{to_bytes, Body}, http::{Request, StatusCode}};
     use tower::ServiceExt;
 
@@ -78,6 +88,17 @@ mod tests {
         assert!(res.headers().contains_key(header::CONTENT_SECURITY_POLICY));
         let body = to_bytes(res.into_body(), 1024).await.unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"ok": true, "service": "termokontur"}));
+    }
+
+    #[tokio::test]
+    async fn health_rejects_other_methods_like_python() {
+        for method in ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"] {
+            let res = app().oneshot(Request::builder().method(method).uri("/health").body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(res.headers()[header::ALLOW], "GET");
+            let body = to_bytes(res.into_body(), 1024).await.unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({"detail": "Method Not Allowed"}));
+        }
     }
 
     #[tokio::test]
