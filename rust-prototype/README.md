@@ -2,7 +2,7 @@
 
 Baseline: Python 1.5.54, commit 461673ceeed111c96411197ab5b75b9d8e7c4499.
 Experimental branch only; do not deploy via the regular installer or promote to stable.
-Version 1.8.0 on this branch follows the repository versioning rule.
+Version 1.8.1 on this branch follows the repository versioning rule.
 
 ## Run
 
