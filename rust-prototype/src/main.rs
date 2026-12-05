@@ -89,6 +89,32 @@ fn list_rooms(path: &Path, include_inactive: bool) -> Result<Vec<Value>, Box<dyn
     Ok(rooms)
 }
 
+// Read the active bindings used by the MAX bot from an offline backup.
+fn bound_rooms(path: &Path, user_id: &str) -> Result<Vec<Value>, Box<dyn Error>> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(Duration::from_secs(15))?;
+    conn.pragma_update(None, "query_only", true)?;
+    let mut stmt = conn.prepare("SELECT r.* FROM rooms r JOIN max_bindings b ON b.room_id=r.id WHERE b.user_id=? AND r.active=1 ORDER BY r.building, r.name")?;
+    let names: Vec<String> = stmt.column_names().iter().map(|name| (*name).to_owned()).collect();
+    let mut query = stmt.query([user_id])?;
+    let mut rooms = Vec::new();
+    while let Some(row) = query.next()? {
+        let mut room = Map::new();
+        for (index, name) in names.iter().enumerate() {
+            let value = match row.get_ref(index)? {
+                ValueRef::Null => Value::Null,
+                ValueRef::Integer(value) => json!(value),
+                ValueRef::Real(value) => json!(value),
+                ValueRef::Text(value) => json!(std::str::from_utf8(value)?),
+                ValueRef::Blob(_) => return Err("Room contains unsupported binary data".into()),
+            };
+            room.insert(name.clone(), value);
+        }
+        rooms.push(Value::Object(room));
+    }
+    Ok(rooms)
+}
+
 // Choose the predicate before binding, so SQLite can use readings_room_time.
 fn reading_query(filter_room: bool) -> String {
     let filter = if filter_room { "WHERE r.room_id=?1" } else { "WHERE ?1 IS NULL" };
@@ -179,6 +205,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         [flag, path, option] if flag == "--list-rooms" && option == "--include-inactive" => {
             println!("{}", json!(list_rooms(Path::new(path), true)?));
         }
+        [flag, path, user] if flag == "--bound-rooms" => {
+            let user = user.to_str().ok_or("user ID is not UTF-8")?;
+            println!("{}", json!(bound_rooms(Path::new(path), user)?));
+        }
         [flag, path, options @ ..] if flag == "--list-readings" => {
             let (room_id, limit) = reading_options(options)?;
             println!("{}", json!(list_readings(Path::new(path), room_id, limit)?));
@@ -187,7 +217,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let id: i64 = id.to_str().ok_or("reading ID is not UTF-8")?.parse()?;
             println!("{}", json!(reading_corrections(Path::new(path), id)?));
         }
-        _ => return Err("Usage: termokontur-prototype [--check-db OFFLINE_COPY | --list-rooms OFFLINE_COPY [--include-inactive] | --list-readings OFFLINE_COPY [--room-id ID] [--limit N] | --reading-corrections OFFLINE_COPY ID]".into()),
+        _ => return Err("Usage: termokontur-prototype [--check-db OFFLINE_COPY | --list-rooms OFFLINE_COPY [--include-inactive] | --bound-rooms OFFLINE_COPY USER_ID | --list-readings OFFLINE_COPY [--room-id ID] [--limit N] | --reading-corrections OFFLINE_COPY ID]".into()),
     }
     Ok(())
 }

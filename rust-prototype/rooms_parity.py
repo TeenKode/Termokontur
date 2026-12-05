@@ -38,7 +38,7 @@ def main():
                              [('10', 'Анна', 'Иванова', 'anna', '2026-01-01'),
                               ('20', '', '', 'anon', '2026-01-01')])
             conn.executemany('INSERT INTO max_bindings VALUES (?, ?)',
-                             [('20', 1), ('10', 1), ('missing', 1), ('10', 2)])
+                             [('20', 1), ('10', 1), ('missing', 1), ('10', 2), ('10', 3)])
             conn.commit()
             with closing(sqlite3.connect(backup)) as dest:
                 conn.backup(dest)
@@ -47,11 +47,17 @@ def main():
             expected = db.room_list(active_only=not include)
             actual = json.loads(rust(binary, backup, *(['--include-inactive'] if include else [])).stdout)
             assert actual == expected, (include, expected, actual)
+        for user in ('10', '20', 'missing', 'unknown', '', "' OR 1=1 --"):
+            result = subprocess.run([str(binary), '--bound-rooms', str(backup), user],
+                                    capture_output=True, text=True, check=True)
+            assert json.loads(result.stdout) == db.bound_rooms(user), user
         assert before == hashlib.sha256(backup.read_bytes()).digest(), 'backup changed'
         missing = Path(temp) / 'missing.sqlite3'
         failed = subprocess.run([str(binary), '--list-rooms', str(missing)], capture_output=True)
         assert failed.returncode != 0 and not missing.exists()
-        print('Offline catalog parity: active, inactive, ordering, MAX users and missing database passed')
+        failed = subprocess.run([str(binary), '--bound-rooms', str(missing), '10'], capture_output=True)
+        assert failed.returncode != 0 and not missing.exists()
+        print('Offline catalog and MAX bindings parity passed')
 
 
 if __name__ == '__main__':
