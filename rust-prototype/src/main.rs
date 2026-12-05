@@ -119,8 +119,8 @@ fn list_readings(path: &Path, room_id: Option<i64>, limit: i64) -> Result<Vec<Va
 fn reading_options(options: &[std::ffi::OsString]) -> Result<(Option<i64>, i64), Box<dyn Error>> {
     let mut room_id = None;
     let mut limit = None;
-    let mut pairs = options.chunks_exact(2);
-    for pair in &mut pairs {
+    let (pairs, remainder) = options.as_chunks::<2>();
+    for pair in pairs {
         let value = pair[1].to_str().ok_or("option value is not UTF-8")?;
         if pair[0] == "--room-id" && room_id.is_none() {
             room_id = Some(value.parse()?);
@@ -128,7 +128,7 @@ fn reading_options(options: &[std::ffi::OsString]) -> Result<(Option<i64>, i64),
             limit = Some(value.parse()?);
         } else { return Err("unknown or repeated option".into()); }
     }
-    if !pairs.remainder().is_empty() { return Err("missing option value".into()); }
+    if !remainder.is_empty() { return Err("missing option value".into()); }
     Ok((room_id, limit.unwrap_or(200)))
 }
 
