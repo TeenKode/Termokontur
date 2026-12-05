@@ -35,7 +35,7 @@ def main():
             with closing(sqlite3.connect(backup)) as dest:
                 conn.backup(dest)
         before = hashlib.sha256(backup.read_bytes()).digest()
-        for room_id, limit in [(None, 200), (None, 2), (1, 200), (2, 1), (999, 10), (None, 1000)]:
+        for room_id, limit in [(None, 200), (None, 2), (1, 200), (2, 1), (999, 10), (0, 200), (-1, 200), (None, 1000)]:
             options = ['--limit', str(limit)]
             if room_id is not None:
                 options += ['--room-id', str(room_id)]
