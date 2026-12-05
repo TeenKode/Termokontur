@@ -26,8 +26,11 @@ def main():
                 (3, 2, 22, 'max', 'MAX:99', '2026-02-02T01:00:00+00:00', 'b'),
                 (4, 1, 23, 'ha', 'датчик', '2026-02-03T01:00:00+00:00', 'c'),
             ])
-            conn.execute('INSERT INTO max_reading_corrections VALUES(?,?,?,?,?,?,?)',
-                         ('event', '10', 2, 20, 21, '2026-02-02', '2026-02-03'))
+            conn.executemany('INSERT INTO max_reading_corrections VALUES(?,?,?,?,?,?,?)', [
+                ('event-b', '10', 2, 20, 21, '2026-02-02', '2026-02-03'),
+                ('event-a', 'missing', 2, 19, 20, '2026-02-02', '2026-02-03'),
+                ('event-c', '10', 3, 21, 22, '2026-02-02', '2026-02-04'),
+            ])
             conn.commit()
             with closing(sqlite3.connect(backup)) as dest:
                 conn.backup(dest)
@@ -41,6 +44,14 @@ def main():
             actual = json.loads(result.stdout)
             expected = db.recent_readings(room_id=room_id, limit=limit)
             assert actual == expected, (room_id, limit, expected, actual)
+        for reading_id in (1, 2, 3, 999, -1):
+            result = subprocess.run([str(binary), '--reading-corrections', str(backup), str(reading_id)],
+                                    capture_output=True, text=True, check=True)
+            actual = json.loads(result.stdout)
+            expected = db.reading_corrections(reading_id)
+            assert actual == expected, (reading_id, expected, actual)
+        assert subprocess.run([str(binary), '--reading-corrections', str(backup), 'bad'],
+                              capture_output=True).returncode != 0
         assert before == hashlib.sha256(backup.read_bytes()).digest(), 'backup changed'
         for options in (['--limit', '0'], ['--limit', '1001'], ['--limit'],
                         ['--room-id', 'bad'], ['--limit', '1', '--limit', '2']):
@@ -49,7 +60,7 @@ def main():
         missing = Path(temp) / 'missing.sqlite3'
         assert subprocess.run([str(binary), '--list-readings', str(missing)], capture_output=True).returncode != 0
         assert not missing.exists()
-        print('Offline readings parity: ordering, filtering, authors, corrections and limits passed')
+        print('Offline readings and correction history parity passed')
 
 
 if __name__ == '__main__':
