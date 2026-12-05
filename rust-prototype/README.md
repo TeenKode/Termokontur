@@ -2,7 +2,7 @@
 
 Baseline: Python 1.5.54, commit 461673ceeed111c96411197ab5b75b9d8e7c4499.
 Experimental branch only; do not deploy via the regular installer or promote to stable.
-Version 1.5.56 on this branch follows the repository versioning rule.
+Version 1.6.0 on this branch follows the repository versioning rule.
 
 ## Run
 
@@ -27,6 +27,15 @@ raw copy of a live WAL database), optionally run:
 
 This opens an existing database read-only and checks that the rooms table is
 readable. Do not point it at production. It does not migrate the schema.
+For an offline copy containing synthetic or authorized test data, the catalog
+can also be compared with Python, including MAX assignments:
+
+    ./target/release/termokontur-prototype --list-rooms /path/to/offline-copy.sqlite3
+    ./target/release/termokontur-prototype --list-rooms /path/to/offline-copy.sqlite3 --include-inactive
+
+The JSON output contains personal information if the copy contains MAX users;
+handle it accordingly. This is not an authenticated HTTP API and does not make
+production catalog functionality available.
 
 ## Compare
 
