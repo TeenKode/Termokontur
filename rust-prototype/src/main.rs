@@ -6,9 +6,9 @@ use axum::{
     routing::any,
     Json, Router,
 };
-use rusqlite::{Connection, OpenFlags};
-use serde_json::json;
-use std::{error::Error, path::Path, time::Duration};
+use rusqlite::{types::ValueRef, Connection, OpenFlags};
+use serde_json::{json, Map, Value};
+use std::{collections::HashMap, error::Error, path::Path, time::Duration};
 
 async fn health(method: Method) -> Response {
     if method == Method::GET {
@@ -51,6 +51,44 @@ fn check_db(path: &Path) -> rusqlite::Result<i64> {
     conn.query_row("SELECT COUNT(*) FROM rooms", [], |row| row.get(0))
 }
 
+// Experimental offline catalog, with the same SQLite ordering and MAX join as Python.
+fn list_rooms(path: &Path, include_inactive: bool) -> Result<Vec<Value>, Box<dyn Error>> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(Duration::from_secs(15))?;
+    conn.pragma_update(None, "query_only", true)?;
+    conn.execute_batch("BEGIN")?;
+    let mut users: HashMap<i64, Vec<Value>> = HashMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT b.room_id, b.user_id, COALESCE(u.first_name, '') AS first_name, COALESCE(u.last_name, '') AS last_name, COALESCE(u.username, '') AS username FROM max_bindings b LEFT JOIN max_users u ON u.user_id=b.user_id ORDER BY CASE WHEN COALESCE(u.first_name, '')='' AND COALESCE(u.last_name, '')='' THEN 1 ELSE 0 END, u.last_name COLLATE NOCASE, u.first_name COLLATE NOCASE, b.user_id")?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, json!({"user_id": row.get::<_, String>(1)?, "first_name": row.get::<_, String>(2)?, "last_name": row.get::<_, String>(3)?, "username": row.get::<_, String>(4)?}))))?;
+        for row in rows {
+            let (id, user) = row?;
+            users.entry(id).or_default().push(user);
+        }
+    }
+    let mut stmt = conn.prepare(if include_inactive { "SELECT * FROM rooms ORDER BY building, name" } else { "SELECT * FROM rooms WHERE active=1 ORDER BY building, name" })?;
+    let names: Vec<String> = stmt.column_names().iter().map(|name| (*name).to_owned()).collect();
+    let mut query = stmt.query([])?;
+    let mut rooms = Vec::new();
+    while let Some(row) = query.next()? {
+        let mut room = Map::new();
+        for (index, name) in names.iter().enumerate() {
+            let value = match row.get_ref(index)? {
+                ValueRef::Null => Value::Null,
+                ValueRef::Integer(value) => json!(value),
+                ValueRef::Real(value) => json!(value),
+                ValueRef::Text(value) => json!(std::str::from_utf8(value)?),
+                ValueRef::Blob(_) => return Err("Room catalog contains unsupported binary data".into()),
+            };
+            room.insert(name.clone(), value);
+        }
+        let id: i64 = row.get("id")?;
+        room.insert("max_users".into(), json!(users.remove(&id).unwrap_or_default()));
+        rooms.push(Value::Object(room));
+    }
+    Ok(rooms)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -66,7 +104,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let count = check_db(Path::new(path))?;
             println!("{}", json!({"ok": true, "rooms": count}));
         }
-        _ => return Err("Usage: termokontur-prototype [--check-db OFFLINE_COPY]".into()),
+        [flag, path] if flag == "--list-rooms" => {
+            println!("{}", json!(list_rooms(Path::new(path), false)?));
+        }
+        [flag, path, option] if flag == "--list-rooms" && option == "--include-inactive" => {
+            println!("{}", json!(list_rooms(Path::new(path), true)?));
+        }
+        _ => return Err("Usage: termokontur-prototype [--check-db OFFLINE_COPY | --list-rooms OFFLINE_COPY [--include-inactive]]".into()),
     }
     Ok(())
 }
@@ -74,7 +118,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::Value;
     use axum::{body::{to_bytes, Body}, http::{Request, StatusCode}};
     use tower::ServiceExt;
 
