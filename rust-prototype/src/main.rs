@@ -89,6 +89,49 @@ fn list_rooms(path: &Path, include_inactive: bool) -> Result<Vec<Value>, Box<dyn
     Ok(rooms)
 }
 
+// Mirrors GET /api/readings data selection, but only for a disposable offline copy.
+fn list_readings(path: &Path, room_id: Option<i64>, limit: i64) -> Result<Vec<Value>, Box<dyn Error>> {
+    if !(1..=1000).contains(&limit) { return Err("limit must be between 1 and 1000".into()); }
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(Duration::from_secs(15))?;
+    conn.pragma_update(None, "query_only", true)?;
+    let mut stmt = conn.prepare("SELECT r.*, p.building, p.name AS room_name, p.floor, p.min_temp, p.max_temp, CASE WHEN r.source='max' THEN COALESCE(NULLIF(TRIM(COALESCE(u.first_name, '') || ' ' || COALESCE(u.last_name, '')), ''), 'MAX ID ' || SUBSTR(r.reporter, 5)) ELSE COALESCE(NULLIF(r.reporter, ''), '—') END AS reporter_display, (SELECT COUNT(*) FROM max_reading_corrections c WHERE c.reading_id=r.id) AS corrections_count FROM readings r JOIN rooms p ON p.id=r.room_id LEFT JOIN max_users u ON r.source='max' AND r.reporter='MAX:' || u.user_id WHERE (?1 IS NULL OR r.room_id=?1) ORDER BY r.observed_at DESC, r.id DESC LIMIT ?2")?;
+    let names: Vec<String> = stmt.column_names().iter().map(|name| (*name).to_owned()).collect();
+    let mut query = stmt.query(rusqlite::params![room_id, limit])?;
+    let mut readings = Vec::new();
+    while let Some(row) = query.next()? {
+        let mut reading = Map::new();
+        for (index, name) in names.iter().enumerate() {
+            let value = match row.get_ref(index)? {
+                ValueRef::Null => Value::Null,
+                ValueRef::Integer(value) => json!(value),
+                ValueRef::Real(value) => json!(value),
+                ValueRef::Text(value) => json!(std::str::from_utf8(value)?),
+                ValueRef::Blob(_) => return Err("Reading contains unsupported binary data".into()),
+            };
+            reading.insert(name.clone(), value);
+        }
+        readings.push(Value::Object(reading));
+    }
+    Ok(readings)
+}
+
+fn reading_options(options: &[std::ffi::OsString]) -> Result<(Option<i64>, i64), Box<dyn Error>> {
+    let mut room_id = None;
+    let mut limit = None;
+    let mut pairs = options.chunks_exact(2);
+    for pair in &mut pairs {
+        let value = pair[1].to_str().ok_or("option value is not UTF-8")?;
+        if pair[0] == "--room-id" && room_id.is_none() {
+            room_id = Some(value.parse()?);
+        } else if pair[0] == "--limit" && limit.is_none() {
+            limit = Some(value.parse()?);
+        } else { return Err("unknown or repeated option".into()); }
+    }
+    if !pairs.remainder().is_empty() { return Err("missing option value".into()); }
+    Ok((room_id, limit.unwrap_or(200)))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -110,7 +153,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         [flag, path, option] if flag == "--list-rooms" && option == "--include-inactive" => {
             println!("{}", json!(list_rooms(Path::new(path), true)?));
         }
-        _ => return Err("Usage: termokontur-prototype [--check-db OFFLINE_COPY | --list-rooms OFFLINE_COPY [--include-inactive]]".into()),
+        [flag, path, options @ ..] if flag == "--list-readings" => {
+            let (room_id, limit) = reading_options(options)?;
+            println!("{}", json!(list_readings(Path::new(path), room_id, limit)?));
+        }
+        _ => return Err("Usage: termokontur-prototype [--check-db OFFLINE_COPY | --list-rooms OFFLINE_COPY [--include-inactive] | --list-readings OFFLINE_COPY [--room-id ID] [--limit N]]".into()),
     }
     Ok(())
 }
