@@ -2,7 +2,7 @@
 
 Baseline: Python 1.5.54, commit 461673ceeed111c96411197ab5b75b9d8e7c4499.
 Experimental branch only; do not deploy via the regular installer or promote to stable.
-Version 1.7.0 on this branch follows the repository versioning rule.
+Version 1.8.0 on this branch follows the repository versioning rule.
 
 ## Run
 
@@ -36,8 +36,10 @@ can also be compared with Python, including MAX assignments:
 Reading history on an offline copy is available for comparison too:
 
     ./target/release/termokontur-prototype --list-readings /path/to/offline-copy.sqlite3 --room-id 1 --limit 200
+    ./target/release/termokontur-prototype --reading-corrections /path/to/offline-copy.sqlite3 1
 
-Both options are optional; the limit is 1 to 1000, as for the Python API.
+The list options are optional; the limit is 1 to 1000, as for the Python API.
+Corrections return null for an unknown reading and an array for a known reading.
 The JSON output contains personal information if the copy contains MAX users;
 handle it accordingly. This is not an authenticated HTTP API and does not make
 production catalog functionality available.
