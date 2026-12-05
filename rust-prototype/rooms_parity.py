@@ -1,4 +1,5 @@
 """Compare the offline Rust catalog to Python using a synthetic SQLite backup."""
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -22,7 +23,7 @@ def main():
         from termokontur import db
         db.initialize()
         with db.connect() as conn:
-            with sqlite3.connect(backup) as dest:
+            with closing(sqlite3.connect(backup)) as dest:
                 conn.backup(dest)
         assert json.loads(rust(binary, backup).stdout) == db.room_list() == []
         backup.unlink()
@@ -39,7 +40,7 @@ def main():
             conn.executemany('INSERT INTO max_bindings VALUES (?, ?)',
                              [('20', 1), ('10', 1), ('missing', 1), ('10', 2)])
             conn.commit()
-            with sqlite3.connect(backup) as dest:
+            with closing(sqlite3.connect(backup)) as dest:
                 conn.backup(dest)
         before = hashlib.sha256(backup.read_bytes()).digest()
         for include in (False, True):
