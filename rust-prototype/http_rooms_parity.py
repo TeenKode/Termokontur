@@ -32,8 +32,10 @@ def main():
                  (2,"Школа","","102","Кабинет",18,24,0,"2026-01-01")])
         with db.connect() as conn:
             conn.execute("INSERT INTO max_users VALUES(?,?,?,?,?)", ("10", "Анна", "Иванова", "anna", "2026-01-01"))
+            conn.execute("INSERT INTO max_bindings VALUES(?,?)",("10",1))
+            conn.execute("UPDATE rooms SET name=? WHERE id=1",("=формула; \"кавычки\"",))
             conn.executemany("INSERT INTO readings(id,room_id,value,source,reporter,observed_at,external_id) VALUES(?,?,?,?,?,?,?)", [
-                (1,1,20.5,"manual","","2026-02-01T01:00:00+00:00",None),
+                (1,1,20.5,"manual","@формула; текст","2026-02-01T01:00:00+00:00",None),
                 (2,1,21,"max","MAX:10","2026-02-02T01:00:00+00:00","a"),
                 (3,2,22,"ha","датчик","2026-02-03T01:00:00+00:00","b"),
             ])
@@ -81,6 +83,22 @@ def main():
                             actual = rust.get(path, headers=headers)
                             assert (actual.status_code, actual.json()) == (expected.status_code, expected.json()), (path, expected.status_code, actual.status_code, expected.json(), actual.json())
                             assert actual.headers["cache-control"] == expected.headers["cache-control"]
+
+                    for token in (None,admin,viewer,revoked,"invalid"):
+                        headers = {} if token is None else {"Cookie":"tk_session="+token}
+                        for path in ("/api/rooms/export.csv","/api/rooms/export.csv?include_inactive=false",
+                                     "/api/rooms/export.csv?include_inactive=bad","/api/export.csv",
+                                     "/api/export.csv?room_id=1","/api/export.csv?room_id=999",
+                                     "/api/export.csv?room_id=bad"):
+                            expected=python.get(path,headers=headers)
+                            actual=rust.get(path,headers=headers)
+                            assert actual.status_code==expected.status_code,(path,actual.status_code,expected.status_code)
+                            if expected.status_code==200:
+                                assert actual.content==expected.content,(path,actual.content,expected.content)
+                                for name in ("content-type","content-disposition","cache-control"):
+                                    assert actual.headers[name]==expected.headers[name],name
+                            else:
+                                assert actual.json()==expected.json(),(path,actual.json(),expected.json())
                     for method in ("POST", "PATCH", "DELETE", "OPTIONS"):
                         # POST /api/rooms exists in Python but writes are deliberately
                         # absent from this experimental Rust server.

@@ -2,7 +2,7 @@
 
 Baseline: Python 1.5.54, commit 461673ceeed111c96411197ab5b75b9d8e7c4499.
 Experimental branch only; do not deploy via the regular installer or promote to stable.
-Version 1.19.0 on this branch follows the repository versioning rule.
+Version 1.20.0 on this branch follows the repository versioning rule.
 
 ## Run
 
@@ -115,6 +115,13 @@ catalog records with the Python service. PATCH /api/rooms/{room_id} and POST /ap
 transaction-owned authorization, audit and isolated writable database.
 Parity tests include history rollback and bulk duplicate handling. Full
 request-validation parity and production integration remain open.
+
+### CSV downloads
+
+GET /api/rooms/export.csv and GET /api/export.csv are available in both
+snapshot modes to administrators. CSV output uses UTF-8 BOM, semicolons,
+CRLF, matching headers and protection against spreadsheet formulas in text.
+CI compares representative downloads byte-for-byte with Python.
 
 ## Compare
 

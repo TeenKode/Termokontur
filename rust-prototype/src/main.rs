@@ -1,5 +1,6 @@
 //! Isolated experiment, not a production replacement.
 mod auth;
+mod csv_export;
 mod offline_http;
 mod offline_write;
 mod offline_room_write;
