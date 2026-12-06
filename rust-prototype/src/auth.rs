@@ -39,7 +39,7 @@ fn verify_password(conn: &Connection, username: &str, password: &str) -> rusqlit
     Ok(present && valid)
 }
 
-fn session(conn: &Connection, secret: &str, cookie: &str, now: i64) -> rusqlite::Result<Value> {
+pub(crate) fn session(conn: &Connection, secret: &str, cookie: &str, now: i64) -> rusqlite::Result<Value> {
     let denied = json!({"authenticated": false});
     if cookie.len() > 256 || !cookie.is_ascii() || secret.chars().count() < 32 || secret.starts_with("REPLACE_WITH_") { return Ok(denied); }
     let fields: Vec<&str> = cookie.split(':').collect();
