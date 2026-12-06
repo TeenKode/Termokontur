@@ -167,6 +167,29 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
                             assert datetime.fromisoformat(obj.pop("created_at")).utcoffset().total_seconds() == 0
                     assert (actual.status_code,a) == (expected.status_code,e), (payload,actual.status_code,a,expected.status_code,e)
                 print("Protected HTTP room creation parity passed")
+
+                for method,path,payload in [
+                    ("PATCH","/api/rooms/3",{"name":" 311 ","active":False}),
+                    ("PATCH","/api/rooms/3",{"active":False}),
+                    ("PATCH","/api/rooms/3",{"name":"302","active":True}),
+                    ("PATCH","/api/rooms/3",{"active":True}),
+                    ("PATCH","/api/rooms/3",{"floor":None}),
+                    ("PATCH","/api/rooms/3",{"min_temp":30}),
+                    ("PATCH","/api/rooms/999",{"active":False}),
+                    ("POST","/api/rooms/bulk",{"building":"Школа","names":["301"," 401 ","402"]}),
+                    ("POST","/api/rooms/bulk",{"building":"Школа","names":["501"," 501 "]}),
+                    ("POST","/api/rooms/bulk",{"building":"Школа","names":[""]}),
+                ]:
+                    headers = {"Host":"testserver","Cookie":"tk_session="+admin}
+                    expected = python.request(method,path,headers=headers,json=payload)
+                    actual = rust.request(method,path,headers=headers,json=payload)
+                    a,e = actual.json(),expected.json()
+                    if expected.status_code == 200 and method == "PATCH":
+                        a.pop("created_at")
+                        e.pop("created_at")
+                    assert (actual.status_code,a) == (expected.status_code,e), (method,path,payload,actual.status_code,a,expected.status_code,e)
+                print("Protected HTTP room patch and bulk parity passed")
+
                 # Integration keys are synthetic and written only to test databases.
                 from termokontur import settings
                 key = "synthetic-ingest-key-" + "x" * 32
@@ -211,6 +234,7 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
         for query in (
             "SELECT id,room_id,value,source,reporter,external_id FROM readings ORDER BY id",
             "SELECT id,building,floor,name,kind,min_temp,max_temp,active FROM rooms ORDER BY id",
+            "SELECT room_id,active FROM room_activity ORDER BY id",
             "SELECT method,route,target,status FROM admin_audit ORDER BY id",
         ):
             assert rs.execute(query).fetchall() == py.execute(query).fetchall(), query

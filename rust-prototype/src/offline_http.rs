@@ -250,24 +250,103 @@ fn room_create_payload(body: &[u8]) -> Result<serde_json::Value, Vec<serde_json:
     Ok(Value::Object(result))
 }
 
-#[derive(Clone,Copy)]
+
+fn room_object(body: &[u8]) -> Result<serde_json::Map<String,serde_json::Value>, Vec<serde_json::Value>> {
+    match serde_json::from_slice::<serde_json::Value>(body) {
+        Ok(serde_json::Value::Object(obj)) => Ok(obj),
+        Ok(v) => Err(vec![json!({"type":"model_attributes_type","loc":["body"],"msg":"Input should be a valid dictionary or object to extract fields from","input":v})]),
+        Err(_) => Err(vec![json!({"type":"json_invalid","loc":["body"],"msg":"Invalid JSON","input":null})]),
+    }
+}
+
+fn patch_payload(body: &[u8]) -> Result<serde_json::Value, Vec<serde_json::Value>> {
+    use serde_json::Value;
+    let original = room_object(body)?;
+    let mut checked = original.clone();
+    checked.retain(|_,v| !v.is_null());
+    checked.entry("building").or_insert(json!("placeholder"));
+    checked.entry("name").or_insert(json!("placeholder"));
+    let encoded = serde_json::to_vec(&checked).expect("JSON map serialization");
+    let normalized = room_create_payload(&encoded)?;
+    let mut patch = serde_json::Map::new();
+    for name in ["building","floor","name","kind","min_temp","max_temp"] {
+        if let Some(v) = original.get(name) {
+            patch.insert(name.into(),if v.is_null() {Value::Null} else {normalized[name].clone()});
+        }
+    }
+    if let Some(v) = original.get("active") {
+        let flag = v.as_bool().or_else(|| match v.as_i64() {
+            Some(0) => Some(false), Some(1) => Some(true), _ => None,
+        }).or_else(|| v.as_str().and_then(|s| match s.to_ascii_lowercase().as_str() {
+            "1"|"true"|"t"|"on"|"yes"|"y" => Some(true),
+            "0"|"false"|"f"|"off"|"no"|"n" => Some(false),
+            _ => None,
+        }));
+        if v.is_null() { patch.insert("active".into(),Value::Null); }
+        else if let Some(b) = flag { patch.insert("active".into(),json!(b)); }
+        else { return Err(vec![json!({"type":"bool_parsing","loc":["body","active"],"msg":"Input should be a valid boolean, unable to interpret input","input":v})]); }
+    }
+    Ok(Value::Object(patch))
+}
+
+fn bulk_payload(body: &[u8]) -> Result<serde_json::Value, Vec<serde_json::Value>> {
+    let mut original = room_object(body)?;
+    let names = original.get("names").cloned();
+    original.insert("name".into(),json!("placeholder"));
+    let encoded = serde_json::to_vec(&original).expect("JSON map serialization");
+    let mut checked = room_create_payload(&encoded)?;
+    let Some(names) = names else {
+        return Err(vec![json!({"type":"missing","loc":["body","names"],"msg":"Field required","input":original})]);
+    };
+    let Some(array) = names.as_array() else {
+        return Err(vec![json!({"type":"list_type","loc":["body","names"],"msg":"Input should be a valid list","input":names})]);
+    };
+    let mut errors = Vec::new();
+    if array.is_empty() {
+        errors.push(json!({"type":"too_short","loc":["body","names"],"msg":"List should have at least 1 item after validation, not 0","input":names,"ctx":{"field_type":"List","min_length":1,"actual_length":0}}));
+    }
+    if array.len()>250 {
+        errors.push(json!({"type":"too_long","loc":["body","names"],"msg":format!("List should have at most 250 items after validation, not {}",array.len()),"input":names,"ctx":{"field_type":"List","max_length":250,"actual_length":array.len()}}));
+    }
+    for (i,v) in array.iter().enumerate() {
+        if !v.is_string() { errors.push(json!({"type":"string_type","loc":["body","names",i],"msg":"Input should be a valid string","input":v})); }
+    }
+    if !errors.is_empty() { return Err(errors); }
+    checked["names"] = names;
+    Ok(checked)
+}
+
 enum AdminWrite {
     ManualReading,
     CreateRoom,
+    PatchRoom(String),
+    BulkRooms,
 }
 
 impl AdminWrite {
-    fn route(self) -> &'static str {
+    fn route(&self) -> &'static str {
         match self {
             Self::ManualReading => "/api/readings",
             Self::CreateRoom => "/api/rooms",
+            Self::PatchRoom(_) => "/api/rooms/{room_id}",
+            Self::BulkRooms => "/api/rooms/bulk",
         }
     }
 
-    fn response(self, conn: &Connection, body: &[u8]) -> Result<Response, Box<dyn Error>> {
+    fn method(&self) -> &'static str {
+        if matches!(self,Self::PatchRoom(_)) {"PATCH"} else {"POST"}
+    }
+
+    fn target(&self) -> String {
+        if let Self::PatchRoom(id) = self { format!("room_id={id}").chars().take(200).collect() } else { String::new() }
+    }
+
+    fn response(&self, conn: &Connection, body: &[u8]) -> Result<Response, Box<dyn Error>> {
         let input = match self {
             Self::ManualReading => manual_payload(body),
             Self::CreateRoom => room_create_payload(body),
+            Self::PatchRoom(_) => patch_payload(body),
+            Self::BulkRooms => bulk_payload(body),
         };
         let input = match input {
             Ok(value) => value,
@@ -297,6 +376,30 @@ impl AdminWrite {
                         Ok(error(StatusCode::CONFLICT,"Кабинет с таким названием уже есть в этом корпусе")),
                     Some(detail) => Ok(error(StatusCode::UNPROCESSABLE_ENTITY,detail)),
                     None => Ok((StatusCode::CREATED,Json(result)).into_response()),
+                }
+            }
+            Self::PatchRoom(raw_id) => {
+                let Some(id) = integer(raw_id) else { return Ok(invalid(vec![integer_error("path","room_id",raw_id)])); };
+                let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM rooms WHERE id=?)",[id],|r|r.get(0))?;
+                if !exists { return Ok(error(StatusCode::NOT_FOUND,"Кабинет не найден")); }
+                if input.as_object().is_some_and(|m|m.values().any(serde_json::Value::is_null)) {
+                    return Ok(error(StatusCode::UNPROCESSABLE_ENTITY,"Заполните обязательные поля"));
+                }
+                let result = super::offline_room_write::patch_on(conn,&json!({"room_id":id,"patch":input}))?;
+                match result.get("error").and_then(serde_json::Value::as_str) {
+                    Some("Кабинет с таким названием уже существует") => Ok(error(StatusCode::CONFLICT,"Кабинет с таким названием уже существует")),
+                    Some(detail) => Ok(error(StatusCode::UNPROCESSABLE_ENTITY,detail)),
+                    None => Ok(Json(result).into_response()),
+                }
+            }
+            Self::BulkRooms => {
+                if input["min_temp"].as_f64() >= input["max_temp"].as_f64() {
+                    return Ok(error(StatusCode::UNPROCESSABLE_ENTITY,"Минимум должен быть ниже максимума"));
+                }
+                let result = super::offline_room_write::bulk_on(conn,&input)?;
+                match result.get("error").and_then(serde_json::Value::as_str) {
+                    Some(detail) => Ok(error(StatusCode::UNPROCESSABLE_ENTITY,detail)),
+                    None => Ok(Json(result).into_response()),
                 }
             }
         }
@@ -334,8 +437,8 @@ fn admin_on_copy(state: Snapshot, headers: HeaderMap, body: Bytes, operation: Ad
     // cookie values, credentials or arbitrary request headers.
     let audit = (|| -> rusqlite::Result<()> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute("INSERT INTO admin_audit(recorded_at,method,route,target,status) VALUES(strftime('%Y-%m-%dT%H:%M:%S+00:00','now'),'POST',?,'',?)",
-            rusqlite::params![operation.route(),i64::from(response.status().as_u16())])?;
+        tx.execute("INSERT INTO admin_audit(recorded_at,method,route,target,status) VALUES(strftime('%Y-%m-%dT%H:%M:%S+00:00','now'),?,?,?,?)",
+            rusqlite::params![operation.method(),operation.route(),operation.target(),i64::from(response.status().as_u16())])?;
         tx.execute("DELETE FROM admin_audit WHERE id <= (SELECT MAX(id)-20000 FROM admin_audit)",[])?;
         tx.commit()
     })();
@@ -441,6 +544,19 @@ async fn ingest(State(state): State<Snapshot>, method: Method, headers: HeaderMa
     result.unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR,"Internal Server Error"))
 }
 
+
+async fn bulk_rooms(State(state): State<Snapshot>, method: Method, headers: HeaderMap, body: Bytes) -> Response {
+    if !state.writable { return error(StatusCode::NOT_FOUND,"Not Found"); }
+    if method != Method::POST { return (StatusCode::METHOD_NOT_ALLOWED,[(header::ALLOW,"POST")],Json(json!({"detail":"Method Not Allowed"}))).into_response(); }
+    admin_write(state,headers,body,AdminWrite::BulkRooms).await
+}
+
+async fn patch_room(State(state): State<Snapshot>, method: Method, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>, body: Bytes) -> Response {
+    if !state.writable { return error(StatusCode::NOT_FOUND,"Not Found"); }
+    if method != Method::PATCH { return (StatusCode::METHOD_NOT_ALLOWED,[(header::ALLOW,"PATCH")],Json(json!({"detail":"Method Not Allowed"}))).into_response(); }
+    admin_write(state,headers,body,AdminWrite::PatchRoom(id)).await
+}
+
 pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let secret = std::env::var("TERMOKONTUR_SECRET")?;
     if secret.chars().count() < 32 || secret.starts_with("REPLACE_WITH_") {
@@ -454,6 +570,8 @@ pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dy
     } else { path };
     let state = Snapshot { path: path.canonicalize()?, secret: Arc::from(secret), writable };
     let api = Router::new().route("/api/rooms", any(rooms))
+        .route("/api/rooms/bulk", any(bulk_rooms))
+        .route("/api/rooms/{id}", any(patch_room))
         .route("/api/readings", any(readings))
         .route("/api/ingest", any(ingest))
         .route("/api/readings/{id}/corrections", any(corrections))

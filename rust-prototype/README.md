@@ -2,7 +2,7 @@
 
 Baseline: Python 1.5.54, commit 461673ceeed111c96411197ab5b75b9d8e7c4499.
 Experimental branch only; do not deploy via the regular installer or promote to stable.
-Version 1.18.0 on this branch follows the repository versioning rule.
+Version 1.19.0 on this branch follows the repository versioning rule.
 
 ## Run
 
@@ -96,7 +96,7 @@ POST /api/readings accepts representative Python-compatible inputs with
 admin cookie, origin checks, active-room validation and administrative
 audit entries. Existing `--serve-offline` remains read-only.
 This is a limited experiment: full request-validation parity, login,
-room PATCH and bulk HTTP writes, maintenance gates and production deployment remain open.
+maintenance gates and production deployment remain open.
 
 ### Home Assistant ingest
 
@@ -111,8 +111,10 @@ sensor enrollment, MQTT or production deployment.
 POST /api/rooms on the writable copy now shares the administrative session,
 origin checking, rollback and audit path used by manual readings. CI
 compares representative field errors, duplicates, defaults, and persisted
-catalog records with the Python service. Room PATCH and bulk HTTP routes
-are not yet available.
+catalog records with the Python service. PATCH /api/rooms/{room_id} and POST /api/rooms/bulk use the same
+transaction-owned authorization, audit and isolated writable database.
+Parity tests include history rollback and bulk duplicate handling. Full
+request-validation parity and production integration remain open.
 
 ## Compare
 
