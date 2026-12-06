@@ -65,13 +65,16 @@ fn invalid(errors: Vec<serde_json::Value>) -> Response {
     (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"detail":errors}))).into_response()
 }
 
-async fn rooms(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult) -> Response {
+async fn rooms(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult, body: Bytes) -> Response {
+    if state.writable && method == Method::POST {
+        return admin_write(state,headers,body,AdminWrite::CreateRoom).await;
+    }
     protected(state, method, headers, Some(query), Operation::Rooms).await
 }
 
 async fn readings(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult, body: Bytes) -> Response {
     if state.writable && method == Method::POST {
-        return manual_reading(state,headers,body).await;
+        return admin_write(state,headers,body,AdminWrite::ManualReading).await;
     }
     protected(state, method, headers, Some(query), Operation::Readings).await
 }
@@ -201,6 +204,105 @@ fn manual_payload(body: &[u8]) -> Result<serde_json::Value, Vec<serde_json::Valu
     Ok(json!({"room_id":room,"value":temperature,"source":"manual","reporter":"Администратор"}))
 }
 
+
+fn room_create_payload(body: &[u8]) -> Result<serde_json::Value, Vec<serde_json::Value>> {
+    use serde_json::Value;
+    let input: Value = serde_json::from_slice(body).map_err(|_| vec![json!({
+        "type":"json_invalid","loc":["body"],"msg":"Invalid JSON","input":null
+    })])?;
+    let mut errors = Vec::new();
+    let mut result = serde_json::Map::new();
+    for (name, default, min, max) in [
+        ("building",None,1,100), ("floor",Some(""),0,30),
+        ("name",None,1,100), ("kind",Some("Кабинет"),1,80),
+    ] {
+        match input.get(name) {
+            None => match default {
+                Some(v) => { result.insert(name.into(),json!(v)); },
+                None => errors.push(json!({"type":"missing","loc":["body",name],"msg":"Field required","input":input})),
+            },
+            Some(v) => match v.as_str() {
+                Some(s) if s.chars().count() < min => errors.push(json!({"type":"string_too_short","loc":["body",name],"msg":format!("String should have at least {min} character{}",if min==1 {""} else {"s"}),"input":v,"ctx":{"min_length":min}})),
+                Some(s) if s.chars().count() > max => errors.push(json!({"type":"string_too_long","loc":["body",name],"msg":format!("String should have at most {max} characters"),"input":v,"ctx":{"max_length":max}})),
+                Some(s) => { result.insert(name.into(),json!(s)); },
+                None => errors.push(json!({"type":"string_type","loc":["body",name],"msg":"Input should be a valid string","input":v})),
+            },
+        }
+    }
+    for (name, default) in [("min_temp",18.0),("max_temp",24.0)] {
+        match input.get(name) {
+            None => { result.insert(name.into(),json!(default)); },
+            Some(v) => {
+                let number = v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                    .or_else(|| v.as_bool().map(|b| if b {1.0} else {0.0}));
+                match number {
+                    Some(n) if !n.is_finite() => errors.push(json!({"type":"finite_number","loc":["body",name],"msg":"Input should be a finite number","input":v})),
+                    Some(n) if n < -40.0 => errors.push(json!({"type":"greater_than_equal","loc":["body",name],"msg":"Input should be greater than or equal to -40","input":v,"ctx":{"ge":-40.0}})),
+                    Some(n) if n > 60.0 => errors.push(json!({"type":"less_than_equal","loc":["body",name],"msg":"Input should be less than or equal to 60","input":v,"ctx":{"le":60.0}})),
+                    Some(n) => { result.insert(name.into(),json!(n)); },
+                    None if v.is_string() => errors.push(json!({"type":"float_parsing","loc":["body",name],"msg":"Input should be a valid number, unable to parse string as a number","input":v})),
+                    None => errors.push(json!({"type":"float_type","loc":["body",name],"msg":"Input should be a valid number","input":v})),
+                }
+            }
+        }
+    }
+    if !errors.is_empty() { return Err(errors); }
+    Ok(Value::Object(result))
+}
+
+#[derive(Clone,Copy)]
+enum AdminWrite {
+    ManualReading,
+    CreateRoom,
+}
+
+impl AdminWrite {
+    fn route(self) -> &'static str {
+        match self {
+            Self::ManualReading => "/api/readings",
+            Self::CreateRoom => "/api/rooms",
+        }
+    }
+
+    fn response(self, conn: &Connection, body: &[u8]) -> Result<Response, Box<dyn Error>> {
+        let input = match self {
+            Self::ManualReading => manual_payload(body),
+            Self::CreateRoom => room_create_payload(body),
+        };
+        let input = match input {
+            Ok(value) => value,
+            Err(errors) => return Ok(invalid(errors)),
+        };
+        match self {
+            Self::ManualReading => {
+                let result = super::offline_write::add_reading_on(conn,&input)?;
+                match result.get("error").and_then(serde_json::Value::as_str) {
+                    Some(detail) => Ok(error(StatusCode::UNPROCESSABLE_ENTITY,detail)),
+                    None => Ok((StatusCode::CREATED,Json(result["reading"].clone())).into_response()),
+                }
+            }
+            Self::CreateRoom => {
+                // Python trims strings, then checks empty names before min/max.
+                for name in ["building","name","kind"] {
+                    if input[name].as_str().is_none_or(|s| s.trim().is_empty()) {
+                        return Ok(error(StatusCode::UNPROCESSABLE_ENTITY,"Заполните название, корпус и тип помещения"));
+                    }
+                }
+                if input["min_temp"].as_f64() >= input["max_temp"].as_f64() {
+                    return Ok(error(StatusCode::UNPROCESSABLE_ENTITY,"Минимум должен быть ниже максимума"));
+                }
+                let result = super::offline_room_write::create_on(conn,&input)?;
+                match result.get("error").and_then(serde_json::Value::as_str) {
+                    Some("Кабинет с таким названием уже есть в этом корпусе") =>
+                        Ok(error(StatusCode::CONFLICT,"Кабинет с таким названием уже есть в этом корпусе")),
+                    Some(detail) => Ok(error(StatusCode::UNPROCESSABLE_ENTITY,detail)),
+                    None => Ok((StatusCode::CREATED,Json(result)).into_response()),
+                }
+            }
+        }
+    }
+}
+
 fn verify_origin(headers: &HeaderMap) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else { return true; };
     let Ok(origin) = origin.to_str() else { return false; };
@@ -209,7 +311,7 @@ fn verify_origin(headers: &HeaderMap) -> bool {
     origin == format!("http://{host}") || origin == format!("https://{host}")
 }
 
-fn manual_on_copy(state: Snapshot, headers: HeaderMap, body: Bytes) -> Result<Response, Box<dyn Error>> {
+fn admin_on_copy(state: Snapshot, headers: HeaderMap, body: Bytes, operation: AdminWrite) -> Result<Response, Box<dyn Error>> {
     let Some(token) = cookie(&headers) else { return Ok(error(StatusCode::UNAUTHORIZED,"Войдите как администратор")); };
     let mut conn = Connection::open_with_flags(&state.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     conn.busy_timeout(Duration::from_secs(15))?;
@@ -225,24 +327,15 @@ fn manual_on_copy(state: Snapshot, headers: HeaderMap, body: Bytes) -> Result<Re
     let response = if body.len() > 65536 {
         error(StatusCode::PAYLOAD_TOO_LARGE,"Request body too large")
     } else {
-        match manual_payload(&body) {
-            Err(errors) => invalid(errors),
-            Ok(input) => {
-                let result = super::offline_write::add_reading_on(&tx,&input)?;
-                match result.get("error").and_then(serde_json::Value::as_str) {
-                    Some(detail) => error(StatusCode::UNPROCESSABLE_ENTITY,detail),
-                    None => (StatusCode::CREATED,Json(result["reading"].clone())).into_response(),
-                }
-            }
-        }
+        operation.response(&tx,&body)?
     };
-    tx.commit()?;
+    if response.status().is_success() { tx.commit()?; } else { tx.rollback()?; }
     // Match Python's separate, best-effort operational audit. Never log bodies,
     // cookie values, credentials or arbitrary request headers.
     let audit = (|| -> rusqlite::Result<()> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute("INSERT INTO admin_audit(recorded_at,method,route,target,status) VALUES(strftime('%Y-%m-%dT%H:%M:%S+00:00','now'),'POST','/api/readings','',?)",
-            [i64::from(response.status().as_u16())])?;
+        tx.execute("INSERT INTO admin_audit(recorded_at,method,route,target,status) VALUES(strftime('%Y-%m-%dT%H:%M:%S+00:00','now'),'POST',?,'',?)",
+            rusqlite::params![operation.route(),i64::from(response.status().as_u16())])?;
         tx.execute("DELETE FROM admin_audit WHERE id <= (SELECT MAX(id)-20000 FROM admin_audit)",[])?;
         tx.commit()
     })();
@@ -250,9 +343,9 @@ fn manual_on_copy(state: Snapshot, headers: HeaderMap, body: Bytes) -> Result<Re
     Ok(response)
 }
 
-async fn manual_reading(state: Snapshot, headers: HeaderMap, body: Bytes) -> Response {
+async fn admin_write(state: Snapshot, headers: HeaderMap, body: Bytes, operation: AdminWrite) -> Response {
     let result = tokio::task::spawn_blocking(move || {
-        manual_on_copy(state,headers,body).unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR,"Internal Server Error"))
+        admin_on_copy(state,headers,body,operation).unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR,"Internal Server Error"))
     }).await;
     result.unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR,"Internal Server Error"))
 }
