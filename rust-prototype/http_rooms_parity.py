@@ -138,6 +138,43 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
                             assert datetime.fromisoformat(obj.pop("observed_at")).utcoffset().total_seconds() == 0
                     assert (actual.status_code,a) == (expected.status_code,e), (payload, actual.status_code,a,expected.status_code,e)
                     assert actual.headers["cache-control"] == expected.headers["cache-control"]
+
+                # Integration keys are synthetic and written only to test databases.
+                from termokontur import settings
+                key = "synthetic-ingest-key-" + "x" * 32
+                payload = {"room_id":1,"value":22,"device":"Датчик","event_id":"evt-1"}
+                for path in (source,destination):
+                    with closing(sqlite3.connect(path)) as conn:
+                        conn.execute("DELETE FROM settings WHERE key='ingest_key'")
+                        conn.commit()
+                actual = rust.post("/api/ingest",json=payload)
+                expected = python.post("/api/ingest",json=payload)
+                assert (actual.status_code,actual.json()) == (expected.status_code,expected.json())
+                assert actual.status_code == 503
+                settings.set_secret("ingest_key",key)
+                with closing(sqlite3.connect(destination)) as conn:
+                    conn.execute("INSERT INTO settings(key,value) VALUES('ingest_key',?)",(key,))
+                    conn.commit()
+                for supplied, data in [
+                    (None,payload), ("wrong",payload), (key,payload),
+                    (key,{**payload,"value":23}),
+                    (key,{**payload,"device":"Другой датчик"}),
+                    (key,{**payload,"event_id":None}),
+                    (key,{**payload,"room_id":2}),
+                    (key,{**payload,"room_id":999}),
+                    (key,{**payload,"device":"x"*129}),
+                    (key,{**payload,"event_id":"x"*129}),
+                ]:
+                    headers = {} if supplied is None else {"X-API-Key":supplied}
+                    actual = rust.post("/api/ingest",headers=headers,json=data)
+                    expected = python.post("/api/ingest",headers=headers,json=data)
+                    a,e = actual.json(),expected.json()
+                    if expected.status_code == 200:
+                        from datetime import datetime
+                        for obj in (a,e):
+                            assert datetime.fromisoformat(obj["reading"].pop("observed_at")).utcoffset().total_seconds() == 0
+                    assert (actual.status_code,a) == (expected.status_code,e), (data,actual.status_code,a,expected.status_code,e)
+                print("Protected HA ingest and external ID parity passed")
         finally:
             server.terminate()
             server.wait(timeout=10)

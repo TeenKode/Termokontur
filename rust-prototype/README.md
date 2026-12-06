@@ -2,7 +2,7 @@
 
 Baseline: Python 1.5.54, commit 461673ceeed111c96411197ab5b75b9d8e7c4499.
 Experimental branch only; do not deploy via the regular installer or promote to stable.
-Version 1.16.0 on this branch follows the repository versioning rule.
+Version 1.17.0 on this branch follows the repository versioning rule.
 
 ## Run
 
@@ -97,6 +97,14 @@ admin cookie, origin checks, active-room validation and administrative
 audit entries. Existing `--serve-offline` remains read-only.
 This is a limited experiment: full request-validation parity, login,
 room HTTP writes, maintenance gates and production deployment remain open.
+
+### Home Assistant ingest
+
+The writable snapshot also accepts POST /api/ingest with its existing
+SQLite ingest key, validates representative Python inputs, and uses the
+same room/device/event namespace and SHA-256 external ID. Repeated events
+return the original reading without a duplicate. This is not ESP-IDF
+sensor enrollment, MQTT or production deployment.
 
 ## Compare
 

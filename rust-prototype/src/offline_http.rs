@@ -8,7 +8,7 @@ use axum::{
     routing::any,
     Json, Router,
 };
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde_json::json;
 use std::{collections::HashMap, error::Error, path::{Path, PathBuf}, sync::Arc, time::{Duration, SystemTime, UNIX_EPOCH}};
 
@@ -257,6 +257,97 @@ async fn manual_reading(state: Snapshot, headers: HeaderMap, body: Bytes) -> Res
     result.unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR,"Internal Server Error"))
 }
 
+
+fn ingest_payload(body: &[u8]) -> Result<serde_json::Value, Vec<serde_json::Value>> {
+    use serde_json::Value;
+    let mut payload = manual_payload(body)?;
+    let input: Value = serde_json::from_slice(body).expect("already parsed");
+    let mut errors = Vec::new();
+    let mut string = |name: &str, nullable: bool| -> Option<String> {
+        match input.get(name) {
+            None => None,
+            Some(Value::Null) if nullable => None,
+            Some(v) => match v.as_str() {
+                Some(text) if text.chars().count() <= 128 => Some(text.to_owned()),
+                Some(_) => {
+                    errors.push(json!({"type":"string_too_long","loc":["body",name],"msg":"String should have at most 128 characters","input":v,"ctx":{"max_length":128}}));
+                    None
+                }
+                None => {
+                    errors.push(json!({"type":"string_type","loc":["body",name],"msg":"Input should be a valid string","input":v}));
+                    None
+                }
+            }
+        }
+    };
+    let device = string("device",false).unwrap_or_default();
+    let event = string("event_id",true);
+    if !errors.is_empty() { return Err(errors); }
+    let external_id = event.filter(|v| !v.is_empty()).map(|event| {
+        use std::fmt::Write;
+        // Python's existing protocol uses literal backslash-zero delimiters.
+        let identity = format!("{}\\0{}\\0{}",payload["room_id"],device,event);
+        let hash = ring::digest::digest(&ring::digest::SHA256,identity.as_bytes());
+        let mut id = String::from("ha:");
+        for byte in hash.as_ref() { let _ = write!(id,"{byte:02x}"); }
+        id
+    });
+    payload["source"] = json!("ha");
+    payload["reporter"] = json!(device);
+    payload["external_id"] = json!(external_id);
+    Ok(payload)
+}
+
+fn same_secret(expected: &str, provided: &str) -> bool {
+    // HMAC verification provides a constant-time comparison of fixed-length tags.
+    use ring::hmac;
+    let message = b"termokontur-ingest-key-check";
+    let expected = hmac::Key::new(hmac::HMAC_SHA256,expected.as_bytes());
+    let provided = hmac::Key::new(hmac::HMAC_SHA256,provided.as_bytes());
+    let tag = hmac::sign(&provided,message);
+    hmac::verify(&expected,message,tag.as_ref()).is_ok()
+}
+
+fn ingest_on_copy(state: Snapshot, headers: HeaderMap, body: Bytes) -> Result<Response, Box<dyn Error>> {
+    if body.len() > 65536 { return Ok(error(StatusCode::PAYLOAD_TOO_LARGE,"Request body too large")); }
+    let payload = match ingest_payload(&body) {
+        Ok(v) => v,
+        Err(errors) => return Ok(invalid(errors)),
+    };
+    let mut conn = Connection::open_with_flags(&state.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.busy_timeout(Duration::from_secs(15))?;
+    conn.pragma_update(None,"foreign_keys",true)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let expected: Option<String> = tx.query_row("SELECT value FROM settings WHERE key='ingest_key'",[],|r| r.get(0)).optional()?;
+    let Some(expected) = expected.filter(|s| s.chars().count()>=20 && !s.starts_with("REPLACE_WITH_")) else {
+        return Ok(error(StatusCode::SERVICE_UNAVAILABLE,"Приём от датчиков не настроен"));
+    };
+    let mut values = headers.get_all("x-api-key").iter();
+    let provided = values.next().and_then(|v| v.to_str().ok());
+    if values.next().is_some() || provided.is_none_or(|s| s.is_empty() || !same_secret(&expected,s)) {
+        return Ok(error(StatusCode::UNAUTHORIZED,"Неверный ключ"));
+    }
+    let result = super::offline_write::add_reading_on(&tx,&payload)?;
+    if let Some(detail) = result.get("error").and_then(serde_json::Value::as_str) {
+        return Ok(error(StatusCode::UNPROCESSABLE_ENTITY,detail));
+    }
+    tx.commit()?;
+    Ok(Json(result).into_response())
+}
+
+async fn ingest(State(state): State<Snapshot>, method: Method, headers: HeaderMap, body: Bytes) -> Response {
+    if !state.writable {
+        return error(StatusCode::NOT_FOUND,"Not Found");
+    }
+    if method != Method::POST {
+        return (StatusCode::METHOD_NOT_ALLOWED,[(header::ALLOW,"POST")],Json(json!({"detail":"Method Not Allowed"}))).into_response();
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        ingest_on_copy(state,headers,body).unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR,"Internal Server Error"))
+    }).await;
+    result.unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR,"Internal Server Error"))
+}
+
 pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let secret = std::env::var("TERMOKONTUR_SECRET")?;
     if secret.chars().count() < 32 || secret.starts_with("REPLACE_WITH_") {
@@ -271,6 +362,7 @@ pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dy
     let state = Snapshot { path: path.canonicalize()?, secret: Arc::from(secret), writable };
     let api = Router::new().route("/api/rooms", any(rooms))
         .route("/api/readings", any(readings))
+        .route("/api/ingest", any(ingest))
         .route("/api/readings/{id}/corrections", any(corrections))
         .with_state(state)
         .layer(middleware::from_fn(super::security_headers));
