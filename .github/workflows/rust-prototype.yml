@@ -24,16 +24,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable && rustup default stable && rustup component add clippy
-      - name: Resolve dependencies (bootstrap only)
-        run: |
-          if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi
-          echo 'LOCKFILE_BEGIN'
-          cat Cargo.lock
-          echo 'LOCKFILE_END'
+      - run: cargo metadata --locked --format-version 1 > /dev/null
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo build --locked --release
-      - run: python3 -m py_compile benchmark.py health_parity.py rooms_parity.py readings_parity.py
+      - run: python3 -m py_compile benchmark.py health_parity.py rooms_parity.py readings_parity.py auth_parity.py
       - name: Smoke test HTTP
         run: |
           ./target/release/termokontur-prototype &
@@ -54,6 +49,8 @@ jobs:
         with:
           name: python-contract
           path: rust-prototype/contract.json
+      - name: Compare offline authentication with Python
+        run: PYTHONPATH="$GITHUB_WORKSPACE" python auth_parity.py
       - name: Compare offline room catalog with Python
         run: PYTHONPATH="$GITHUB_WORKSPACE" python rooms_parity.py
       - name: Compare offline reading history with Python

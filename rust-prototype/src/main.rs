@@ -1,4 +1,6 @@
 //! Isolated experiment, not a production replacement.
+mod auth;
+
 use axum::{
     http::{header, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
@@ -195,6 +197,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 .with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; })
                 .await?;
         }
+        [flag, path] if flag == "--check-auth" => {
+            auth::check(Path::new(path))?;
+        }
         [flag, path] if flag == "--check-db" => {
             let count = check_db(Path::new(path))?;
             println!("{}", json!({"ok": true, "rooms": count}));
@@ -217,7 +222,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let id: i64 = id.to_str().ok_or("reading ID is not UTF-8")?.parse()?;
             println!("{}", json!(reading_corrections(Path::new(path), id)?));
         }
-        _ => return Err("Usage: termokontur-prototype [--check-db OFFLINE_COPY | --list-rooms OFFLINE_COPY [--include-inactive] | --bound-rooms OFFLINE_COPY USER_ID | --list-readings OFFLINE_COPY [--room-id ID] [--limit N] | --reading-corrections OFFLINE_COPY ID]".into()),
+        _ => return Err("Usage: termokontur-prototype [--check-auth OFFLINE_COPY | --check-db OFFLINE_COPY | --list-rooms OFFLINE_COPY [--include-inactive] | --bound-rooms OFFLINE_COPY USER_ID | --list-readings OFFLINE_COPY [--room-id ID] [--limit N] | --reading-corrections OFFLINE_COPY ID]".into()),
     }
     Ok(())
 }

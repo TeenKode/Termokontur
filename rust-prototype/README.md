@@ -2,7 +2,7 @@
 
 Baseline: Python 1.5.54, commit 461673ceeed111c96411197ab5b75b9d8e7c4499.
 Experimental branch only; do not deploy via the regular installer or promote to stable.
-Version 1.9.0 on this branch follows the repository versioning rule.
+Version 1.10.0 on this branch follows the repository versioning rule.
 
 ## Run
 
@@ -44,6 +44,17 @@ Corrections return null for an unknown reading and an array for a known reading.
 The JSON output contains personal information if the copy contains MAX users;
 handle it accordingly. This is not an authenticated HTTP API and does not make
 production catalog functionality available.
+
+## Offline authentication parity
+
+Run `PYTHONPATH=.. python auth_parity.py` after a release build. This checks
+PBKDF2-SHA256 password hashes, HMAC-SHA256 cookies, building scope, expired
+and revoked sessions, password rotation and building-key rotation using a
+synthetic backup. `--check-auth OFFLINE_COPY` reads bounded JSON from stdin
+(password mode or session mode), with the signing secret in the environment.
+It never issues cookies or modifies the database. Do not use production secrets
+or expose this experiment as a login service. HTTP authentication is not yet
+implemented.
 
 ## Compare
 
