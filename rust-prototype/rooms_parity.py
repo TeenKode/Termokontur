@@ -58,6 +58,56 @@ def main():
         failed = subprocess.run([str(binary), '--bound-rooms', str(missing), '10'], capture_output=True)
         assert failed.returncode != 0 and not missing.exists()
         print('Offline catalog and MAX bindings parity passed')
+        room_write_parity(binary, source, backup, temp)
+
+
+def room_write_parity(binary, source, backup, temp):
+    from termokontur import db
+    current = backup
+
+    def normalize(room):
+        return {k:v for k,v in room.items() if k != "created_at"}
+
+    def call(flag, payload, expected, index):
+        nonlocal current
+        before = hashlib.sha256(current.read_bytes()).digest()
+        dest = Path(temp) / f"room-write-{index}.sqlite3"
+        result = subprocess.run([str(binary), flag, str(current), str(dest)],
+                                input=json.dumps(payload), text=True, capture_output=True, check=True)
+        actual = json.loads(result.stdout)
+        assert normalize(actual) == normalize(expected), (payload, actual, expected)
+        assert hashlib.sha256(current.read_bytes()).digest() == before
+        if "error" in expected:
+            assert not dest.exists()
+            return
+        with closing(sqlite3.connect(dest)) as rust, db.connect() as python:
+            assert rust.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+            assert not rust.execute("PRAGMA foreign_key_check").fetchall()
+            for query in (
+                "SELECT id,building,floor,name,kind,min_temp,max_temp,active FROM rooms ORDER BY id",
+                "SELECT room_id,active FROM room_activity ORDER BY id",
+            ):
+                assert rust.execute(query).fetchall() == [tuple(r) for r in python.execute(query)]
+        current = dest
+
+    create = "--create-room-copy"
+    patch = "--patch-room-copy"
+    payload = {"building":" Школа ", "name":" 301 ", "floor":" 3 "}
+    created = db.create_room("Школа", "3", "301", "Кабинет", 18, 24)
+    call(create, payload, created, 0)
+    call(create, payload, {"error":"Кабинет с таким названием уже есть в этом корпусе"}, 1)
+    changes = {"active":False, "name":"302", "min_temp":17.5}
+    call(patch, {"room_id":created["id"],"patch":changes}, db.update_room(created["id"],changes), 2)
+    call(patch, {"room_id":created["id"],"patch":{"active":False}}, db.update_room(created["id"],{"active":False}), 3)
+    # A uniqueness violation after writing room_activity must roll back both.
+    call(patch, {"room_id":created["id"],"patch":{"active":True,"name":"203"}},
+         {"error":"Кабинет с таким названием уже существует"}, 4)
+    call(patch, {"room_id":created["id"],"patch":{"active":True}}, db.update_room(created["id"],{"active":True}), 5)
+    call(patch, {"room_id":999,"patch":{"active":False}}, {"error":"Кабинет не найден"}, 6)
+    call(patch, {"room_id":created["id"],"patch":{"min_temp":30}}, {"error":"Неверный диапазон температуры"}, 7)
+    with closing(sqlite3.connect(current)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM room_activity WHERE room_id=?", (created["id"],)).fetchone() == (2,)
+    print("Transactional room create and patch parity passed")
 
 
 if __name__ == '__main__':
