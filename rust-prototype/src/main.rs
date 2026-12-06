@@ -1,5 +1,6 @@
 //! Isolated experiment, not a production replacement.
 mod auth;
+mod offline_http;
 
 use axum::{
     http::{header, HeaderValue, Method, StatusCode},
@@ -26,8 +27,10 @@ async fn health(method: Method) -> Response {
 }
 
 async fn security_headers(request: axum::extract::Request, next: Next) -> Response {
+    let no_store = request.uri().path().starts_with("/api/");
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
+    if no_store { headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store")); }
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
@@ -59,6 +62,10 @@ fn list_rooms(path: &Path, include_inactive: bool) -> Result<Vec<Value>, Box<dyn
     conn.busy_timeout(Duration::from_secs(15))?;
     conn.pragma_update(None, "query_only", true)?;
     conn.execute_batch("BEGIN")?;
+    list_rooms_on(&conn, include_inactive)
+}
+
+fn list_rooms_on(conn: &Connection, include_inactive: bool) -> Result<Vec<Value>, Box<dyn Error>> {
     let mut users: HashMap<i64, Vec<Value>> = HashMap::new();
     {
         let mut stmt = conn.prepare("SELECT b.room_id, b.user_id, COALESCE(u.first_name, '') AS first_name, COALESCE(u.last_name, '') AS last_name, COALESCE(u.username, '') AS username FROM max_bindings b LEFT JOIN max_users u ON u.user_id=b.user_id ORDER BY CASE WHEN COALESCE(u.first_name, '')='' AND COALESCE(u.last_name, '')='' THEN 1 ELSE 0 END, u.last_name COLLATE NOCASE, u.first_name COLLATE NOCASE, b.user_id")?;
@@ -197,6 +204,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 .with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; })
                 .await?;
         }
+        [flag, path] if flag == "--serve-offline" => {
+            offline_http::serve(Path::new(path)).await?;
+        }
         [flag, path] if flag == "--check-auth" => {
             auth::check(Path::new(path))?;
         }
@@ -222,7 +232,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let id: i64 = id.to_str().ok_or("reading ID is not UTF-8")?.parse()?;
             println!("{}", json!(reading_corrections(Path::new(path), id)?));
         }
-        _ => return Err("Usage: termokontur-prototype [--check-auth OFFLINE_COPY | --check-db OFFLINE_COPY | --list-rooms OFFLINE_COPY [--include-inactive] | --bound-rooms OFFLINE_COPY USER_ID | --list-readings OFFLINE_COPY [--room-id ID] [--limit N] | --reading-corrections OFFLINE_COPY ID]".into()),
+        _ => return Err("Usage: termokontur-prototype [--serve-offline OFFLINE_COPY | --check-auth OFFLINE_COPY | --check-db OFFLINE_COPY | --list-rooms OFFLINE_COPY [--include-inactive] | --bound-rooms OFFLINE_COPY USER_ID | --list-readings OFFLINE_COPY [--room-id ID] [--limit N] | --reading-corrections OFFLINE_COPY ID]".into()),
     }
     Ok(())
 }
