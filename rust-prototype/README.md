@@ -2,7 +2,7 @@
 
 Baseline: Python 1.5.54, commit 461673ceeed111c96411197ab5b75b9d8e7c4499.
 Experimental branch only; do not deploy via the regular installer or promote to stable.
-Version 1.13.0 on this branch follows the repository versioning rule.
+Version 1.14.0 on this branch follows the repository versioning rule.
 
 ## Run
 
@@ -77,6 +77,15 @@ temperature/source constraints, preserves reporter truncation, and implements
 external-ID deduplication and conflict rejection. Domain errors return JSON
 and remove the new copy. It does not provide HTTP writes, audit logging,
 notifications, or production deployment. CI compares it with Python writes.
+
+### Room writes
+
+`--create-room-copy OFFLINE_COPY NEW_COPY` accepts room fields as JSON.
+`--patch-room-copy OFFLINE_COPY NEW_COPY` accepts
+`{"room_id":1,"patch":{"active":false}}`. These reuse the isolated copy
+mechanism; activation history and catalog changes commit together. Bulk
+creation, HTTP request validation, authentication and auditing of writes
+are not yet exposed.
 
 ## Compare
 

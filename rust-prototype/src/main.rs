@@ -2,6 +2,7 @@
 mod auth;
 mod offline_http;
 mod offline_write;
+mod offline_room_write;
 
 use axum::{
     http::{header, HeaderValue, Method, StatusCode},
@@ -217,7 +218,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
             offline_http::serve(Path::new(path)).await?;
         }
         [flag, source, target] if flag == "--write-reading-copy" => {
-            offline_write::write_copy(Path::new(source), Path::new(target))?;
+            offline_write::write_copy(Path::new(source), Path::new(target), offline_write::add_reading)?;
+        }
+        [flag, source, target] if flag == "--create-room-copy" => {
+            offline_write::write_copy(Path::new(source), Path::new(target), offline_room_write::create)?;
+        }
+        [flag, source, target] if flag == "--patch-room-copy" => {
+            offline_write::write_copy(Path::new(source), Path::new(target), offline_room_write::patch)?;
         }
         [flag, path] if flag == "--check-auth" => {
             auth::check(Path::new(path))?;
@@ -244,7 +251,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let id: i64 = id.to_str().ok_or("reading ID is not UTF-8")?.parse()?;
             println!("{}", json!(reading_corrections(Path::new(path), id)?));
         }
-        _ => return Err("Usage: termokontur-prototype [--serve-offline OFFLINE_COPY | --write-reading-copy OFFLINE_COPY NEW_COPY | --check-auth OFFLINE_COPY | --check-db OFFLINE_COPY | --list-rooms OFFLINE_COPY [--include-inactive] | --bound-rooms OFFLINE_COPY USER_ID | --list-readings OFFLINE_COPY [--room-id ID] [--limit N] | --reading-corrections OFFLINE_COPY ID]".into()),
+        _ => return Err("Usage: termokontur-prototype [--serve-offline OFFLINE_COPY | --write-reading-copy OFFLINE_COPY NEW_COPY | --create-room-copy OFFLINE_COPY NEW_COPY | --patch-room-copy OFFLINE_COPY NEW_COPY | --check-auth OFFLINE_COPY | --check-db OFFLINE_COPY | --list-rooms OFFLINE_COPY [--include-inactive] | --bound-rooms OFFLINE_COPY USER_ID | --list-readings OFFLINE_COPY [--room-id ID] [--limit N] | --reading-corrections OFFLINE_COPY ID]".into()),
     }
     Ok(())
 }

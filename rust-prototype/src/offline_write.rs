@@ -20,7 +20,7 @@ fn reject(detail: &str) -> Value {
     json!({"error":detail})
 }
 
-fn add_reading(conn: &mut Connection, input: &Value) -> Result<Value, Box<dyn Error>> {
+pub fn add_reading(conn: &mut Connection, input: &Value) -> Result<Value, Box<dyn Error>> {
     let room_id = input.get("room_id").and_then(Value::as_i64).ok_or("room_id must be an integer")?;
     let value = input.get("value").and_then(Value::as_f64).ok_or("value must be numeric")?;
     let source = input.get("source").and_then(Value::as_str).ok_or("source must be a string")?;
@@ -74,7 +74,9 @@ fn add_reading(conn: &mut Connection, input: &Value) -> Result<Value, Box<dyn Er
     Ok(json!({"reading":reading,"inserted":inserted}))
 }
 
-pub fn write_copy(source: &Path, target: &Path) -> Result<(), Box<dyn Error>> {
+type Mutation = fn(&mut Connection, &Value) -> Result<Value, Box<dyn Error>>;
+
+pub fn write_copy(source: &Path, target: &Path, operation: Mutation) -> Result<(), Box<dyn Error>> {
     let mut input = String::new();
     io::stdin().take(65537).read_to_string(&mut input)?;
     if input.len() > 65536 { return Err("input exceeds 64 KiB".into()); }
@@ -83,13 +85,20 @@ pub fn write_copy(source: &Path, target: &Path) -> Result<(), Box<dyn Error>> {
     src.busy_timeout(Duration::from_secs(15))?;
     // Exclusive file creation prevents replacing the input, an existing database
     // or a symlink. A failed operation removes only this newly created file.
-    OpenOptions::new().write(true).create_new(true).open(target)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(target)?;
     let result = (|| -> Result<Value, Box<dyn Error>> {
         let mut dst = Connection::open_with_flags(target, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         dst.busy_timeout(Duration::from_secs(15))?;
         Backup::new(&src, &mut dst)?.run_to_completion(128, Duration::from_millis(10), None)?;
         dst.pragma_update(None, "journal_mode", "DELETE")?;
-        add_reading(&mut dst, &input)
+        operation(&mut dst, &input)
     })();
     match result {
         Ok(value) => {
