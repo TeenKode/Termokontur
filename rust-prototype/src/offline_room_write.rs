@@ -83,11 +83,17 @@ pub fn create_on(conn: &Connection, input: &Value) -> Result<Value, Box<dyn Erro
 }
 
 pub fn patch(conn: &mut Connection, input: &Value) -> Result<Value, Box<dyn Error>> {
-    let id = input.get("room_id").and_then(Value::as_i64).ok_or("room_id must be an integer")?;
-    let changes = input.get("patch").and_then(Value::as_object).ok_or("patch must be an object")?;
     conn.pragma_update(None,"foreign_keys",true)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let Some(mut room) = room_on(&tx,id)? else { return Ok(reject("Кабинет не найден")); };
+    let result = patch_on(&tx,input)?;
+    if result.get("error").is_none() { tx.commit()?; }
+    Ok(result)
+}
+
+pub fn patch_on(conn: &Connection, input: &Value) -> Result<Value, Box<dyn Error>> {
+    let id = input.get("room_id").and_then(Value::as_i64).ok_or("room_id must be an integer")?;
+    let changes = input.get("patch").and_then(Value::as_object).ok_or("patch must be an object")?;
+    let Some(mut room) = room_on(conn,id)? else { return Ok(reject("Кабинет не найден")); };
     let old_active = room["active"].as_i64().ok_or("invalid active flag")?;
     // Validate only supplied values. Existing legacy text is not normalized
     // on an unrelated patch, just as the Python endpoint preserves it.
@@ -123,21 +129,28 @@ pub fn patch(conn: &mut Connection, input: &Value) -> Result<Value, Box<dyn Erro
         min,max,active:room["active"].as_i64().ok_or("invalid active flag")?,
     };
     if data.active != old_active {
-        tx.execute("INSERT INTO room_activity(room_id,changed_at,active) VALUES(?,strftime('%Y-%m-%dT%H:%M:%S+00:00','now'),?)",params![id,data.active])?;
+        conn.execute("INSERT INTO room_activity(room_id,changed_at,active) VALUES(?,strftime('%Y-%m-%dT%H:%M:%S+00:00','now'),?)",params![id,data.active])?;
     }
-    match tx.execute("UPDATE rooms SET building=?,floor=?,name=?,kind=?,min_temp=?,max_temp=?,active=? WHERE id=?",
+    match conn.execute("UPDATE rooms SET building=?,floor=?,name=?,kind=?,min_temp=?,max_temp=?,active=? WHERE id=?",
         params![data.building,data.floor,data.name,data.kind,data.min,data.max,data.active,id]) {
         Ok(_) => {},
         Err(err) if err.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) =>
             return Ok(reject("Кабинет с таким названием уже существует")),
         Err(err) => return Err(err.into()),
     }
-    let room = room_on(&tx,id)?.ok_or("updated room missing")?;
-    tx.commit()?;
+    let room = room_on(conn,id)?.ok_or("updated room missing")?;
     Ok(room)
 }
 
 pub fn bulk(conn: &mut Connection, input: &Value) -> Result<Value, Box<dyn Error>> {
+    conn.pragma_update(None,"foreign_keys",true)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let result = bulk_on(&tx,input)?;
+    if result.get("error").is_none() { tx.commit()?; }
+    Ok(result)
+}
+
+pub fn bulk_on(conn: &Connection, input: &Value) -> Result<Value, Box<dyn Error>> {
     use std::collections::HashSet;
     let names = input.get("names").and_then(Value::as_array).ok_or("names must be an array")?;
     if names.is_empty() || names.len() > 250 {
@@ -163,15 +176,12 @@ pub fn bulk(conn: &mut Connection, input: &Value) -> Result<Value, Box<dyn Error
         Ok(v) => v,
         Err(_) => return Ok(reject("Некорректные параметры помещений")),
     };
-    conn.pragma_update(None,"foreign_keys",true)?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut created = 0;
     let mut skipped = Vec::new();
     for name in normalized {
-        let changed = tx.execute("INSERT OR IGNORE INTO rooms(building,floor,name,kind,min_temp,max_temp,created_at) VALUES(?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%S+00:00','now'))",
+        let changed = conn.execute("INSERT OR IGNORE INTO rooms(building,floor,name,kind,min_temp,max_temp,created_at) VALUES(?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%S+00:00','now'))",
             params![data.building,data.floor,name,data.kind,data.min,data.max])?;
         if changed == 0 { skipped.push(name); } else { created += changed; }
     }
-    tx.commit()?;
     Ok(json!({"created":created,"skipped":skipped,"total":names.len()}))
 }
