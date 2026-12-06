@@ -1,0 +1,78 @@
+"""HTTP parity for protected room catalog on a synthetic offline copy."""
+from contextlib import closing
+import hashlib
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import tempfile
+import time
+
+import httpx
+from fastapi.testclient import TestClient
+from termokontur import auth, db
+from termokontur.app import create_app
+from termokontur.web import access
+
+
+def main():
+    binary = Path("target/release/termokontur-prototype").resolve()
+    with tempfile.TemporaryDirectory(prefix="tk-http-parity-") as tmp:
+        source = Path(tmp) / "source.sqlite3"
+        backup = Path(tmp) / "backup.sqlite3"
+        os.environ.update(TERMOKONTUR_DB=str(source),
+                          TERMOKONTUR_ADMIN_PASSWORD="synthetic-admin-123",
+                          TERMOKONTUR_SECRET="test-only-signing-secret-" + "a" * 40)
+        db.initialize()
+        auth.bootstrap()
+        with db.connect() as conn:
+            conn.executemany(
+                "INSERT INTO rooms(id,building,floor,name,kind,min_temp,max_temp,active,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                [(1,"Школа","","101","Кабинет",18,24,1,"2026-01-01"),
+                 (2,"Школа","","102","Кабинет",18,24,0,"2026-01-01")])
+        auth.save_building_account("viewer", "Школа", "viewer-test-123", None)
+        admin = access.session_cookie()
+        payload = f"v:viewer:{int(time.time())+3600}:abcdefghijklmnop"
+        viewer = payload + ":" + access._building_signature(payload, auth.building_account("viewer"))
+        revoked = access.session_cookie()
+        access._revoke(revoked)
+        with closing(sqlite3.connect(source)) as src, closing(sqlite3.connect(backup)) as dst:
+            src.backup(dst)
+        before = hashlib.sha256(backup.read_bytes()).digest()
+        with subprocess.Popen([str(binary), "--serve-offline", str(backup)]) as server:
+            try:
+                with httpx.Client(base_url="http://127.0.0.1:18092", timeout=5, trust_env=False) as rust, TestClient(create_app()) as python:
+                    deadline = time.monotonic()+15
+                    while True:
+                        try:
+                            if rust.get("/health").status_code == 200:
+                                break
+                        except httpx.TransportError:
+                            pass
+                        if time.monotonic() >= deadline or server.poll() is not None:
+                            raise RuntimeError("Offline Rust server did not start")
+                        time.sleep(.1)
+                    for token in (None, admin, viewer, revoked, "invalid"):
+                        headers = {"Cookie": "tk_session="+token} if token is not None else {}
+                        for query in ("", "?include_inactive=true", "?include_inactive=false", "?include_inactive=yes", "?include_inactive=invalid"):
+                            path = "/api/rooms"+query
+                            expected = python.get(path, headers=headers)
+                            actual = rust.get(path, headers=headers)
+                            assert (actual.status_code, actual.json()) == (expected.status_code, expected.json()), (path, expected.status_code, actual.status_code, expected.json(), actual.json())
+                            for name in ("cache-control", "x-content-type-options", "x-frame-options", "referrer-policy", "content-security-policy"):
+                                assert actual.headers[name] == expected.headers[name], name
+                    for method in ("POST", "PATCH", "DELETE", "OPTIONS"):
+                        # POST /api/rooms exists in Python but writes are deliberately
+                        # absent from this experimental Rust server.
+                        actual = rust.request(method, "/api/rooms", headers={"Cookie":"tk_session="+admin})
+                        assert actual.status_code == 405
+                    assert rust.get("/api/rooms", headers={"Cookie":f"tk_session={admin}; tk_session={viewer}"}).status_code == 401
+            finally:
+                server.terminate()
+                server.wait(timeout=10)
+        assert hashlib.sha256(backup.read_bytes()).digest() == before
+        print("Offline authenticated HTTP catalog parity passed")
+
+
+if __name__ == "__main__":
+    main()
