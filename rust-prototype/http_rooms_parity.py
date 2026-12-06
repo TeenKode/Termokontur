@@ -92,6 +92,65 @@ def main():
                 server.wait(timeout=10)
         assert hashlib.sha256(backup.read_bytes()).digest() == before
         print("Offline authenticated HTTP catalog and readings parity passed")
+        write_http_parity(binary, source, backup, Path(tmp) / "writable.sqlite3", admin, viewer, revoked)
+
+
+def write_http_parity(binary, source, backup, destination, admin, viewer, revoked):
+    """Only the explicitly created writable copy is affected by HTTP POST."""
+    before = hashlib.sha256(backup.read_bytes()).digest()
+    with subprocess.Popen([str(binary), "--serve-write-copy", str(backup), str(destination)]) as server:
+        try:
+            with httpx.Client(base_url="http://127.0.0.1:18092", timeout=5, trust_env=False) as rust, TestClient(create_app()) as python:
+                deadline = time.monotonic() + 15
+                while True:
+                    try:
+                        if rust.get("/health").status_code == 200:
+                            break
+                    except httpx.TransportError:
+                        pass
+                    if time.monotonic() >= deadline or server.poll() is not None:
+                        raise RuntimeError("Writable Rust server did not start")
+                    time.sleep(.1)
+                for token, origin, payload in [
+                    (None, None, {"room_id":1,"value":21}),
+                    (viewer, None, {"room_id":1,"value":21}),
+                    (revoked, None, {"room_id":1,"value":21}),
+                    (admin, "https://wrong.example", {"room_id":1,"value":21}),
+                    (admin, None, {"room_id":1,"value":21.25}),
+                    (admin, "http://testserver", {"room_id":1,"value":"-40"}),
+                    (admin, None, {"room_id":2,"value":21}),
+                    (admin, None, {"room_id":999,"value":21}),
+                    (admin, None, {"room_id":0,"value":21}),
+                    (admin, None, {"room_id":1,"value":61}),
+                    (admin, None, {"room_id":1}),
+                ]:
+                    headers = {"Host":"testserver"}
+                    if token is not None:
+                        headers["Cookie"] = "tk_session="+token
+                    if origin is not None:
+                        headers["Origin"] = origin
+                    expected = python.post("/api/readings",headers=headers,json=payload)
+                    actual = rust.post("/api/readings",headers=headers,json=payload)
+                    a, e = actual.json(), expected.json()
+                    if expected.status_code == 201:
+                        from datetime import datetime
+                        for obj in (a,e):
+                            assert datetime.fromisoformat(obj.pop("observed_at")).utcoffset().total_seconds() == 0
+                    assert (actual.status_code,a) == (expected.status_code,e), (payload, actual.status_code,a,expected.status_code,e)
+                    assert actual.headers["cache-control"] == expected.headers["cache-control"]
+        finally:
+            server.terminate()
+            server.wait(timeout=10)
+    assert hashlib.sha256(backup.read_bytes()).digest() == before
+    with closing(sqlite3.connect(source)) as py, closing(sqlite3.connect(destination)) as rs:
+        for query in (
+            "SELECT id,room_id,value,source,reporter,external_id FROM readings ORDER BY id",
+            "SELECT method,route,target,status FROM admin_audit ORDER BY id",
+        ):
+            assert rs.execute(query).fetchall() == py.execute(query).fetchall(), query
+        assert rs.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert not rs.execute("PRAGMA foreign_key_check").fetchall()
+    print("Protected HTTP manual reading write parity passed")
 
 
 if __name__ == "__main__":

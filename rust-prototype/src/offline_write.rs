@@ -21,6 +21,15 @@ fn reject(detail: &str) -> Value {
 }
 
 pub fn add_reading(conn: &mut Connection, input: &Value) -> Result<Value, Box<dyn Error>> {
+    conn.pragma_update(None, "foreign_keys", true)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let result = add_reading_on(&tx, input)?;
+    if result.get("error").is_none() { tx.commit()?; }
+    Ok(result)
+}
+
+// Caller owns a transaction and must roll it back on a rejected mutation.
+pub fn add_reading_on(conn: &Connection, input: &Value) -> Result<Value, Box<dyn Error>> {
     let room_id = input.get("room_id").and_then(Value::as_i64).ok_or("room_id must be an integer")?;
     let value = input.get("value").and_then(Value::as_f64).ok_or("value must be numeric")?;
     let source = input.get("source").and_then(Value::as_str).ok_or("source must be a string")?;
@@ -39,18 +48,16 @@ pub fn add_reading(conn: &mut Connection, input: &Value) -> Result<Value, Box<dy
         return Ok(reject("Неизвестный источник"));
     }
 
-    conn.pragma_update(None, "foreign_keys", true)?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let active: Option<i64> = tx.query_row("SELECT active FROM rooms WHERE id=?", [room_id], |r| r.get(0)).optional()?;
+    let active: Option<i64> = conn.query_row("SELECT active FROM rooms WHERE id=?", [room_id], |r| r.get(0)).optional()?;
     if active.is_none_or(|n| n == 0) {
         return Ok(reject("Кабинет не найден или отключён"));
     }
-    let result = tx.execute(
+    let result = conn.execute(
         "INSERT INTO readings(room_id,value,source,reporter,observed_at,external_id) VALUES(?,?,?,?,strftime('%Y-%m-%dT%H:%M:%S+00:00','now'),?)",
         params![room_id, value, source, reporter, external_id],
     );
     let (id, inserted) = match result {
-        Ok(_) => (tx.last_insert_rowid(), true),
+        Ok(_) => (conn.last_insert_rowid(), true),
         Err(err) => {
             if err.sqlite_error_code() != Some(rusqlite::ErrorCode::ConstraintViolation) {
                 return Err(err.into());
@@ -58,7 +65,7 @@ pub fn add_reading(conn: &mut Connection, input: &Value) -> Result<Value, Box<dy
             let Some(key) = external_id.filter(|s| !s.is_empty()) else {
                 return Err(err.into());
             };
-            let old: Option<(i64, i64)> = tx.query_row(
+            let old: Option<(i64, i64)> = conn.query_row(
                 "SELECT id,room_id FROM readings WHERE external_id=?", [key],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             ).optional()?;
@@ -69,8 +76,7 @@ pub fn add_reading(conn: &mut Connection, input: &Value) -> Result<Value, Box<dy
             (id, false)
         }
     };
-    let reading = reading_on(&tx, id)?;
-    tx.commit()?;
+    let reading = reading_on(conn, id)?;
     Ok(json!({"reading":reading,"inserted":inserted}))
 }
 
@@ -81,23 +87,10 @@ pub fn write_copy(source: &Path, target: &Path, operation: Mutation) -> Result<(
     io::stdin().take(65537).read_to_string(&mut input)?;
     if input.len() > 65536 { return Err("input exceeds 64 KiB".into()); }
     let input: Value = serde_json::from_str(&input)?;
-    let src = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    src.busy_timeout(Duration::from_secs(15))?;
-    // Exclusive file creation prevents replacing the input, an existing database
-    // or a symlink. A failed operation removes only this newly created file.
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(target)?;
+    copy_snapshot(source, target)?;
     let result = (|| -> Result<Value, Box<dyn Error>> {
         let mut dst = Connection::open_with_flags(target, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         dst.busy_timeout(Duration::from_secs(15))?;
-        Backup::new(&src, &mut dst)?.run_to_completion(128, Duration::from_millis(10), None)?;
-        dst.pragma_update(None, "journal_mode", "DELETE")?;
         operation(&mut dst, &input)
     })();
     match result {
@@ -111,4 +104,31 @@ pub fn write_copy(source: &Path, target: &Path, operation: Mutation) -> Result<(
             Err(err)
         }
     }
+}
+
+pub fn copy_snapshot(source: &Path, target: &Path) -> Result<(), Box<dyn Error>> {
+    let src = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    src.busy_timeout(Duration::from_secs(15))?;
+    // Exclusive file creation prevents replacing the input, an existing database
+    // or a symlink. A failed operation removes only this newly created file.
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(target)?;
+    let result = (|| -> Result<(), Box<dyn Error>> {
+        let mut dst = Connection::open_with_flags(target, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        dst.busy_timeout(Duration::from_secs(15))?;
+        Backup::new(&src, &mut dst)?.run_to_completion(128, Duration::from_millis(10), None)?;
+        dst.pragma_update(None, "journal_mode", "DELETE")?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        std::fs::remove_file(target)?;
+        return Err(err);
+    }
+    Ok(())
 }
