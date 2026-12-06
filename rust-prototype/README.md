@@ -2,7 +2,7 @@
 
 Baseline: Python 1.5.54, commit 461673ceeed111c96411197ab5b75b9d8e7c4499.
 Experimental branch only; do not deploy via the regular installer or promote to stable.
-Version 1.12.0 on this branch follows the repository versioning rule.
+Version 1.13.0 on this branch follows the repository versioning rule.
 
 ## Run
 
@@ -66,6 +66,17 @@ transaction and provide history, filters, limits and MAX correction records. Bui
 invalid and missing sessions are denied; duplicate session cookies fail closed.
 No HTTP writes or login are available. Never expose this test service externally
 or use a live database. CI compares responses and representative validation errors to Python on synthetic data.
+
+## Transactional measurement writes on a new copy
+
+`--write-reading-copy OFFLINE_COPY NEW_COPY` accepts bounded JSON on stdin, e.g.
+`{"room_id":1,"value":21.5,"source":"manual","reporter":"Администратор"}`.
+It creates a new SQLite snapshot using the backup API, refuses any existing
+destination, and never writes to the input. It validates active rooms and
+temperature/source constraints, preserves reporter truncation, and implements
+external-ID deduplication and conflict rejection. Domain errors return JSON
+and remove the new copy. It does not provide HTTP writes, audit logging,
+notifications, or production deployment. CI compares it with Python writes.
 
 ## Compare
 

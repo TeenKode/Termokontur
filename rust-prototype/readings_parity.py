@@ -61,6 +61,80 @@ def main():
         assert subprocess.run([str(binary), '--list-readings', str(missing)], capture_output=True).returncode != 0
         assert not missing.exists()
         print('Offline readings and correction history parity passed')
+        write_parity(binary, source, temp)
+
+
+def write_parity(binary, source, temp):
+    """Compare Rust writes on fresh copies with the existing Python writer."""
+    from datetime import datetime
+    from termokontur import db
+
+    with db.connect() as conn:
+        conn.execute("INSERT INTO rooms(id,building,name,active,created_at) VALUES(?,?,?,?,?)",
+                     (3, "Школа", "103", 0, "2026-01-01"))
+    current = Path(temp) / "write-base.sqlite3"
+    with closing(sqlite3.connect(source)) as src, closing(sqlite3.connect(current)) as dst:
+        src.backup(dst)
+
+    def snapshot(path):
+        with closing(sqlite3.connect(path)) as conn:
+            return (conn.execute("PRAGMA user_version").fetchone(),
+                    conn.execute("SELECT * FROM readings ORDER BY id").fetchall(),
+                    conn.execute("SELECT * FROM rooms ORDER BY id").fetchall())
+
+    def normalize(reading):
+        result = dict(reading)
+        stamp = result.pop("observed_at")
+        assert datetime.fromisoformat(stamp).utcoffset().total_seconds() == 0
+        return result
+
+    cases = [
+        (1, 23.25, "manual", "Администратор", None),
+        (1, -40, "ha", "я" * 140, "fresh"),
+        (1, 60, "ha", "changed", "fresh"),
+        (2, 21, "ha", "conflict", "fresh"),
+        (3, 20, "manual", "", None),
+        (999, 20, "manual", "", None),
+        (1, 60.01, "manual", "", None),
+        (1, 20, "invalid", "", None),
+        (2, 60, "max", "MAX:10", "new-max"),
+    ]
+    for i, (room_id, value, kind, reporter, external_id) in enumerate(cases):
+        output = Path(temp) / f"write-{i}.sqlite3"
+        old_hash = hashlib.sha256(current.read_bytes()).digest()
+        old_snapshot = snapshot(current)
+        payload = dict(room_id=room_id, value=value, source=kind, reporter=reporter,
+                       external_id=external_id)
+        raw = subprocess.run([str(binary), "--write-reading-copy", str(current), str(output)],
+                             input=json.dumps(payload), text=True, capture_output=True, check=True)
+        actual = json.loads(raw.stdout)
+        assert hashlib.sha256(current.read_bytes()).digest() == old_hash
+        try:
+            expected, inserted = db.add_reading(**payload)
+        except ValueError as exc:
+            assert actual == {"error": str(exc)}, (payload, actual, str(exc))
+            assert not output.exists()
+            assert snapshot(current) == old_snapshot
+        else:
+            assert actual["inserted"] == inserted
+            assert normalize(actual["reading"]) == normalize(expected), (payload, actual, expected)
+            if not inserted:
+                assert actual["reading"]["observed_at"] == old_snapshot[1][-1][5]
+            with closing(sqlite3.connect(output)) as conn:
+                assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+                assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+            with closing(sqlite3.connect(output)) as rust, db.connect() as python:
+                query = "SELECT id,room_id,value,source,reporter,external_id FROM readings ORDER BY id"
+                assert rust.execute(query).fetchall() == [tuple(r) for r in python.execute(query)]
+            current = output
+
+    before = hashlib.sha256(current.read_bytes()).digest()
+    raw = subprocess.run([str(binary), "--write-reading-copy", str(current), str(current)],
+                         input=json.dumps(dict(room_id=1,value=20,source="manual")),
+                         text=True, capture_output=True)
+    assert raw.returncode != 0
+    assert hashlib.sha256(current.read_bytes()).digest() == before
+    print("Transactional offline measurement write parity passed")
 
 
 if __name__ == '__main__':
