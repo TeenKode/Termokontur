@@ -2,7 +2,7 @@
 
 Baseline: Python 1.5.54, commit 461673ceeed111c96411197ab5b75b9d8e7c4499.
 Experimental branch only; do not deploy via the regular installer or promote to stable.
-Version 1.10.0 on this branch follows the repository versioning rule.
+Version 1.11.0 on this branch follows the repository versioning rule.
 
 ## Run
 
@@ -53,8 +53,17 @@ and revoked sessions, password rotation and building-key rotation using a
 synthetic backup. `--check-auth OFFLINE_COPY` reads bounded JSON from stdin
 (password mode or session mode), with the signing secret in the environment.
 It never issues cookies or modifies the database. Do not use production secrets
-or expose this experiment as a login service. HTTP authentication is not yet
-implemented.
+or expose this experiment as a login service. HTTP login and session issuance are not yet implemented.
+
+## Experimental HTTP room catalog
+
+Use `--serve-offline OFFLINE_COPY` with a synthetic or authorized offline backup
+and the matching test `TERMOKONTUR_SECRET` in the environment. Only loopback
+127.0.0.1:18092 is bound. GET /api/rooms validates an existing administrator
+cookie and reads the catalog in one read transaction. Building-level, revoked,
+invalid and missing sessions are denied; duplicate session cookies fail closed.
+No HTTP writes or login are available. Never expose this test service externally
+or use a live database. CI compares responses to Python on synthetic data.
 
 ## Compare
 
