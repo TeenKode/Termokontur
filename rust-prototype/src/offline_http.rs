@@ -44,6 +44,9 @@ enum Operation {
     Corrections(String),
     ExportRooms,
     ExportReadings,
+    SensorRecords(String),
+    SensorEvents(String),
+    SensorFirmware,
 }
 
 type QueryResult = Result<Query<HashMap<String, String>>, axum::extract::rejection::QueryRejection>;
@@ -96,6 +99,29 @@ async fn export_readings(State(state): State<Snapshot>, method: Method, headers:
 
 fn csv_response(body: String, filename: &'static str) -> Response {
     ([(header::CONTENT_TYPE,"text/csv; charset=utf-8"),(header::CONTENT_DISPOSITION,filename)],body).into_response()
+}
+
+
+async fn sensor_records(State(state):State<Snapshot>,method:Method,headers:HeaderMap,axum::extract::Path(id):axum::extract::Path<String>,query:QueryResult)->Response {
+    protected(state,method,headers,Some(query),Operation::SensorRecords(id)).await
+}
+async fn sensor_events(State(state):State<Snapshot>,method:Method,headers:HeaderMap,axum::extract::Path(id):axum::extract::Path<String>)->Response {
+    protected(state,method,headers,None,Operation::SensorEvents(id)).await
+}
+async fn sensor_firmware(State(state):State<Snapshot>,method:Method,headers:HeaderMap)->Response {
+    protected(state,method,headers,None,Operation::SensorFirmware).await
+}
+
+fn bounded_query(query:&HashMap<String,String>,name:&str,max:i64,errors:&mut Vec<serde_json::Value>)->Option<i64> {
+    let raw=query.get(name)?;
+    let parsed=integer(raw);
+    match parsed {
+        None=>errors.push(integer_error("query",name,raw)),
+        Some(n) if n<1=>errors.push(json!({"type":"greater_than_equal","loc":["query",name],"msg":"Input should be greater than or equal to 1","input":raw,"ctx":{"ge":1}})),
+        Some(n) if n>max=>errors.push(json!({"type":"less_than_equal","loc":["query",name],"msg":format!("Input should be less than or equal to {max}"),"input":raw,"ctx":{"le":max}})),
+        _=>{},
+    }
+    parsed
 }
 
 async fn protected(state: Snapshot, method: Method, headers: HeaderMap, query: Option<QueryResult>, operation: Operation) -> Response {
@@ -183,6 +209,27 @@ async fn protected(state: Snapshot, method: Method, headers: HeaderMap, query: O
                 };
                 let rows = super::list_readings_on(&conn,room,50000).map_err(|_| "Unable to export readings")?;
                 Ok(csv_response(super::csv_export::readings(&rows),"attachment; filename=\"termokontur.csv\""))
+            }
+
+            Operation::SensorRecords(device)=>{
+                let mut errors=Vec::new();
+                let limit=bounded_query(&query,"limit",5000,&mut errors).unwrap_or(500);
+                let before=bounded_query(&query,"before_seq",9007199254740991,&mut errors);
+                if !errors.is_empty() {return Ok(invalid(errors));}
+                match super::sensor_read::records(&conn,&device,limit,before).map_err(|_|"Unable to read sensor records")? {
+                    Some(rows)=>Ok(Json(json!(rows)).into_response()),
+                    None=>Ok(error(StatusCode::NOT_FOUND,"Датчик не найден")),
+                }
+            }
+            Operation::SensorEvents(device)=>{
+                match super::sensor_read::events(&conn,&device).map_err(|_|"Unable to read sensor events")? {
+                    Some(rows)=>Ok(Json(json!(rows)).into_response()),
+                    None=>Ok(error(StatusCode::NOT_FOUND,"Датчик не найден")),
+                }
+            }
+            Operation::SensorFirmware=>{
+                let rows=super::sensor_read::firmware(&conn).map_err(|_|"Unable to read firmware metadata")?;
+                Ok(Json(json!(rows)).into_response())
             }
             Operation::Corrections(id) => {
                 let Some(id) = integer(&id) else {
@@ -609,6 +656,9 @@ pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dy
     } else { path };
     let state = Snapshot { path: path.canonicalize()?, secret: Arc::from(secret), writable };
     let api = Router::new().route("/api/rooms", any(rooms))
+        .route("/api/sensors/devices/{id}/records",any(sensor_records))
+        .route("/api/sensors/devices/{id}/events",any(sensor_events))
+        .route("/api/sensors/firmware",any(sensor_firmware))
         .route("/api/rooms/export.csv", any(export_rooms))
         .route("/api/export.csv", any(export_readings))
         .route("/api/rooms/bulk", any(bulk_rooms))

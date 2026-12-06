@@ -4,6 +4,7 @@ mod csv_export;
 mod offline_http;
 mod offline_write;
 mod offline_room_write;
+mod sensor_read;
 
 use axum::{
     http::{header, HeaderValue, Method, StatusCode},

@@ -40,6 +40,20 @@ def main():
                 (3,2,22,"ha","датчик","2026-02-03T01:00:00+00:00","b"),
             ])
             conn.execute("INSERT INTO max_reading_corrections VALUES(?,?,?,?,?,?,?)", ("event-a","10",2,20,21,"2026-02-02","2026-02-03"))
+
+            conn.execute("INSERT INTO sensor_devices(id,name,room_id,enrollment_until,config,created_at) VALUES(?,?,?,?,?,?)",
+                         ("sensor-test","Тестовый датчик",1,0,"{}","2026-01-01"))
+            conn.executemany("INSERT INTO sensor_records(device_id,seq,room_id,measured_at,received_at,boot_id,uptime_s,time_quality,temperature,humidity,battery_mv,interval_s,error,fingerprint) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",[
+                ("sensor-test",1,1,1700000000,1700000001,"boot-1",100,"ntp",20.5,45.0,3900,1800,"","f1"),
+                ("sensor-test",2,1,None,1700001801,"boot-1",1900,"unknown",None,None,3800,1800,"read_error","f2"),
+                ("sensor-test",3,1,1700003600,1700003601,"boot-1",3700,"ntp",22.0,42.5,3700,1800,"","f3"),
+            ])
+            conn.executemany("INSERT INTO sensor_events(device_id,at,kind,detail) VALUES(?,?,?,?)",[
+                ("sensor-test",1700000000,"enroll","synthetic"),
+                ("sensor-test",1700003600,"sync","synthetic"),
+            ])
+            conn.execute("INSERT INTO sensor_firmware(version,model,sha256,image,created_at) VALUES(?,?,?,?,?)",
+                         ("test-firmware","c3-sht40-v1","0"*64,b"synthetic","2026-01-01"))
         auth.save_building_account("viewer", "Школа", "viewer-test-123", None)
         admin = access.session_cookie()
         payload = f"v:viewer:{int(time.time())+3600}:abcdefghijklmnop"
@@ -99,6 +113,26 @@ def main():
                                     assert actual.headers[name]==expected.headers[name],name
                             else:
                                 assert actual.json()==expected.json(),(path,actual.json(),expected.json())
+
+                    for token in (None,admin,viewer,revoked,"invalid"):
+                        headers={} if token is None else {"Cookie":"tk_session="+token}
+                        for path in (
+                            "/api/sensors/devices/sensor-test/records",
+                            "/api/sensors/devices/sensor-test/records?limit=1",
+                            "/api/sensors/devices/sensor-test/records?before_seq=3&limit=2",
+                            "/api/sensors/devices/sensor-test/records?before_seq=1",
+                            "/api/sensors/devices/sensor-test/records?limit=0",
+                            "/api/sensors/devices/sensor-test/records?limit=5001",
+                            "/api/sensors/devices/sensor-test/records?before_seq=9007199254740992",
+                            "/api/sensors/devices/sensor-test/records?before_seq=bad",
+                            "/api/sensors/devices/unknown/records",
+                            "/api/sensors/devices/sensor-test/events",
+                            "/api/sensors/devices/unknown/events",
+                            "/api/sensors/firmware",
+                        ):
+                            expected=python.get(path,headers=headers)
+                            actual=rust.get(path,headers=headers)
+                            assert (actual.status_code,actual.json())==(expected.status_code,expected.json()),(path,actual.status_code,actual.json(),expected.status_code,expected.json())
                     for method in ("POST", "PATCH", "DELETE", "OPTIONS"):
                         # POST /api/rooms exists in Python but writes are deliberately
                         # absent from this experimental Rust server.
