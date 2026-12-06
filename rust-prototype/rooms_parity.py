@@ -108,6 +108,24 @@ def room_write_parity(binary, source, backup, temp):
     with closing(sqlite3.connect(current)) as conn:
         assert conn.execute("SELECT COUNT(*) FROM room_activity WHERE room_id=?", (created["id"],)).fetchone() == (2,)
     print("Transactional room create and patch parity passed")
+    # Bulk inserts preserve ordering, report duplicates already present, and reject
+    # duplicates in the request before writing anything.
+    payload = {"building":" Школа ", "floor":" 4 ", "names":["203", " 401 ", "402"]}
+    expected = db.create_rooms_bulk(" Школа "," 4 ","Кабинет",18,24,payload["names"])
+    call("--bulk-rooms-copy", payload, expected, 8)
+    duplicate = {"building":"Школа","names":["501"," 501 "]}
+    call("--bulk-rooms-copy", duplicate, {"error":"Повторяющиеся помещения в списке"}, 9)
+    call("--bulk-rooms-copy", {"building":"Школа","names":[""]},
+         {"error":"Проверьте названия помещений"}, 10)
+    # A patch to one field must not strip an unrelated legacy name.
+    with db.connect() as conn:
+        conn.execute("UPDATE rooms SET name=' Legacy ' WHERE id=1")
+    with closing(sqlite3.connect(current)) as conn:
+        conn.execute("UPDATE rooms SET name=' Legacy ' WHERE id=1")
+        conn.commit()
+    call(patch, {"room_id":1,"patch":{"floor":"5"}}, db.update_room(1,{"floor":"5"}), 11)
+    print("Bulk room and legacy field parity passed")
+
 
 
 if __name__ == '__main__':

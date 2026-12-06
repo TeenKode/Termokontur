@@ -84,14 +84,38 @@ pub fn patch(conn: &mut Connection, input: &Value) -> Result<Value, Box<dyn Erro
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let Some(mut room) = room_on(&tx,id)? else { return Ok(reject("Кабинет не найден")); };
     let old_active = room["active"].as_i64().ok_or("invalid active flag")?;
+    // Validate only supplied values. Existing legacy text is not normalized
+    // on an unrelated patch, just as the Python endpoint preserves it.
     for (key,value) in changes {
-        if matches!(key.as_str(),"building"|"floor"|"name"|"kind"|"min_temp"|"max_temp"|"active") {
-            room[key] = value.clone();
-        }
+        let normalized = match key.as_str() {
+            "building" | "name" | "kind" | "floor" => {
+                let max = match key.as_str() { "kind" => 80, "floor" => 30, _ => 100 };
+                match string_field(&input["patch"],key,None,max,key=="floor") {
+                    Ok(v) => json!(v),
+                    Err(message) => return Ok(reject(message)),
+                }
+            }
+            "min_temp" | "max_temp" => match temperature(&input["patch"],key,0.0) {
+                Ok(v) => json!(v),
+                Err(message) => return Ok(reject(message)),
+            },
+            "active" => match value.as_bool().map(i64::from).or_else(|| value.as_i64().filter(|n| *n == 0 || *n == 1)) {
+                Some(v) => json!(v),
+                None => return Ok(reject("Неверное состояние помещения")),
+            },
+            _ => continue,
+        };
+        room[key] = normalized;
     }
-    let data = match fields(&room) {
-        Ok(v) => v,
-        Err(message) => return Ok(reject(message)),
+    let min = room["min_temp"].as_f64().ok_or("invalid minimum")?;
+    let max = room["max_temp"].as_f64().ok_or("invalid maximum")?;
+    if min >= max { return Ok(reject("Неверный диапазон температуры")); }
+    let data = RoomFields {
+        building:room["building"].as_str().ok_or("invalid building")?.to_owned(),
+        floor:room["floor"].as_str().ok_or("invalid floor")?.to_owned(),
+        name:room["name"].as_str().ok_or("invalid name")?.to_owned(),
+        kind:room["kind"].as_str().ok_or("invalid kind")?.to_owned(),
+        min,max,active:room["active"].as_i64().ok_or("invalid active flag")?,
     };
     if data.active != old_active {
         tx.execute("INSERT INTO room_activity(room_id,changed_at,active) VALUES(?,strftime('%Y-%m-%dT%H:%M:%S+00:00','now'),?)",params![id,data.active])?;
@@ -106,4 +130,43 @@ pub fn patch(conn: &mut Connection, input: &Value) -> Result<Value, Box<dyn Erro
     let room = room_on(&tx,id)?.ok_or("updated room missing")?;
     tx.commit()?;
     Ok(room)
+}
+
+pub fn bulk(conn: &mut Connection, input: &Value) -> Result<Value, Box<dyn Error>> {
+    use std::collections::HashSet;
+    let names = input.get("names").and_then(Value::as_array).ok_or("names must be an array")?;
+    if names.is_empty() || names.len() > 250 {
+        return Ok(reject("Укажите от 1 до 250 помещений"));
+    }
+    let mut normalized = Vec::with_capacity(names.len());
+    let mut seen = HashSet::new();
+    for name in names {
+        let Some(name) = name.as_str().map(str::trim) else { return Ok(reject("Проверьте названия помещений")); };
+        if name.is_empty() || name.chars().count() > 100 {
+            return Ok(reject("Проверьте названия помещений"));
+        }
+        if !seen.insert(name) {
+            return Ok(reject("Повторяющиеся помещения в списке"));
+        }
+        normalized.push(name);
+    }
+    let mut template = input.clone();
+    template["name"] = json!(normalized[0]);
+    // The Python bulk endpoint ignores unknown fields and does not accept an active flag.
+    if let Some(obj) = template.as_object_mut() { obj.remove("active"); }
+    let data = match fields(&template) {
+        Ok(v) => v,
+        Err(_) => return Ok(reject("Некорректные параметры помещений")),
+    };
+    conn.pragma_update(None,"foreign_keys",true)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut created = 0;
+    let mut skipped = Vec::new();
+    for name in normalized {
+        let changed = tx.execute("INSERT OR IGNORE INTO rooms(building,floor,name,kind,min_temp,max_temp,created_at) VALUES(?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%S+00:00','now'))",
+            params![data.building,data.floor,name,data.kind,data.min,data.max])?;
+        if changed == 0 { skipped.push(name); } else { created += changed; }
+    }
+    tx.commit()?;
+    Ok(json!({"created":created,"skipped":skipped,"total":names.len()}))
 }
