@@ -2,7 +2,7 @@
 
 Baseline: Python 1.5.54, commit 461673ceeed111c96411197ab5b75b9d8e7c4499.
 Experimental branch only; do not deploy via the regular installer or promote to stable.
-Version 1.15.0 on this branch follows the repository versioning rule.
+Version 1.16.0 on this branch follows the repository versioning rule.
 
 ## Run
 
@@ -87,6 +87,16 @@ mechanism; activation history and catalog changes commit together.
 `--bulk-rooms-copy OFFLINE_COPY NEW_COPY` accepts shared room fields and a
 `names` array, returns created/skipped/total counts, and uses a single transaction.
 HTTP request validation, authentication and auditing of writes are not yet exposed.
+
+### Protected HTTP manual measurement writes
+
+Use `--serve-write-copy OFFLINE_COPY NEW_COPY` to opt in to a separate
+writable snapshot. It never opens the input for writing. On loopback,
+POST /api/readings accepts representative Python-compatible inputs with
+admin cookie, origin checks, active-room validation and administrative
+audit entries. Existing `--serve-offline` remains read-only.
+This is a limited experiment: full request-validation parity, login,
+room HTTP writes, maintenance gates and production deployment remain open.
 
 ## Compare
 

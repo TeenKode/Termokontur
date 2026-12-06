@@ -215,7 +215,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 .await?;
         }
         [flag, path] if flag == "--serve-offline" => {
-            offline_http::serve(Path::new(path)).await?;
+            offline_http::serve(Path::new(path), None).await?;
+        }
+        [flag, source, target] if flag == "--serve-write-copy" => {
+            offline_http::serve(Path::new(source), Some(Path::new(target))).await?;
         }
         [flag, source, target] if flag == "--write-reading-copy" => {
             offline_write::write_copy(Path::new(source), Path::new(target), offline_write::add_reading)?;
@@ -254,7 +257,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let id: i64 = id.to_str().ok_or("reading ID is not UTF-8")?.parse()?;
             println!("{}", json!(reading_corrections(Path::new(path), id)?));
         }
-        _ => return Err("Usage: termokontur-prototype [--serve-offline OFFLINE_COPY | --write-reading-copy OFFLINE_COPY NEW_COPY | --create-room-copy OFFLINE_COPY NEW_COPY | --patch-room-copy OFFLINE_COPY NEW_COPY | --bulk-rooms-copy OFFLINE_COPY NEW_COPY | --check-auth OFFLINE_COPY | --check-db OFFLINE_COPY | --list-rooms OFFLINE_COPY [--include-inactive] | --bound-rooms OFFLINE_COPY USER_ID | --list-readings OFFLINE_COPY [--room-id ID] [--limit N] | --reading-corrections OFFLINE_COPY ID]".into()),
+        _ => return Err("Usage: termokontur-prototype [--serve-offline OFFLINE_COPY | --serve-write-copy OFFLINE_COPY NEW_COPY | --write-reading-copy OFFLINE_COPY NEW_COPY | --create-room-copy OFFLINE_COPY NEW_COPY | --patch-room-copy OFFLINE_COPY NEW_COPY | --bulk-rooms-copy OFFLINE_COPY NEW_COPY | --check-auth OFFLINE_COPY | --check-db OFFLINE_COPY | --list-rooms OFFLINE_COPY [--include-inactive] | --bound-rooms OFFLINE_COPY USER_ID | --list-readings OFFLINE_COPY [--room-id ID] [--limit N] | --reading-corrections OFFLINE_COPY ID]".into()),
     }
     Ok(())
 }

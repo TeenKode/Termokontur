@@ -1,5 +1,6 @@
 //! Opt-in, loopback-only HTTP experiment on a disposable offline database.
 use axum::{
+    body::Bytes,
     extract::{Query, State},
     http::{header, HeaderMap, Method, StatusCode},
     middleware,
@@ -7,7 +8,7 @@ use axum::{
     routing::any,
     Json, Router,
 };
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde_json::json;
 use std::{collections::HashMap, error::Error, path::{Path, PathBuf}, sync::Arc, time::{Duration, SystemTime, UNIX_EPOCH}};
 
@@ -15,6 +16,7 @@ use std::{collections::HashMap, error::Error, path::{Path, PathBuf}, sync::Arc, 
 struct Snapshot {
     path: PathBuf,
     secret: Arc<str>,
+    writable: bool,
 }
 
 fn cookie(headers: &HeaderMap) -> Option<String> {
@@ -67,7 +69,10 @@ async fn rooms(State(state): State<Snapshot>, method: Method, headers: HeaderMap
     protected(state, method, headers, Some(query), Operation::Rooms).await
 }
 
-async fn readings(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult) -> Response {
+async fn readings(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult, body: Bytes) -> Response {
+    if state.writable && method == Method::POST {
+        return manual_reading(state,headers,body).await;
+    }
     protected(state, method, headers, Some(query), Operation::Readings).await
 }
 
@@ -154,20 +159,123 @@ async fn protected(state: Snapshot, method: Method, headers: HeaderMap, query: O
     }
 }
 
-pub async fn serve(path: &Path) -> Result<(), Box<dyn Error>> {
+
+fn manual_payload(body: &[u8]) -> Result<serde_json::Value, Vec<serde_json::Value>> {
+    use serde_json::Value;
+    let input: Value = serde_json::from_slice(body).map_err(|_| vec![json!({
+        "type":"json_invalid","loc":["body"],"msg":"Invalid JSON","input":null
+    })])?;
+    let mut errors = Vec::new();
+    let room = match input.get("room_id") {
+        None => { errors.push(json!({"type":"missing","loc":["body","room_id"],"msg":"Field required","input":input})); None },
+        Some(v) => {
+            let parsed = v.as_i64().or_else(|| v.as_str().and_then(integer))
+                .or_else(|| v.as_bool().map(i64::from))
+                .or_else(|| v.as_f64().filter(|n| n.fract()==0.0 && *n >= i64::MIN as f64 && *n < i64::MAX as f64).map(|n| n as i64));
+            match parsed {
+                Some(n) if n <= 0 => errors.push(json!({"type":"greater_than","loc":["body","room_id"],"msg":"Input should be greater than 0","input":v,"ctx":{"gt":0}})),
+                None if v.is_string() => errors.push(integer_error("body","room_id",v.as_str().unwrap_or_default())),
+                None => errors.push(json!({"type":"int_type","loc":["body","room_id"],"msg":"Input should be a valid integer","input":v})),
+                _ => {},
+            }
+            parsed
+        }
+    };
+    let temperature = match input.get("value") {
+        None => { errors.push(json!({"type":"missing","loc":["body","value"],"msg":"Field required","input":input})); None },
+        Some(v) => {
+            let parsed = v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                .or_else(|| v.as_bool().map(|b| if b {1.0} else {0.0}));
+            match parsed {
+                Some(n) if !n.is_finite() => errors.push(json!({"type":"finite_number","loc":["body","value"],"msg":"Input should be a finite number","input":v})),
+                Some(n) if n < -40.0 => errors.push(json!({"type":"greater_than_equal","loc":["body","value"],"msg":"Input should be greater than or equal to -40","input":v,"ctx":{"ge":-40.0}})),
+                Some(n) if n > 60.0 => errors.push(json!({"type":"less_than_equal","loc":["body","value"],"msg":"Input should be less than or equal to 60","input":v,"ctx":{"le":60.0}})),
+                None if v.is_string() => errors.push(json!({"type":"float_parsing","loc":["body","value"],"msg":"Input should be a valid number, unable to parse string as a number","input":v})),
+                None => errors.push(json!({"type":"float_type","loc":["body","value"],"msg":"Input should be a valid number","input":v})),
+                _ => {},
+            }
+            parsed
+        }
+    };
+    if !errors.is_empty() { return Err(errors); }
+    Ok(json!({"room_id":room,"value":temperature,"source":"manual","reporter":"Администратор"}))
+}
+
+fn verify_origin(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN) else { return true; };
+    let Ok(origin) = origin.to_str() else { return false; };
+    if origin.is_empty() { return true; }
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+    origin == format!("http://{host}") || origin == format!("https://{host}")
+}
+
+fn manual_on_copy(state: Snapshot, headers: HeaderMap, body: Bytes) -> Result<Response, Box<dyn Error>> {
+    let Some(token) = cookie(&headers) else { return Ok(error(StatusCode::UNAUTHORIZED,"Войдите как администратор")); };
+    let mut conn = Connection::open_with_flags(&state.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.busy_timeout(Duration::from_secs(15))?;
+    conn.pragma_update(None,"foreign_keys",true)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+    let session = super::auth::session(&tx, &state.secret, &token, now)?;
+    if session.get("authenticated").and_then(serde_json::Value::as_bool) != Some(true)
+        || session.get("building").is_some() {
+        return Ok(error(StatusCode::UNAUTHORIZED,"Войдите как администратор"));
+    }
+    if !verify_origin(&headers) { return Ok(error(StatusCode::FORBIDDEN,"Недопустимый источник запроса")); }
+    let response = if body.len() > 65536 {
+        error(StatusCode::PAYLOAD_TOO_LARGE,"Request body too large")
+    } else {
+        match manual_payload(&body) {
+            Err(errors) => invalid(errors),
+            Ok(input) => {
+                let result = super::offline_write::add_reading_on(&tx,&input)?;
+                match result.get("error").and_then(serde_json::Value::as_str) {
+                    Some(detail) => error(StatusCode::UNPROCESSABLE_ENTITY,detail),
+                    None => (StatusCode::CREATED,Json(result["reading"].clone())).into_response(),
+                }
+            }
+        }
+    };
+    tx.commit()?;
+    // Match Python's separate, best-effort operational audit. Never log bodies,
+    // cookie values, credentials or arbitrary request headers.
+    let audit = (|| -> rusqlite::Result<()> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("INSERT INTO admin_audit(recorded_at,method,route,target,status) VALUES(strftime('%Y-%m-%dT%H:%M:%S+00:00','now'),'POST','/api/readings','',?)",
+            [i64::from(response.status().as_u16())])?;
+        tx.execute("DELETE FROM admin_audit WHERE id <= (SELECT MAX(id)-20000 FROM admin_audit)",[])?;
+        tx.commit()
+    })();
+    if audit.is_err() { eprintln!("Experimental administrative audit write failed"); }
+    Ok(response)
+}
+
+async fn manual_reading(state: Snapshot, headers: HeaderMap, body: Bytes) -> Response {
+    let result = tokio::task::spawn_blocking(move || {
+        manual_on_copy(state,headers,body).unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR,"Internal Server Error"))
+    }).await;
+    result.unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR,"Internal Server Error"))
+}
+
+pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let secret = std::env::var("TERMOKONTUR_SECRET")?;
     if secret.chars().count() < 32 || secret.starts_with("REPLACE_WITH_") {
         return Err("Set a unique test TERMOKONTUR_SECRET (at least 32 characters)".into());
     }
     super::check_db(path)?;
-    let state = Snapshot { path: path.canonicalize()?, secret: Arc::from(secret) };
+    let writable = destination.is_some();
+    let path = if let Some(target) = destination {
+        super::offline_write::copy_snapshot(path,target)?;
+        target
+    } else { path };
+    let state = Snapshot { path: path.canonicalize()?, secret: Arc::from(secret), writable };
     let api = Router::new().route("/api/rooms", any(rooms))
         .route("/api/readings", any(readings))
         .route("/api/readings/{id}/corrections", any(corrections))
         .with_state(state)
         .layer(middleware::from_fn(super::security_headers));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:18092").await?;
-    eprintln!("Experimental read-only snapshot server on 127.0.0.1:18092");
+    eprintln!("Experimental {} snapshot server on 127.0.0.1:18092", if writable {"writable copy"} else {"read-only"});
     axum::serve(listener, super::app().merge(api))
         .with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; })
         .await?;
