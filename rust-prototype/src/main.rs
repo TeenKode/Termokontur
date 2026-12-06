@@ -136,6 +136,10 @@ fn list_readings(path: &Path, room_id: Option<i64>, limit: i64) -> Result<Vec<Va
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.busy_timeout(Duration::from_secs(15))?;
     conn.pragma_update(None, "query_only", true)?;
+    list_readings_on(&conn, room_id, limit)
+}
+
+fn list_readings_on(conn: &Connection, room_id: Option<i64>, limit: i64) -> Result<Vec<Value>, Box<dyn Error>> {
     let mut stmt = conn.prepare(&reading_query(room_id.is_some()))?;
     let names: Vec<String> = stmt.column_names().iter().map(|name| (*name).to_owned()).collect();
     let mut query = stmt.query(rusqlite::params![room_id, limit])?;
@@ -163,6 +167,10 @@ fn reading_corrections(path: &Path, reading_id: i64) -> Result<Option<Vec<Value>
     conn.busy_timeout(Duration::from_secs(15))?;
     conn.pragma_update(None, "query_only", true)?;
     conn.execute_batch("BEGIN")?;
+    reading_corrections_on(&conn, reading_id)
+}
+
+fn reading_corrections_on(conn: &Connection, reading_id: i64) -> Result<Option<Vec<Value>>, Box<dyn Error>> {
     let exists: Option<i64> = conn.query_row("SELECT 1 FROM readings WHERE id=?", [reading_id], |row| row.get(0)).optional()?;
     if exists.is_none() { return Ok(None); }
     let mut stmt = conn.prepare("SELECT c.user_id, c.old_value, c.new_value, c.old_observed_at, c.corrected_at, COALESCE(NULLIF(TRIM(COALESCE(u.first_name, '') || ' ' || COALESCE(u.last_name, '')), ''), 'MAX ID ' || c.user_id) AS actor_display FROM max_reading_corrections c LEFT JOIN max_users u ON u.user_id=c.user_id WHERE c.reading_id=? ORDER BY c.corrected_at, c.event_id")?;
