@@ -30,6 +30,14 @@ def main():
                 "INSERT INTO rooms(id,building,floor,name,kind,min_temp,max_temp,active,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
                 [(1,"Школа","","101","Кабинет",18,24,1,"2026-01-01"),
                  (2,"Школа","","102","Кабинет",18,24,0,"2026-01-01")])
+        with db.connect() as conn:
+            conn.execute("INSERT INTO max_users VALUES(?,?,?,?,?)", ("10", "Анна", "Иванова", "anna", "2026-01-01"))
+            conn.executemany("INSERT INTO readings(id,room_id,value,source,reporter,observed_at,external_id) VALUES(?,?,?,?,?,?,?)", [
+                (1,1,20.5,"manual","","2026-02-01T01:00:00+00:00",None),
+                (2,1,21,"max","MAX:10","2026-02-02T01:00:00+00:00","a"),
+                (3,2,22,"ha","датчик","2026-02-03T01:00:00+00:00","b"),
+            ])
+            conn.execute("INSERT INTO max_reading_corrections VALUES(?,?,?,?,?,?,?)", ("event-a","10",2,20,21,"2026-02-02","2026-02-03"))
         auth.save_building_account("viewer", "Школа", "viewer-test-123", None)
         admin = access.session_cookie()
         payload = f"v:viewer:{int(time.time())+3600}:abcdefghijklmnop"
@@ -61,6 +69,18 @@ def main():
                             assert (actual.status_code, actual.json()) == (expected.status_code, expected.json()), (path, expected.status_code, actual.status_code, expected.json(), actual.json())
                             for name in ("cache-control", "x-content-type-options", "x-frame-options", "referrer-policy", "content-security-policy"):
                                 assert actual.headers[name] == expected.headers[name], name
+                    for token in (None, admin, viewer, revoked, "invalid"):
+                        headers = {"Cookie": "tk_session="+token} if token is not None else {}
+                        for path in ("/api/readings", "/api/readings?limit=1", "/api/readings?room_id=1&limit=2",
+                                     "/api/readings?room_id=999", "/api/readings?room_id=bad",
+                                     "/api/readings?limit=0", "/api/readings?limit=1001",
+                                     "/api/readings?room_id=bad&limit=bad",
+                                     "/api/readings/1/corrections", "/api/readings/2/corrections",
+                                     "/api/readings/999/corrections", "/api/readings/bad/corrections"):
+                            expected = python.get(path, headers=headers)
+                            actual = rust.get(path, headers=headers)
+                            assert (actual.status_code, actual.json()) == (expected.status_code, expected.json()), (path, expected.status_code, actual.status_code, expected.json(), actual.json())
+                            assert actual.headers["cache-control"] == expected.headers["cache-control"]
                     for method in ("POST", "PATCH", "DELETE", "OPTIONS"):
                         # POST /api/rooms exists in Python but writes are deliberately
                         # absent from this experimental Rust server.
@@ -71,7 +91,7 @@ def main():
                 server.terminate()
                 server.wait(timeout=10)
         assert hashlib.sha256(backup.read_bytes()).digest() == before
-        print("Offline authenticated HTTP catalog parity passed")
+        print("Offline authenticated HTTP catalog and readings parity passed")
 
 
 if __name__ == "__main__":
