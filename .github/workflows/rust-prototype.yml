@@ -24,13 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable && rustup default stable && rustup component add clippy
-      - name: Resolve dependencies (bootstrap only)
-        run: |
-          if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi
-          if [ "${GITHUB_HEAD_REF:-}" = 'codex/rust-auth-parity-1.10.0' ] && ! grep -q '^name = "ring"$' Cargo.lock; then cargo check --all-targets; fi
-          echo 'LOCKFILE_BEGIN'
-          cat Cargo.lock
-          echo 'LOCKFILE_END'
+      - run: cargo metadata --locked --format-version 1 > /dev/null
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo build --locked --release
