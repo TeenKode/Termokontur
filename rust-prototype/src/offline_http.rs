@@ -42,6 +42,8 @@ enum Operation {
     Rooms,
     Readings,
     Corrections(String),
+    ExportRooms,
+    ExportReadings,
 }
 
 type QueryResult = Result<Query<HashMap<String, String>>, axum::extract::rejection::QueryRejection>;
@@ -81,6 +83,19 @@ async fn readings(State(state): State<Snapshot>, method: Method, headers: Header
 
 async fn corrections(State(state): State<Snapshot>, method: Method, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>) -> Response {
     protected(state, method, headers, None, Operation::Corrections(id)).await
+}
+
+
+async fn export_rooms(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult) -> Response {
+    protected(state,method,headers,Some(query),Operation::ExportRooms).await
+}
+
+async fn export_readings(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult) -> Response {
+    protected(state,method,headers,Some(query),Operation::ExportReadings).await
+}
+
+fn csv_response(body: String, filename: &'static str) -> Response {
+    ([(header::CONTENT_TYPE,"text/csv; charset=utf-8"),(header::CONTENT_DISPOSITION,filename)],body).into_response()
 }
 
 async fn protected(state: Snapshot, method: Method, headers: HeaderMap, query: Option<QueryResult>, operation: Operation) -> Response {
@@ -144,6 +159,30 @@ async fn protected(state: Snapshot, method: Method, headers: HeaderMap, query: O
                 if !errors.is_empty() { return Ok(invalid(errors)); }
                 let rows = super::list_readings_on(&conn, room, limit).map_err(|_| "Unable to read history")?;
                 Ok(Json(json!(rows)).into_response())
+            }
+
+            Operation::ExportRooms => {
+                let include = match query.get("include_inactive") {
+                    None => true,
+                    Some(value) => match value.to_ascii_lowercase().as_str() {
+                        "1"|"true"|"t"|"on"|"yes"|"y" => true,
+                        "0"|"false"|"f"|"off"|"no"|"n" => false,
+                        _ => return Ok(invalid(vec![json!({"type":"bool_parsing","loc":["query","include_inactive"],"msg":"Input should be a valid boolean, unable to interpret input","input":value})])),
+                    },
+                };
+                let rows = super::list_rooms_on(&conn,include).map_err(|_| "Unable to export rooms")?;
+                Ok(csv_response(super::csv_export::rooms(&rows),"attachment; filename=\"termokontur-rooms.csv\""))
+            }
+            Operation::ExportReadings => {
+                let room = match query.get("room_id") {
+                    None => None,
+                    Some(v) => match integer(v) {
+                        Some(id) => Some(id),
+                        None => return Ok(invalid(vec![integer_error("query","room_id",v)])),
+                    }
+                };
+                let rows = super::list_readings_on(&conn,room,50000).map_err(|_| "Unable to export readings")?;
+                Ok(csv_response(super::csv_export::readings(&rows),"attachment; filename=\"termokontur.csv\""))
             }
             Operation::Corrections(id) => {
                 let Some(id) = integer(&id) else {
@@ -570,6 +609,8 @@ pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dy
     } else { path };
     let state = Snapshot { path: path.canonicalize()?, secret: Arc::from(secret), writable };
     let api = Router::new().route("/api/rooms", any(rooms))
+        .route("/api/rooms/export.csv", any(export_rooms))
+        .route("/api/export.csv", any(export_readings))
         .route("/api/rooms/bulk", any(bulk_rooms))
         .route("/api/rooms/{id}", any(patch_room))
         .route("/api/readings", any(readings))
