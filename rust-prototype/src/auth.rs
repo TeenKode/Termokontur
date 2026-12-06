@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::{error::Error, io::{self, Read}, num::NonZeroU32, path::Path, time::{Duration, SystemTime, UNIX_EPOCH}};
 
 fn decode_hex(value: &str) -> Option<Vec<u8>> {
-    if !value.is_ascii() || value.len() % 2 != 0 { return None; }
+    if !value.is_ascii() || !value.len().is_multiple_of(2) { return None; }
     value.as_bytes().chunks_exact(2).map(|pair| {
         let text = std::str::from_utf8(pair).ok()?;
         u8::from_str_radix(text, 16).ok()
