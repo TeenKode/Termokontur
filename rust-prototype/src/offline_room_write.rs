@@ -59,21 +59,26 @@ fn fields(input: &Value) -> Result<RoomFields, &'static str> {
 }
 
 pub fn create(conn: &mut Connection, input: &Value) -> Result<Value, Box<dyn Error>> {
+    conn.pragma_update(None,"foreign_keys",true)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let result = create_on(&tx,input)?;
+    if result.get("error").is_none() { tx.commit()?; }
+    Ok(result)
+}
+
+pub fn create_on(conn: &Connection, input: &Value) -> Result<Value, Box<dyn Error>> {
     let data = match fields(input) {
         Ok(v) => v,
         Err(message) => return Ok(reject(message)),
     };
-    conn.pragma_update(None,"foreign_keys",true)?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    match tx.execute("INSERT INTO rooms(building,floor,name,kind,min_temp,max_temp,created_at) VALUES(?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%S+00:00','now'))",
+    match conn.execute("INSERT INTO rooms(building,floor,name,kind,min_temp,max_temp,created_at) VALUES(?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%S+00:00','now'))",
         params![data.building,data.floor,data.name,data.kind,data.min,data.max]) {
         Ok(_) => {},
         Err(err) if err.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) =>
             return Ok(reject("Кабинет с таким названием уже есть в этом корпусе")),
         Err(err) => return Err(err.into()),
     }
-    let room = room_on(&tx,tx.last_insert_rowid())?.ok_or("created room missing")?;
-    tx.commit()?;
+    let room = room_on(conn,conn.last_insert_rowid())?.ok_or("created room missing")?;
     Ok(room)
 }
 

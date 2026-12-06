@@ -139,6 +139,34 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
                     assert (actual.status_code,a) == (expected.status_code,e), (payload, actual.status_code,a,expected.status_code,e)
                     assert actual.headers["cache-control"] == expected.headers["cache-control"]
 
+
+                for token, origin, payload in [
+                    (None,None,{"building":"Школа","name":"301"}),
+                    (viewer,None,{"building":"Школа","name":"301"}),
+                    (admin,"https://wrong.example",{"building":"Школа","name":"301"}),
+                    (admin,None,{"building":" Школа ","name":" 301 ","floor":"3"}),
+                    (admin,None,{"building":"Школа","name":"301"}),
+                    (admin,None,{"building":"Школа","name":"302","min_temp":20,"max_temp":"25"}),
+                    (admin,None,{"building":"Школа","name":" "}),
+                    (admin,None,{"building":"Школа","name":"303","min_temp":25,"max_temp":24}),
+                    (admin,None,{"building":"Школа"}),
+                    (admin,None,{"building":"Школа","name":"303","min_temp":-41}),
+                    (admin,None,{"building":"Школа","name":"x"*101}),
+                ]:
+                    headers = {"Host":"testserver"}
+                    if token is not None:
+                        headers["Cookie"] = "tk_session="+token
+                    if origin is not None:
+                        headers["Origin"] = origin
+                    expected = python.post("/api/rooms",headers=headers,json=payload)
+                    actual = rust.post("/api/rooms",headers=headers,json=payload)
+                    a,e = actual.json(),expected.json()
+                    if expected.status_code == 201:
+                        from datetime import datetime
+                        for obj in (a,e):
+                            assert datetime.fromisoformat(obj.pop("created_at")).utcoffset().total_seconds() == 0
+                    assert (actual.status_code,a) == (expected.status_code,e), (payload,actual.status_code,a,expected.status_code,e)
+                print("Protected HTTP room creation parity passed")
                 # Integration keys are synthetic and written only to test databases.
                 from termokontur import settings
                 key = "synthetic-ingest-key-" + "x" * 32
@@ -182,6 +210,7 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
     with closing(sqlite3.connect(source)) as py, closing(sqlite3.connect(destination)) as rs:
         for query in (
             "SELECT id,room_id,value,source,reporter,external_id FROM readings ORDER BY id",
+            "SELECT id,building,floor,name,kind,min_temp,max_temp,active FROM rooms ORDER BY id",
             "SELECT method,route,target,status FROM admin_audit ORDER BY id",
         ):
             assert rs.execute(query).fetchall() == py.execute(query).fetchall(), query
