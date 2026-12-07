@@ -47,6 +47,7 @@ enum Operation {
     SensorRecords(String),
     SensorEvents(String),
     SensorFirmware,
+    SensorMqtt,
     SensorDevices,
     SensorBootDebug(String),
 }
@@ -251,6 +252,10 @@ async fn protected(state: Snapshot, method: Method, headers: HeaderMap, query: O
                 let (status,body)=super::sensor_read::boot_debug(&conn,&device,now).map_err(|_|"Unable to read boot debug")?;
                 Ok((StatusCode::from_u16(status)?,Json(body)).into_response())
             }
+            Operation::SensorMqtt=>{
+                let data=super::sensor_mqtt::public(&conn).map_err(|_|"Unable to read MQTT settings")?;
+                Ok(Json(data).into_response())
+            }
             Operation::SensorFirmware=>{
                 let rows=super::sensor_read::firmware(&conn).map_err(|_|"Unable to read firmware metadata")?;
                 Ok(Json(json!(rows)).into_response())
@@ -438,6 +443,7 @@ enum AdminWrite {
     SensorCreate,
     SensorRekey(String),
     SensorOta(String,HashMap<String,String>),
+    SensorMqttConfig,
 }
 
 impl AdminWrite {
@@ -453,11 +459,12 @@ impl AdminWrite {
             Self::SensorCreate => "/api/sensors/devices",
             Self::SensorRekey(_) => "/api/sensors/devices/{device}/rekey",
             Self::SensorOta(_,_) => "/api/sensors/devices/{device}/ota",
+            Self::SensorMqttConfig => "/api/sensors/mqtt",
         }
     }
 
     fn method(&self) -> &'static str {
-        match self { Self::PatchRoom(_) | Self::SensorPatch(_) => "PATCH", Self::SensorConfig(_) | Self::DebugQueue(_) | Self::SensorOta(_,_) => "PUT", Self::DebugCancel(_,_) => "DELETE", _ => "POST" }
+        match self { Self::PatchRoom(_) | Self::SensorPatch(_) => "PATCH", Self::SensorConfig(_) | Self::DebugQueue(_) | Self::SensorOta(_,_) | Self::SensorMqttConfig => "PUT", Self::DebugCancel(_,_) => "DELETE", _ => "POST" }
     }
 
     fn target(&self) -> String {
@@ -470,7 +477,7 @@ impl AdminWrite {
             Self::CreateRoom => room_create_payload(body),
             Self::PatchRoom(_) => patch_payload(body),
             Self::BulkRooms => bulk_payload(body),
-            Self::SensorConfig(_) | Self::SensorPatch(_) | Self::DebugQueue(_) | Self::SensorCreate => room_object(body).map(serde_json::Value::Object),
+            Self::SensorConfig(_) | Self::SensorPatch(_) | Self::DebugQueue(_) | Self::SensorCreate | Self::SensorMqttConfig => room_object(body).map(serde_json::Value::Object),
             Self::DebugCancel(_,_) | Self::SensorRekey(_) | Self::SensorOta(_,_) => Ok(json!({})),
         };
         let input = match input {
@@ -547,6 +554,10 @@ impl AdminWrite {
                 }
                 if !errors.is_empty(){return Ok(invalid(errors));}
                 let (status,body)=super::sensor_write::ota_target(conn,id,firmware_id,bundled)?;
+                Ok((StatusCode::from_u16(status)?,Json(body)).into_response())
+            }
+            Self::SensorMqttConfig => {
+                let (status,body)=super::sensor_mqtt::configure(conn,input.as_object().ok_or("invalid MQTT input")?)?;
                 Ok((StatusCode::from_u16(status)?,Json(body)).into_response())
             }
             Self::BulkRooms => {
@@ -802,6 +813,11 @@ async fn sensor_firmware_image(State(state):State<Snapshot>,method:Method,header
     result.unwrap_or_else(|_|error(StatusCode::INTERNAL_SERVER_ERROR,"Internal Server Error"))
 }
 
+async fn sensor_mqtt(State(state):State<Snapshot>,method:Method,headers:HeaderMap,body:Bytes)->Response {
+    if state.writable&&method==Method::PUT {return admin_write(state,headers,body,AdminWrite::SensorMqttConfig).await;}
+    protected(state,method,headers,None,Operation::SensorMqtt).await
+}
+
 pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let secret = std::env::var("TERMOKONTUR_SECRET")?;
     if secret.chars().count() < 32 || secret.starts_with("REPLACE_WITH_") {
@@ -819,6 +835,7 @@ pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dy
         .route("/api/sensors/devices/{id}/events",any(sensor_events))
         .route("/api/sensors/firmware",any(sensor_firmware))
         .route("/api/sensors/devices",any(sensor_devices))
+        .route("/api/sensors/mqtt",any(sensor_mqtt))
         .route("/api/sensors/enroll",any(sensor_enroll))
         .route("/api/sensors/devices/{id}/sync",any(sensor_sync))
         .route("/api/sensors/devices/{id}/ota",any(sensor_ota))

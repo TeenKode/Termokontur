@@ -480,6 +480,29 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
                 assert rust.get(image_path,headers=auth_header).status_code==python.get(image_path,headers=auth_header).status_code==403
                 print("Stored firmware assignment and download parity passed")
 
+                # Configuration only: do not start a broker or publish in tests.
+                headers={"Host":"testserver","Cookie":"tk_session="+admin}
+                path="/api/sensors/mqtt"
+                def normalize_mqtt(response):
+                    data=response.json()
+                    if isinstance(data,dict) and "outbox" in data:
+                        data["outbox"].sort(key=lambda row:row["device_id"])
+                        assert "password" not in data
+                    return response.status_code,data
+                assert normalize_mqtt(rust.get(path,headers=headers))==normalize_mqtt(python.get(path,headers=headers))
+                for payload in ({"enabled":True},{"port":0},{"host":"bad host"},{"tls":1},
+                                {"enabled":False,"host":"mqtt.test","username":"synthetic","password":"synthetic-secret"},
+                                {"enabled":False,"host":"mqtt.test","username":"synthetic","password":None},
+                                {"enabled":False,"host":"mqtt.test","password":""}):
+                    actual=rust.put(path,headers=headers,json=payload)
+                    expected=python.put(path,headers=headers,json=payload)
+                    assert normalize_mqtt(actual)==normalize_mqtt(expected),(payload,actual.status_code,expected.status_code)
+                with closing(sqlite3.connect(source)) as py,closing(sqlite3.connect(destination)) as rs:
+                    query="SELECT device_id,generation,attempts,next_retry,error FROM sensor_mqtt_outbox ORDER BY device_id"
+                    assert rs.execute(query).fetchall()==py.execute(query).fetchall()
+                print("MQTT configuration and durable generation parity passed")
+
+
 
                 # Integration keys are synthetic and written only to test databases.
                 from termokontur import settings
