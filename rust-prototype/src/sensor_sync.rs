@@ -14,7 +14,7 @@ fn text<'a>(v:&'a Value,key:&str)->&'a str {v[key].as_str().unwrap_or_default()}
 fn flag(v:&Value,key:&str)->bool {v[key].as_bool().unwrap_or(false)}
 fn truth(v:&Value,key:&str)->bool {num(v,key)!=0}
 fn hex(s:&str,n:usize)->bool {s.len()==n&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
-fn version(s:&str)->Option<[u16;3]> {
+pub(crate) fn version(s:&str)->Option<[u16;3]> {
     let parts:Vec<_>=s.split('.').collect();
     if parts.len()!=3||parts.iter().any(|p|p.is_empty()||p.len()>3||!p.bytes().all(|b|b.is_ascii_digit())) {return None;}
     Some([parts[0].parse().ok()?,parts[1].parse().ok()?,parts[2].parse().ok()?])
