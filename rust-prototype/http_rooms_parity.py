@@ -633,6 +633,54 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
                         assert row[0]==1 and row[1]>int(time.time()) and row[2] in ("ConnectionError","TimeoutError"),row
                 print("MQTT TCP publish and actual PUBACK parity passed")
 
+                # Existing P-256 protocol, with real DER signatures generated in Python.
+                from cryptography.hazmat.primitives.asymmetric import ec
+                from cryptography.hazmat.primitives import hashes, serialization
+                private=ec.generate_private_key(ec.SECP256R1())
+                public=private.public_key().public_bytes(serialization.Encoding.X962,serialization.PublicFormat.UncompressedPoint)
+                fp=hashlib.sha256(public).hexdigest()
+                identity=dict(public_key=public.hex(),hardware_id="0123456789ab",sensor_type="sht3x",firmware="1.0.0")
+                challenge_path="/api/sensors/auth/challenge"
+                proof_path="/api/sensors/auth/prove"
+                for bad in ({**identity,"public_key":"04"+"00"*64},{**identity,"hardware_id":"bad"}):
+                    a,e=rust.post(challenge_path,json=bad),python.post(challenge_path,json=bad)
+                    assert (a.status_code,a.json())==(e.status_code,e.json()),(a.status_code,e.status_code)
+                for client,dbpath in ((rust,destination),(python,source)):
+                    def issue():
+                        reply=client.post(challenge_path,json=identity)
+                        assert reply.status_code==200,reply.status_code
+                        data=reply.json()
+                        assert data["message"]=="\n".join(("TK-AUTH-1",data["challenge"],fp,identity["hardware_id"],identity["sensor_type"],identity["firmware"]))
+                        assert data["expires_in"]==60
+                        sig=private.sign(data["message"].encode(),ec.ECDSA(hashes.SHA256())).hex()
+                        return {**identity,"challenge":data["challenge"],"signature":sig}
+                    payload=issue()
+                    wrong={**payload,"signature":"00"*32}
+                    assert client.post(proof_path,json=wrong).status_code==401
+                    assert client.post(proof_path,json=payload).json()=={"status":"pending","fingerprint":fp}
+                    assert client.post(proof_path,json=payload).status_code==401
+                    with closing(sqlite3.connect(dbpath)) as conn:
+                        assert conn.execute("SELECT state,device_id FROM sensor_identities WHERE fingerprint=?",(fp,)).fetchone()==("pending",None)
+                        assert conn.execute("SELECT count FROM sensor_auth_limits WHERE bucket=?",("proof:key:"+fp,)).fetchone()==(3,)
+                        conn.execute("UPDATE sensor_identities SET state='approved',device_id=? WHERE fingerprint=?",(device,fp))
+                        conn.commit()
+                    payload=issue()
+                    reply=client.post(proof_path,json=payload)
+                    assert reply.status_code==200,reply.status_code
+                    data=reply.json()
+                    assert data["status"]=="approved" and data["fingerprint"]==fp and data["device_id"]==device
+                    assert len(data["token"])==64
+                    with closing(sqlite3.connect(dbpath)) as conn:
+                        assert conn.execute("SELECT token_hash FROM sensor_devices WHERE id=?",(device,)).fetchone()==(hashlib.sha256(data["token"].encode()).hexdigest(),)
+                        conn.execute("UPDATE sensor_devices SET token_hash=? WHERE id=?",(hashlib.sha256(token.encode()).hexdigest(),device))
+                        conn.execute("DELETE FROM sensor_identities WHERE fingerprint=?",(fp,))
+                        conn.commit()
+                    for index in range(6):
+                        assert client.post(challenge_path,json=identity).status_code==200,index
+                    assert client.post(challenge_path,json=identity).status_code==429
+                print("P-256 challenge, proof, replay protection and durable throttling passed")
+
+
 
 
 
