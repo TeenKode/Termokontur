@@ -9,8 +9,8 @@ fn fail(status:u16,detail:&str)->Outcome {(status,json!({"detail":detail}))}
 fn strval<'a>(v:&'a Value,k:&str)->&'a str {v[k].as_str().unwrap_or_default()}
 fn hex_chars(s:&str)->bool{s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
 fn unhex(s:&str)->Option<Vec<u8>>{
-    if !hex_chars(s)||s.len()%2!=0{return None;}
-    s.as_bytes().chunks_exact(2).map(|pair|u8::from_str_radix(std::str::from_utf8(pair).ok()?,16).ok()).collect()
+    if !hex_chars(s)||!s.len().is_multiple_of(2){return None;}
+    s.as_bytes().as_chunks::<2>().0.iter().map(|pair|u8::from_str_radix(std::str::from_utf8(pair).ok()?,16).ok()).collect()
 }
 fn point_valid(bytes:&[u8])->bool {
     use openssl::{bn::BigNumContext,ec::{EcGroup,EcKey,EcPoint},nid::Nid};

@@ -680,6 +680,45 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
                     assert client.post(challenge_path,json=identity).status_code==429
                 print("P-256 challenge, proof, replay protection and durable throttling passed")
 
+                # Factory tickets must not be consumed by an invalid proof or
+                # different hardware; the original holder can retry after success.
+                factory_key=ec.generate_private_key(ec.SECP256R1())
+                factory_pub=factory_key.public_key().public_bytes(serialization.Encoding.X962,serialization.PublicFormat.UncompressedPoint)
+                factory_fp=hashlib.sha256(factory_pub).hexdigest()
+                factory_identity=dict(public_key=factory_pub.hex(),hardware_id="abcdef012345",sensor_type="sht4x",firmware="1.0.0")
+                ticket="a7"*32
+                ticket_hash=hashlib.sha256(ticket.encode()).hexdigest()
+                for client,dbpath in ((rust,destination),(python,source)):
+                    with closing(sqlite3.connect(dbpath)) as conn:
+                        conn.execute("INSERT INTO sensor_factory_tickets(ticket_hash,hardware_id,name,room_id,sensor_type,config,expires) VALUES(?,?,?,?,?,?,?)",
+                                     (ticket_hash,factory_identity["hardware_id"],"Factory fixture",1,"sht4x",Config().model_dump_json(),int(time.time())+600))
+                        conn.commit()
+                    def factory_proof():
+                        data=client.post(challenge_path,json=factory_identity).json()
+                        sig=factory_key.sign(data["message"].encode(),ec.ECDSA(hashes.SHA256())).hex()
+                        return {**factory_identity,"challenge":data["challenge"],"signature":sig,"setup_ticket":ticket}
+                    packet=factory_proof()
+                    assert client.post(proof_path,json={**packet,"signature":"00"*32}).status_code==401
+                    assert client.post(proof_path,json={**packet,"setup_ticket":"b7"*32}).status_code==403
+                    with closing(sqlite3.connect(dbpath)) as conn:
+                        assert conn.execute("SELECT consumed_fp FROM sensor_factory_tickets WHERE ticket_hash=?",(ticket_hash,)).fetchone()==(None,)
+                        assert conn.execute("SELECT count(*) FROM sensor_identities WHERE fingerprint=?",(factory_fp,)).fetchone()==(0,)
+                    data=client.post(proof_path,json=packet).json()
+                    assert data["status"]=="approved" and data["fingerprint"]==factory_fp
+                    factory_id=data["device_id"]
+                    retry=client.post(proof_path,json=factory_proof()).json()
+                    assert retry["device_id"]==factory_id and retry["token"]!=data["token"]
+                    with closing(sqlite3.connect(dbpath)) as conn:
+                        assert conn.execute("SELECT consumed_fp FROM sensor_factory_tickets WHERE ticket_hash=?",(ticket_hash,)).fetchone()==(factory_fp,)
+                        assert conn.execute("SELECT hardware_id,room_id,sensor_type,token_hash FROM sensor_devices WHERE id=?",(factory_id,)).fetchone()==(factory_identity["hardware_id"],1,"sht4x",hashlib.sha256(retry["token"].encode()).hexdigest())
+                        conn.execute("DELETE FROM sensor_factory_tickets WHERE ticket_hash=?",(ticket_hash,))
+                        conn.execute("DELETE FROM sensor_identities WHERE fingerprint=?",(factory_fp,))
+                        conn.execute("DELETE FROM sensor_events WHERE device_id=?",(factory_id,))
+                        conn.execute("DELETE FROM sensor_devices WHERE id=?",(factory_id,))
+                        conn.commit()
+                print("Factory ticket rollback, consumption and token rotation passed")
+
+
 
 
 
