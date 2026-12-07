@@ -200,3 +200,94 @@ pub fn debug_cancel(conn:&Connection,id:&str,command:Option<&str>)->Result<Outco
     }
     Ok((200,json!({"ok":true})))
 }
+
+fn hex(bytes:&[u8])->String {
+    use std::fmt::Write;
+    let mut result=String::with_capacity(bytes.len()*2);
+    for byte in bytes {let _=write!(result,"{byte:02x}");}
+    result
+}
+
+fn digest(value:&str)->String {
+    hex(ring::digest::digest(&ring::digest::SHA256,value.as_bytes()).as_ref())
+}
+
+fn enrollment_code()->Result<String,Box<dyn Error>> {
+    use ring::rand::{SecureRandom,SystemRandom};
+    let mut raw=[0u8;32];
+    SystemRandom::new().fill(&mut raw).map_err(|_|"OS random generator failed")?;
+    const ALPHABET:&[u8]=b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out=String::with_capacity(43);
+    let mut acc=0u32;
+    let mut bits=0;
+    for byte in raw {
+        acc=(acc<<8)|u32::from(byte);
+        bits+=8;
+        while bits>=6 {
+            bits-=6;
+            out.push(char::from(ALPHABET[((acc>>bits)&63) as usize]));
+        }
+    }
+    if bits>0 {out.push(char::from(ALPHABET[((acc<<(6-bits))&63) as usize]));}
+    Ok(out)
+}
+
+pub fn create(conn:&Connection,input:&Map<String,Value>)->Result<Outcome,Box<dyn Error>> {
+    let original=Value::Object(input.clone());
+    let mut errors=Vec::new();
+    let name=match input.get("name") {
+        None=>{errors.push(json!({"type":"missing","loc":["body","name"],"msg":"Field required","input":original}));None},
+        Some(v)=>match v.as_str(){
+            None=>{errors.push(json!({"type":"string_type","loc":["body","name"],"msg":"Input should be a valid string","input":v}));None},
+            Some("")=>{errors.push(json!({"type":"string_too_short","loc":["body","name"],"msg":"String should have at least 1 character","input":v,"ctx":{"min_length":1}}));None},
+            Some(s) if s.chars().count()>100=>{errors.push(json!({"type":"string_too_long","loc":["body","name"],"msg":"String should have at most 100 characters","input":v,"ctx":{"max_length":100}}));None},
+            Some(s)=>Some(s.trim()),
+        },
+    };
+    let room=match input.get("room_id"){
+        None=>{errors.push(json!({"type":"missing","loc":["body","room_id"],"msg":"Field required","input":original}));None},
+        Some(v)=>match v.as_i64(){
+            None=>{errors.push(json!({"type":"int_type","loc":["body","room_id"],"msg":"Input should be a valid integer","input":v}));None},
+            Some(n) if n<=0=>{errors.push(json!({"type":"greater_than","loc":["body","room_id"],"msg":"Input should be greater than 0","input":v,"ctx":{"gt":0}}));None},
+            Some(n)=>Some(n),
+        },
+    };
+    if let Some(v)=input.get("model") {
+        if v!="c3-sht40-v1" {errors.push(json!({"type":"literal_error","loc":["body","model"],"msg":"Input should be 'c3-sht40-v1'","input":v,"ctx":{"expected":"'c3-sht40-v1'"}}));}
+    }
+    extra_fields(input,&["name","room_id","model"],&mut errors);
+    if !errors.is_empty(){return Ok(validation(errors));}
+    let room=room.ok_or("missing room")?;
+    let name=name.ok_or("missing name")?;
+    let active:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM rooms WHERE id=? AND active=1)",[room],|r|r.get(0))?;
+    if !active{return Ok(error(422,"Выберите активное помещение"));}
+    let defaults:Option<String>=conn.query_row("SELECT value FROM settings WHERE key='sensor_setup_defaults'",[],|r|r.get(0)).optional()?;
+    let defaults=defaults.as_deref().map(serde_json::from_str::<Value>).transpose()?.unwrap_or_else(||json!({}));
+    let empty=Map::new();
+    let cfg=config(defaults.get("config").map(|v|v.as_object().ok_or("invalid stored config")).transpose()?.unwrap_or(&empty)).map_err(|_|"invalid stored configuration")?;
+    let sensor_type=defaults.get("sensor_type").map(|v|v.as_str().ok_or("invalid sensor type")).transpose()?.unwrap_or("sht4x");
+    if !matches!(sensor_type,"sht4x"|"sht3x"|"aht20"|"bme280"|"bmp280"|"dht11"|"dht22"|"ds18b20"){return Err("invalid stored sensor type".into());}
+    let device=format!("tk-{}",random_hex(8)?);
+    let code=enrollment_code()?;
+    conn.execute("INSERT INTO sensor_devices(id,name,room_id,enrollment_hash,enrollment_until,config,created_at,model,sensor_type)
+        VALUES(?,?,?,?,unixepoch()+604800,?,strftime('%Y-%m-%dT%H:%M:%S+00:00','now'),'c3-sht40-v1',?)",
+        params![device,name,room,digest(&code),cfg.to_string(),sensor_type])?;
+    event(conn,&device,"created","Регистрация разрешена администратором")?;
+    Ok((200,json!({"device_id":device,"code":code,"expires_in":604800})))
+}
+
+pub fn rekey(conn:&Connection,id:&str)->Result<Outcome,Box<dyn Error>> {
+    if let Some(result)=supported(conn,id)? {return Ok(result);}
+    conn.execute("DELETE FROM sensor_boot_debug WHERE device_id=?",[id])?;
+    let has_identity:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sensor_identities WHERE device_id=?)",[id],|r|r.get(0))?;
+    if has_identity {
+        conn.execute("UPDATE sensor_devices SET token_hash=NULL,enrollment_hash=NULL,enrollment_until=0,pending_sensor_type=NULL WHERE id=?",[id])?;
+        conn.execute("UPDATE sensor_identities SET state='pending' WHERE device_id=?",[id])?;
+        event(conn,id,"rekey","Доступ отозван. Требуется новое разрешение.")?;
+        return Ok((200,json!({"device_id":id,"requires_authorization":true})));
+    }
+    let code=enrollment_code()?;
+    conn.execute("UPDATE sensor_devices SET enrollment_hash=?,enrollment_until=unixepoch()+604800,token_hash=NULL,pending_sensor_type=NULL WHERE id=?",params![digest(&code),id])?;
+    event(conn,id,"rekey","Ключ отозван. Настройте датчик заново.")?;
+    Ok((200,json!({"device_id":id,"code":code,"expires_in":604800})))
+}

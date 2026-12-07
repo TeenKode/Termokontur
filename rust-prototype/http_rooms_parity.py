@@ -336,6 +336,60 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
                 assert (actual.status_code,actual.json())==(expected.status_code,expected.json())==(200,{"ok":True})
                 assert rust.get(path,headers=headers).json()==python.get(path,headers=headers).json() is None
                 print("Sensor boot debug queue and cancel parity passed")
+
+                headers={"Host":"testserver","Cookie":"tk_session="+admin}
+                for payload in ({"name":"Датчик","room_id":2},{"name":"Датчик","room_id":999},
+                                {"name":"Датчик","room_id":1,"model":"old"},{"name":"","room_id":1},
+                                {"name":"Датчик","room_id":"1"}):
+                    actual=rust.post("/api/sensors/devices",headers=headers,json=payload)
+                    expected=python.post("/api/sensors/devices",headers=headers,json=payload)
+                    assert (actual.status_code,actual.json())==(expected.status_code,expected.json()),(payload,actual.json(),expected.json())
+                import json
+                import re
+                setup={"sensor_type":"sht3x","config":Config(send_s=3600).model_dump()}
+                for path in (source,destination):
+                    with closing(sqlite3.connect(path)) as conn:
+                        conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('sensor_setup_defaults',?)",(json.dumps(setup),))
+                        conn.execute("INSERT INTO sensor_identities(fingerprint,public_key,hardware_id,sensor_type,firmware,state,device_id,created_at,last_seen) VALUES(?,?,?,?,?,?,?,?,?)",
+                                     ("synthetic-fp","synthetic-pub","hw-l","sht4x","1.0.0","approved","low",1700000000,1700000000))
+                        conn.commit()
+                payload={"name":" Новый датчик ","room_id":1}
+                created=[]
+                for client,path in ((rust,destination),(python,source)):
+                    response=client.post("/api/sensors/devices",headers=headers,json=payload)
+                    assert response.status_code==200,response.text
+                    data=response.json()
+                    assert re.fullmatch(r"tk-[0-9a-f]{16}",data["device_id"])
+                    assert re.fullmatch(r"[A-Za-z0-9_-]{43}",data["code"])
+                    assert data["expires_in"]==604800
+                    with closing(sqlite3.connect(path)) as conn:
+                        row=conn.execute("SELECT name,room_id,enrollment_hash,enrollment_until,config,sensor_type,token_hash FROM sensor_devices WHERE id=?",(data["device_id"],)).fetchone()
+                        assert row[:3]==("Новый датчик",1,hashlib.sha256(data["code"].encode()).hexdigest())
+                        assert abs(row[3]-int(time.time())-604800)<=5
+                        assert json.loads(row[4])==setup["config"] and row[5:]==("sht3x",None)
+                        created.append((path,data["device_id"]))
+                for ident in ("sensor-test","low","unknown","retired"):
+                    path="/api/sensors/devices/"+ident+"/rekey"
+                    actual=rust.post(path,headers=headers)
+                    expected=python.post(path,headers=headers)
+                    assert actual.status_code==expected.status_code
+                    a,e=actual.json(),expected.json()
+                    if ident=="sensor-test":
+                        for data,dbpath in ((a,destination),(e,source)):
+                            assert re.fullmatch(r"[A-Za-z0-9_-]{43}",data.pop("code")) is not None
+                            with closing(sqlite3.connect(dbpath)) as conn:
+                                assert conn.execute("SELECT token_hash FROM sensor_devices WHERE id=?",(ident,)).fetchone()==(None,)
+                        assert a==e
+                    else:
+                        assert a==e,(ident,a,e)
+                # Generated IDs differ by design: assert the generated rows above,
+                # then remove just those fixtures before comparing shared IDs.
+                for path,ident in created:
+                    with closing(sqlite3.connect(path)) as conn:
+                        conn.execute("DELETE FROM sensor_events WHERE device_id=?",(ident,))
+                        conn.execute("DELETE FROM sensor_devices WHERE id=?",(ident,))
+                        conn.commit()
+                print("Sensor registration and rekey parity passed")
                 # Integration keys are synthetic and written only to test databases.
                 from termokontur import settings
                 key = "synthetic-ingest-key-" + "x" * 32

@@ -110,7 +110,8 @@ async fn sensor_records(State(state):State<Snapshot>,method:Method,headers:Heade
 async fn sensor_events(State(state):State<Snapshot>,method:Method,headers:HeaderMap,axum::extract::Path(id):axum::extract::Path<String>)->Response {
     protected(state,method,headers,None,Operation::SensorEvents(id)).await
 }
-async fn sensor_devices(State(state):State<Snapshot>,method:Method,headers:HeaderMap)->Response {
+async fn sensor_devices(State(state):State<Snapshot>,method:Method,headers:HeaderMap,body:Bytes)->Response {
+    if state.writable && method==Method::POST {return admin_write(state,headers,body,AdminWrite::SensorCreate).await;}
     protected(state,method,headers,None,Operation::SensorDevices).await
 }
 async fn sensor_boot_debug(State(state):State<Snapshot>,method:Method,headers:HeaderMap,axum::extract::Path(id):axum::extract::Path<String>,query:QueryResult,body:Bytes)->Response {
@@ -434,6 +435,8 @@ enum AdminWrite {
     SensorPatch(String),
     DebugQueue(String),
     DebugCancel(String,Option<String>),
+    SensorCreate,
+    SensorRekey(String),
 }
 
 impl AdminWrite {
@@ -446,6 +449,8 @@ impl AdminWrite {
             Self::SensorConfig(_) => "/api/sensors/devices/{device}/config",
             Self::SensorPatch(_) => "/api/sensors/devices/{device}",
             Self::DebugQueue(_) | Self::DebugCancel(_,_) => "/api/sensors/devices/{device}/boot-debug",
+            Self::SensorCreate => "/api/sensors/devices",
+            Self::SensorRekey(_) => "/api/sensors/devices/{device}/rekey",
         }
     }
 
@@ -454,7 +459,7 @@ impl AdminWrite {
     }
 
     fn target(&self) -> String {
-        match self { Self::PatchRoom(id)=>format!("room_id={id}").chars().take(200).collect(), Self::SensorConfig(id)|Self::SensorPatch(id)|Self::DebugQueue(id)|Self::DebugCancel(id,_)=>format!("device={id}").chars().take(200).collect(), _=>String::new() }
+        match self { Self::PatchRoom(id)=>format!("room_id={id}").chars().take(200).collect(), Self::SensorConfig(id)|Self::SensorPatch(id)|Self::DebugQueue(id)|Self::DebugCancel(id,_)|Self::SensorRekey(id)=>format!("device={id}").chars().take(200).collect(), _=>String::new() }
     }
 
     fn response(&self, conn: &Connection, body: &[u8]) -> Result<Response, Box<dyn Error>> {
@@ -463,8 +468,8 @@ impl AdminWrite {
             Self::CreateRoom => room_create_payload(body),
             Self::PatchRoom(_) => patch_payload(body),
             Self::BulkRooms => bulk_payload(body),
-            Self::SensorConfig(_) | Self::SensorPatch(_) | Self::DebugQueue(_) => room_object(body).map(serde_json::Value::Object),
-            Self::DebugCancel(_,_) => Ok(json!({})),
+            Self::SensorConfig(_) | Self::SensorPatch(_) | Self::DebugQueue(_) | Self::SensorCreate => room_object(body).map(serde_json::Value::Object),
+            Self::DebugCancel(_,_) | Self::SensorRekey(_) => Ok(json!({})),
         };
         let input = match input {
             Ok(value) => value,
@@ -519,6 +524,14 @@ impl AdminWrite {
                 let (status,body)=match self {
                     Self::DebugQueue(_)=>super::sensor_write::debug_queue(conn,id,input.as_object().ok_or("invalid debug input")?)?,
                     Self::DebugCancel(_,command)=>super::sensor_write::debug_cancel(conn,id,command.as_deref())?,
+                    _=>unreachable!(),
+                };
+                Ok((StatusCode::from_u16(status)?,Json(body)).into_response())
+            }
+            Self::SensorCreate | Self::SensorRekey(_) => {
+                let (status,body)=match self {
+                    Self::SensorCreate=>super::sensor_write::create(conn,input.as_object().ok_or("invalid create input")?)?,
+                    Self::SensorRekey(id)=>super::sensor_write::rekey(conn,id)?,
                     _=>unreachable!(),
                 };
                 Ok((StatusCode::from_u16(status)?,Json(body)).into_response())
@@ -699,6 +712,12 @@ async fn sensor_patch(State(state):State<Snapshot>,method:Method,headers:HeaderM
     admin_write(state,headers,body,AdminWrite::SensorPatch(id)).await
 }
 
+async fn sensor_rekey(State(state):State<Snapshot>,method:Method,headers:HeaderMap,axum::extract::Path(id):axum::extract::Path<String>,body:Bytes)->Response {
+    if !state.writable {return error(StatusCode::NOT_FOUND,"Not Found");}
+    if method!=Method::POST {return (StatusCode::METHOD_NOT_ALLOWED,[(header::ALLOW,"POST")],Json(json!({"detail":"Method Not Allowed"}))).into_response();}
+    admin_write(state,headers,body,AdminWrite::SensorRekey(id)).await
+}
+
 pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let secret = std::env::var("TERMOKONTUR_SECRET")?;
     if secret.chars().count() < 32 || secret.starts_with("REPLACE_WITH_") {
@@ -717,6 +736,7 @@ pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dy
         .route("/api/sensors/firmware",any(sensor_firmware))
         .route("/api/sensors/devices",any(sensor_devices))
         .route("/api/sensors/devices/{id}/config",any(sensor_config))
+        .route("/api/sensors/devices/{id}/rekey",any(sensor_rekey))
         .route("/api/sensors/devices/{id}",any(sensor_patch))
         .route("/api/sensors/devices/{id}/boot-debug",any(sensor_boot_debug))
         .route("/api/rooms/export.csv", any(export_rooms))
