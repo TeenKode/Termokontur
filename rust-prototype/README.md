@@ -2,7 +2,7 @@
 
 Baseline: Python 1.5.54, commit 461673ceeed111c96411197ab5b75b9d8e7c4499.
 Experimental branch only; do not deploy via the regular installer or promote to stable.
-Version 1.30.0 on this branch follows the repository versioning rule.
+Version 1.31.0 on this branch follows the repository versioning rule.
 
 ## Run
 
@@ -163,8 +163,9 @@ redaction/preservation and transactional generation bumps for all sensors.
 CI compares the settings and outbox with Python without connecting to a broker.
 Use --mqtt-preview OFFLINE_COPY DEVICE to compare discovery, state and
 availability payloads without publishing or reading credentials in output.
-The command is read-only. Broker transport, QoS 1 acknowledgment and retries
-remain separate milestones.
+The command is read-only. The --mqtt-result-copy OFFLINE_COPY NEW_COPY harness
+applies generation-aware acknowledgment or retry with bounded backoff, without
+contacting a broker. Transport and actual QoS 1 PUBACK remain outstanding.
 
 ## Compare
 
