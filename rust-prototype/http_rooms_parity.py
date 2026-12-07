@@ -453,6 +453,34 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
                         assert rs.execute(query,(device,)).fetchall()==py.execute(query,(device,)).fetchall(),query
                 print("Transactional sensor synchronization parity passed")
 
+                # Upload is a separate milestone. Use existing stored firmware
+                # bytes and compare both authorization and exact download content.
+                for dbpath in (source,destination):
+                    with closing(sqlite3.connect(dbpath)) as conn:
+                        conn.execute("INSERT INTO sensor_firmware(version,model,sha256,image,created_at) VALUES(?,?,?,?,?)",
+                                     ("2.0.0","c3-sht40-v1",hashlib.sha256(b"ota-image").hexdigest(),b"ota-image","2026-01-01"))
+                        conn.commit()
+                ota_path="/api/sensors/devices/"+device+"/ota"
+                image_path="/api/sensors/devices/"+device+"/firmware/2"
+                for query in ("?firmware_id=999","?firmware_id=0","?firmware_id=2&bundled_version=2.0.0",
+                              "?firmware_id=2"):
+                    actual=rust.put(ota_path+query,headers={"Host":"testserver","Cookie":"tk_session="+admin})
+                    expected=python.put(ota_path+query,headers={"Host":"testserver","Cookie":"tk_session="+admin})
+                    assert (actual.status_code,actual.json())==(expected.status_code,expected.json()),(query,actual.json(),expected.json())
+                for h in ({},{"Authorization":"Bearer wrong"},auth_header):
+                    actual=rust.get(image_path,headers=h)
+                    expected=python.get(image_path,headers=h)
+                    assert (actual.status_code,actual.content)==(expected.status_code,expected.content)
+                    if actual.status_code==200:
+                        assert actual.content==b"ota-image"
+                        assert actual.headers["content-type"]==expected.headers["content-type"]
+                actual=rust.put(ota_path,headers={"Host":"testserver","Cookie":"tk_session="+admin})
+                expected=python.put(ota_path,headers={"Host":"testserver","Cookie":"tk_session="+admin})
+                assert (actual.status_code,actual.json())==(expected.status_code,expected.json())==(200,{"ok":True})
+                assert rust.get(image_path,headers=auth_header).status_code==python.get(image_path,headers=auth_header).status_code==403
+                print("Stored firmware assignment and download parity passed")
+
+
                 # Integration keys are synthetic and written only to test databases.
                 from termokontur import settings
                 key = "synthetic-ingest-key-" + "x" * 32

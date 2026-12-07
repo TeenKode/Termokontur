@@ -437,6 +437,7 @@ enum AdminWrite {
     DebugCancel(String,Option<String>),
     SensorCreate,
     SensorRekey(String),
+    SensorOta(String,HashMap<String,String>),
 }
 
 impl AdminWrite {
@@ -451,15 +452,16 @@ impl AdminWrite {
             Self::DebugQueue(_) | Self::DebugCancel(_,_) => "/api/sensors/devices/{device}/boot-debug",
             Self::SensorCreate => "/api/sensors/devices",
             Self::SensorRekey(_) => "/api/sensors/devices/{device}/rekey",
+            Self::SensorOta(_,_) => "/api/sensors/devices/{device}/ota",
         }
     }
 
     fn method(&self) -> &'static str {
-        match self { Self::PatchRoom(_) | Self::SensorPatch(_) => "PATCH", Self::SensorConfig(_) | Self::DebugQueue(_) => "PUT", Self::DebugCancel(_,_) => "DELETE", _ => "POST" }
+        match self { Self::PatchRoom(_) | Self::SensorPatch(_) => "PATCH", Self::SensorConfig(_) | Self::DebugQueue(_) | Self::SensorOta(_,_) => "PUT", Self::DebugCancel(_,_) => "DELETE", _ => "POST" }
     }
 
     fn target(&self) -> String {
-        match self { Self::PatchRoom(id)=>format!("room_id={id}").chars().take(200).collect(), Self::SensorConfig(id)|Self::SensorPatch(id)|Self::DebugQueue(id)|Self::DebugCancel(id,_)|Self::SensorRekey(id)=>format!("device={id}").chars().take(200).collect(), _=>String::new() }
+        match self { Self::PatchRoom(id)=>format!("room_id={id}").chars().take(200).collect(), Self::SensorConfig(id)|Self::SensorPatch(id)|Self::DebugQueue(id)|Self::DebugCancel(id,_)|Self::SensorRekey(id)|Self::SensorOta(id,_)=>format!("device={id}").chars().take(200).collect(), _=>String::new() }
     }
 
     fn response(&self, conn: &Connection, body: &[u8]) -> Result<Response, Box<dyn Error>> {
@@ -469,7 +471,7 @@ impl AdminWrite {
             Self::PatchRoom(_) => patch_payload(body),
             Self::BulkRooms => bulk_payload(body),
             Self::SensorConfig(_) | Self::SensorPatch(_) | Self::DebugQueue(_) | Self::SensorCreate => room_object(body).map(serde_json::Value::Object),
-            Self::DebugCancel(_,_) | Self::SensorRekey(_) => Ok(json!({})),
+            Self::DebugCancel(_,_) | Self::SensorRekey(_) | Self::SensorOta(_,_) => Ok(json!({})),
         };
         let input = match input {
             Ok(value) => value,
@@ -534,6 +536,17 @@ impl AdminWrite {
                     Self::SensorRekey(id)=>super::sensor_write::rekey(conn,id)?,
                     _=>unreachable!(),
                 };
+                Ok((StatusCode::from_u16(status)?,Json(body)).into_response())
+            }
+            Self::SensorOta(id,query) => {
+                let mut errors=Vec::new();
+                let firmware_id=bounded_query(query,"firmware_id",i64::MAX,&mut errors);
+                let bundled=query.get("bundled_version").map(String::as_str);
+                if let Some(v)=bundled {
+                    if v.chars().count()>11 {errors.push(json!({"type":"string_too_long","loc":["query","bundled_version"],"msg":"String should have at most 11 characters","input":v,"ctx":{"max_length":11}}));}
+                }
+                if !errors.is_empty(){return Ok(invalid(errors));}
+                let (status,body)=super::sensor_write::ota_target(conn,id,firmware_id,bundled)?;
                 Ok((StatusCode::from_u16(status)?,Json(body)).into_response())
             }
             Self::BulkRooms => {
@@ -761,6 +774,34 @@ async fn sensor_sync(State(state):State<Snapshot>,method:Method,headers:HeaderMa
     result.unwrap_or_else(|_|error(StatusCode::INTERNAL_SERVER_ERROR,"Internal Server Error"))
 }
 
+
+async fn sensor_ota(State(state):State<Snapshot>,method:Method,headers:HeaderMap,axum::extract::Path(id):axum::extract::Path<String>,query:QueryResult,body:Bytes)->Response {
+    if !state.writable{return error(StatusCode::NOT_FOUND,"Not Found");}
+    if method!=Method::PUT{return (StatusCode::METHOD_NOT_ALLOWED,[(header::ALLOW,"PUT")],Json(json!({"detail":"Method Not Allowed"}))).into_response();}
+    let query=match query {Ok(Query(q))=>q,Err(_)=>return error(StatusCode::UNPROCESSABLE_ENTITY,"Invalid query")};
+    admin_write(state,headers,body,AdminWrite::SensorOta(id,query)).await
+}
+
+async fn sensor_firmware_image(State(state):State<Snapshot>,method:Method,headers:HeaderMap,axum::extract::Path((id,raw)):axum::extract::Path<(String,String)>)->Response {
+    if method!=Method::GET{return (StatusCode::METHOD_NOT_ALLOWED,[(header::ALLOW,"GET")],Json(json!({"detail":"Method Not Allowed"}))).into_response();}
+    let Some(firmware_id)=integer(&raw) else{return invalid(vec![integer_error("path","firmware_id",&raw)]);};
+    let authorization=headers.get(header::AUTHORIZATION).and_then(|v|v.to_str().ok()).unwrap_or("").to_owned();
+    let result=tokio::task::spawn_blocking(move || {
+        let work=||->Result<Response,Box<dyn Error>>{
+            let conn=Connection::open_with_flags(&state.path,OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            conn.busy_timeout(Duration::from_secs(15))?;
+            conn.pragma_update(None,"query_only",true)?;
+            conn.execute_batch("BEGIN")?;
+            match super::sensor_write::firmware_image(&conn,&id,firmware_id,&authorization)? {
+                super::sensor_write::ImageResult::Image(image)=>Ok(([(header::CONTENT_TYPE,"application/octet-stream")],image).into_response()),
+                super::sensor_write::ImageResult::Error((status,body))=>Ok((StatusCode::from_u16(status)?,Json(body)).into_response()),
+            }
+        };
+        work().unwrap_or_else(|_|error(StatusCode::INTERNAL_SERVER_ERROR,"Internal Server Error"))
+    }).await;
+    result.unwrap_or_else(|_|error(StatusCode::INTERNAL_SERVER_ERROR,"Internal Server Error"))
+}
+
 pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let secret = std::env::var("TERMOKONTUR_SECRET")?;
     if secret.chars().count() < 32 || secret.starts_with("REPLACE_WITH_") {
@@ -780,6 +821,8 @@ pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dy
         .route("/api/sensors/devices",any(sensor_devices))
         .route("/api/sensors/enroll",any(sensor_enroll))
         .route("/api/sensors/devices/{id}/sync",any(sensor_sync))
+        .route("/api/sensors/devices/{id}/ota",any(sensor_ota))
+        .route("/api/sensors/devices/{id}/firmware/{firmware_id}",any(sensor_firmware_image))
         .route("/api/sensors/devices/{id}/config",any(sensor_config))
         .route("/api/sensors/devices/{id}/rekey",any(sensor_rekey))
         .route("/api/sensors/devices/{id}",any(sensor_patch))

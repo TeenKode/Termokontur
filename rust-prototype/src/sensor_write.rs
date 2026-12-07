@@ -355,3 +355,37 @@ pub fn enroll(conn:&Connection,input:&Map<String,Value>)->Result<Outcome,Box<dyn
     event(conn,id,"enrolled","Ключ выдан. Код будет использован при первой передаче данных.")?;
     Ok((200,json!({"token":token})))
 }
+
+pub fn ota_target(conn:&Connection,id:&str,firmware_id:Option<i64>,bundled:Option<&str>)->Result<Outcome,Box<dyn Error>> {
+    if firmware_id.is_some()&&bundled.is_some(){return Ok(error(422,"Выберите один образ прошивки"));}
+    if let Some(result)=supported(conn,id)?{return Ok(result);}
+    if bundled.is_some(){return Ok(error(404,"Прошивка этой версии недоступна"));}
+    let (model,current):(String,String)=conn.query_row("SELECT model,firmware FROM sensor_devices WHERE id=?",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    if let Some(target)=firmware_id {
+        let fw:Option<(String,String)>=conn.query_row("SELECT version,model FROM sensor_firmware WHERE id=?",[target],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        if fw.is_none_or(|(v,m)|m!=model||(!current.is_empty()&&super::sensor_sync::version(&v)<=super::sensor_sync::version(&current))) {
+            return Ok(error(422,"Выберите более новую версию"));
+        }
+    }
+    conn.execute("UPDATE sensor_devices SET target_firmware=?,ota_failures=0,ota_generation=ota_generation+1 WHERE id=?",params![firmware_id,id])?;
+    let label=firmware_id.map_or_else(||"None".to_owned(),|v|v.to_string());
+    event(conn,id,"ota",&format!("Назначен образ {label}"))?;
+    Ok((200,json!({"ok":true})))
+}
+pub enum ImageResult { Image(Vec<u8>), Error(Outcome) }
+
+pub fn firmware_image(conn:&Connection,id:&str,firmware_id:i64,authorization:&str)->Result<ImageResult,Box<dyn Error>> {
+    let Some(d)=super::sensor_read::rows(conn,"SELECT * FROM sensor_devices WHERE id=?",[id])?.pop() else {
+        return Ok(ImageResult::Error(error(404,"Датчик не найден")));
+    };
+    let token=authorization.strip_prefix("Bearer ").unwrap_or("");
+    let valid=d["token_hash"].as_str().is_some_and(|s|!s.is_empty()&&super::offline_http::same_secret(s,&digest(token)));
+    if !valid{return Ok(ImageResult::Error(error(401,"Неверный ключ датчика")));}
+    if d["enabled"].as_i64()==Some(0)||d["model"]!="c3-sht40-v1"{return Ok(ImageResult::Error(error(403,"Датчик отключён администратором")));}
+    let room=d["room_id"].as_i64().ok_or("invalid room id")?;
+    let active:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM rooms WHERE id=? AND active=1)",[room],|r|r.get(0))?;
+    if !active{return Ok(ImageResult::Error(error(403,"Помещение отключено")));}
+    if d["target_firmware"].as_i64()!=Some(firmware_id){return Ok(ImageResult::Error(error(403,"Образ не назначен устройству")));}
+    let firmware:Option<Vec<u8>>=conn.query_row("SELECT image FROM sensor_firmware WHERE id=? AND model=?",params![firmware_id,d["model"].as_str().ok_or("invalid model")?],|r|r.get(0)).optional()?;
+    Ok(match firmware{Some(image)=>ImageResult::Image(image),None=>ImageResult::Error(error(404,"Образ не найден"))})
+}
