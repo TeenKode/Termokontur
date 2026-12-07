@@ -84,7 +84,7 @@ pub fn patch(conn:&Connection,id:&str,input:&Map<String,Value>)->Result<Outcome,
         None=>{errors.push(json!({"type":"missing","loc":["body","name"],"msg":"Field required","input":original}));None},
         Some(v)=>match v.as_str() {
             None=>{errors.push(json!({"type":"string_type","loc":["body","name"],"msg":"Input should be a valid string","input":v}));None},
-            Some(s) if s.is_empty()=>{errors.push(json!({"type":"string_too_short","loc":["body","name"],"msg":"String should have at least 1 character","input":v,"ctx":{"min_length":1}}));None},
+            Some("")=>{errors.push(json!({"type":"string_too_short","loc":["body","name"],"msg":"String should have at least 1 character","input":v,"ctx":{"min_length":1}}));None},
             Some(s) if s.chars().count()>100=>{errors.push(json!({"type":"string_too_long","loc":["body","name"],"msg":"String should have at most 100 characters","input":v,"ctx":{"max_length":100}}));None},
             Some(s)=>Some(s.trim()),
         },
