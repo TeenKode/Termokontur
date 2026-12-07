@@ -205,3 +205,77 @@ pub fn prove(conn:&mut Connection,input:&Map<String,Value>)->Result<Outcome,Box<
     if result.0==200{tx.commit()?;}else{tx.rollback()?;}
     Ok(result)
 }
+
+pub fn claims(conn:&Connection)->Result<Vec<Value>,Box<dyn Error>>{
+    super::sensor_read::rows(conn,"SELECT i.fingerprint,i.hardware_id,i.sensor_type,i.firmware,i.state,i.created_at,i.last_seen,d.name,d.room_id FROM sensor_identities i LEFT JOIN sensor_devices d ON d.id=i.device_id WHERE i.state!='approved' ORDER BY CASE i.state WHEN 'pending' THEN 0 ELSE 1 END,i.last_seen DESC LIMIT 64",[])
+}
+pub fn check_board(conn:&Connection,hardware:&str)->Result<Outcome,Box<dyn Error>>{
+    let exists:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sensor_devices WHERE hardware_id=? AND enabled=1)",[hardware],|r|r.get(0))?;
+    Ok(if exists{fail(409,"Плата уже подключена. Обновите её через карточку. Для замены сначала отключите старую запись.")}else{(200,json!({"new_board":true}))})
+}
+pub fn reject(conn:&Connection,fp:&str)->Result<Outcome,Box<dyn Error>>{
+    let count=conn.execute("UPDATE sensor_identities SET state='rejected' WHERE fingerprint=? AND state!='approved'",[fp])?;
+    if count==0{return Ok(fail(409,"Заявка не найдена или датчик уже авторизован"));}
+    conn.execute("UPDATE sensor_devices SET enabled=0,token_hash=NULL,enrollment_hash=NULL,enrollment_until=0 WHERE id=(SELECT device_id FROM sensor_identities WHERE fingerprint=?)",[fp])?;
+    Ok((200,json!({"status":"rejected"})))
+}
+pub fn approve_claim(conn:&Connection,fp:&str,input:&Map<String,Value>)->Result<Outcome,Box<dyn Error>>{
+    let mut errors=Vec::new();
+    for k in ["name","room_id"] {
+        let Some(v)=input.get(k) else{errors.push(json!({"type":"missing","loc":["body",k],"msg":"Field required","input":input}));continue;};
+        if k=="name"{
+            match v.as_str(){
+                None=>errors.push(json!({"type":"string_type","loc":["body",k],"msg":"Input should be a valid string","input":v})),
+                Some("")=>errors.push(json!({"type":"string_too_short","loc":["body",k],"msg":"String should have at least 1 character","input":v,"ctx":{"min_length":1}})),
+                Some(s) if s.chars().count()>100=>errors.push(json!({"type":"string_too_long","loc":["body",k],"msg":"String should have at most 100 characters","input":v,"ctx":{"max_length":100}})),
+                _=>{}
+            }
+        }else{
+            match v.as_i64(){
+                None=>errors.push(json!({"type":"int_type","loc":["body",k],"msg":"Input should be a valid integer","input":v})),
+                Some(n) if n<=0=>errors.push(json!({"type":"greater_than","loc":["body",k],"msg":"Input should be greater than 0","input":v,"ctx":{"gt":0}})),
+                _=>{}
+            }
+        }
+    }
+    for (k,v) in input{if !matches!(k.as_str(),"name"|"room_id"){errors.push(json!({"type":"extra_forbidden","loc":["body",k],"msg":"Extra inputs are not permitted","input":v}));}}
+    if !errors.is_empty(){return Ok((422,json!({"detail":errors})));}
+    let name=input["name"].as_str().ok_or("invalid name")?.trim();
+    let room=input["room_id"].as_i64().ok_or("invalid room")?;
+    if !active_room(conn,room)?{return Ok(fail(422,"Выберите активное помещение"));}
+    let Some(identity)=super::sensor_read::rows(conn,"SELECT * FROM sensor_identities WHERE fingerprint=?",[fp])?.pop() else{return Ok(fail(404,"Заявка не найдена"));};
+    let hardware=strval(&identity,"hardware_id");
+    let linked=identity["device_id"].as_str();
+    let current=if let Some(id)=linked{
+        let Some(d)=super::sensor_read::rows(conn,"SELECT * FROM sensor_devices WHERE id=?",[id])?.pop()else{return Ok(fail(404,"Датчик не найден"));};
+        if d["model"]!="c3-sht40-v1"{return Ok(fail(410,"Поддержка модели завершена. История показаний доступна в карточке."));}
+        if d["room_id"].as_i64()!=Some(room){return Ok(fail(409,"Смените помещение в карточке датчика"));}
+        Some(d)
+    }else{None};
+    let old:Option<(String,i64)>=conn.query_row("SELECT id,enabled FROM sensor_devices WHERE hardware_id=? AND id!=?",params![hardware,linked.unwrap_or_default()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    if let Some((id,enabled))=old{
+        if enabled!=0{return Ok(fail(409,"Плата уже подключена. Обновите её через карточку. Для замены сначала отключите старую запись."));}
+        conn.execute("UPDATE sensor_devices SET hardware_id=NULL,token_hash=NULL,enrollment_hash=NULL,pending_sensor_type=NULL WHERE id=?",[id])?;
+    }
+    let (device,config,sensor_type,pending)=if let Some(d)=current{
+        let id=strval(&d,"id").to_owned();
+        let config:Value=serde_json::from_str(strval(&d,"config"))?;
+        let sensor_type=strval(&d,"sensor_type").to_owned();
+        let pending=d["pending_sensor_type"].clone();
+        conn.execute("UPDATE sensor_devices SET enabled=1,name=?,hardware_id=? WHERE id=?",params![name,hardware,id])?;
+        (id,config,sensor_type,pending)
+    }else{
+        let id=format!("tk-{}",random_hex(8)?);
+        let raw:Option<String>=conn.query_row("SELECT value FROM settings WHERE key='sensor_setup_defaults'",[],|r|r.get(0)).optional()?;
+        let defaults:Value=raw.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_else(||json!({}));
+        let empty=Map::new();
+        let mut config=super::sensor_write::config(defaults.get("config").and_then(Value::as_object).unwrap_or(&empty)).map_err(|_|"invalid defaults")?;
+        config["version"]=json!(1);
+        let sensor_type=strval(&identity,"sensor_type").to_owned();
+        conn.execute("INSERT INTO sensor_devices(id,name,room_id,hardware_id,enrollment_until,config,created_at,sensor_type) VALUES(?,?,?,?,0,?,strftime('%Y-%m-%dT%H:%M:%S+00:00','now'),?)",params![id,name,room,hardware,config.to_string(),sensor_type])?;
+        (id,config,sensor_type,Value::Null)
+    };
+    conn.execute("UPDATE sensor_identities SET state='approved',device_id=?,sensor_type=? WHERE fingerprint=?",params![device,sensor_type,fp])?;
+    event(conn,&device,"approved",&format!("Авторизован администратором по открытому ключу {}",fp.chars().take(16).collect::<String>()))?;
+    Ok((200,json!({"device_id":device,"fingerprint":fp,"config":config,"status":"approved","pending_sensor_type":pending})))
+}
