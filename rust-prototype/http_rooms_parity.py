@@ -510,10 +510,10 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
                         d=sensors.get_device(conn,ident)
                         latest=conn.execute("SELECT * FROM sensor_records WHERE device_id=? AND error='' ORDER BY seq DESC LIMIT 1",(ident,)).fetchone()
                     expected=list(sensor_mqtt.messages(d,latest,sensor_mqtt.configuration()))
-                    before=hashlib.sha256(destination.read_bytes()).digest()
+                    preview_before=hashlib.sha256(destination.read_bytes()).digest()
                     raw=subprocess.run([str(binary),"--mqtt-preview",str(destination),ident],capture_output=True,text=True,check=True)
                     actual=json.loads(raw.stdout)
-                    assert hashlib.sha256(destination.read_bytes()).digest()==before
+                    assert hashlib.sha256(destination.read_bytes()).digest()==preview_before
                     def normalized_messages(messages):
                         result=[]
                         for topic,payload in messages:
@@ -534,11 +534,11 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
                     (generation,True,True),
                 ]):
                     target=destination.with_name(f"mqtt-result-{index}.sqlite3")
-                    before=hashlib.sha256(queue_source.read_bytes()).digest()
+                    queue_before=hashlib.sha256(queue_source.read_bytes()).digest()
                     raw=subprocess.run([str(binary),"--mqtt-result-copy",str(queue_source),str(target)],
                         input=json.dumps(dict(device_id=device,generation=gen,delivered=delivered,error="TimeoutError")),text=True,capture_output=True,check=True)
                     assert json.loads(raw.stdout)=={"changed":changed}
-                    assert hashlib.sha256(queue_source.read_bytes()).digest()==before
+                    assert hashlib.sha256(queue_source.read_bytes()).digest()==queue_before
                     with closing(sqlite3.connect(target)) as conn:
                         row=conn.execute("SELECT generation,attempts,next_retry,error FROM sensor_mqtt_outbox WHERE device_id=?",(device,)).fetchone()
                         if index==3: assert row is None
