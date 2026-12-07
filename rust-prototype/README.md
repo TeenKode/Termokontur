@@ -2,7 +2,7 @@
 
 Baseline: Python 1.5.54, commit 461673ceeed111c96411197ab5b75b9d8e7c4499.
 Experimental branch only; do not deploy via the regular installer or promote to stable.
-Version 1.21.0 on this branch follows the repository versioning rule.
+Version 1.22.0 on this branch follows the repository versioning rule.
 
 ## Run
 
@@ -130,7 +130,10 @@ GET /api/sensors/devices/{device}/events, and GET /api/sensors/firmware are
 available in both snapshot modes. Firmware metadata includes byte length,
 not the firmware blob or enrollment credentials. CI compares synthetic
 records, pagination, errors, events and firmware metadata against Python.
-Device catalog, enrollment, synchronization and MQTT remain outstanding.
+GET /api/sensors/devices includes the public catalog, applied configuration,
+scheduling, battery warnings, status and latest valid measurement. GET boot-debug
+returns the pending/accepted/expired state without exposing token hashes. CI
+compares synthetic states with Python. Enrollment, writes, sync and MQTT remain outstanding.
 
 ## Compare
 
