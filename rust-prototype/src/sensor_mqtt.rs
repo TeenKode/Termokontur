@@ -135,33 +135,6 @@ pub fn outbox_result(conn:&mut Connection,input:&Value)->Result<Value,Box<dyn Er
     Ok(json!({"changed":changed==1}))
 }
 
-#[cfg(test)]
-mod queue_tests {
-    use super::*;
-    #[test]
-    fn old_generation_cannot_ack_or_backoff_a_newer_measurement() {
-        let mut c=Connection::open_in_memory().unwrap();
-        c.execute_batch("CREATE TABLE sensor_mqtt_outbox(device_id TEXT PRIMARY KEY,generation INTEGER,attempts INTEGER,next_retry INTEGER,error TEXT); INSERT INTO sensor_mqtt_outbox VALUES('sensor',2,0,0,'');").unwrap();
-        for delivered in [true,false] {
-            let r=outbox_result(&mut c,&json!({"device_id":"sensor","generation":1,"delivered":delivered,"error":"TimeoutError"})).unwrap();
-            assert_eq!(r,json!({"changed":false}));
-        }
-        let r=outbox_result(&mut c,&json!({"device_id":"sensor","generation":2,"delivered":false,"error":"TimeoutError"})).unwrap();
-        assert_eq!(r,json!({"changed":true}));
-        let row:(i64,i64,String)=c.query_row("SELECT attempts,next_retry-unixepoch(),error FROM sensor_mqtt_outbox",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
-        assert_eq!(row.0,1);
-        assert!((59..=60).contains(&row.1));
-        assert_eq!(row.2,"TimeoutError");
-        c.execute("UPDATE sensor_mqtt_outbox SET attempts=100",[]).unwrap();
-        outbox_result(&mut c,&json!({"device_id":"sensor","generation":2,"delivered":false,"error":"TimeoutError"})).unwrap();
-        let delay:i64=c.query_row("SELECT next_retry-unixepoch() FROM sensor_mqtt_outbox",[],|r|r.get(0)).unwrap();
-        assert!((3599..=3600).contains(&delay));
-        let r=outbox_result(&mut c,&json!({"device_id":"sensor","generation":2,"delivered":true})).unwrap();
-        assert_eq!(r,json!({"changed":true}));
-        let count:i64=c.query_row("SELECT count(*) FROM sensor_mqtt_outbox",[],|r|r.get(0)).unwrap();
-        assert_eq!(count,0);
-    }
-}
 
 fn publish_confirmed(client:&rumqttc::Client,connection:&mut rumqttc::Connection,topic:String,payload:String)->Result<(),&'static str> {
     use rumqttc::{Event,Incoming,Outgoing,QoS};
@@ -241,4 +214,32 @@ pub fn drain_copy(source:&std::path::Path,target:&std::path::Path)->Result<Value
     conn.busy_timeout(std::time::Duration::from_secs(15))?;
     conn.pragma_update(None,"foreign_keys",true)?;
     process_queue(&mut conn,target)
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+    #[test]
+    fn old_generation_cannot_ack_or_backoff_a_newer_measurement() {
+        let mut c=Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE sensor_mqtt_outbox(device_id TEXT PRIMARY KEY,generation INTEGER,attempts INTEGER,next_retry INTEGER,error TEXT); INSERT INTO sensor_mqtt_outbox VALUES('sensor',2,0,0,'');").unwrap();
+        for delivered in [true,false] {
+            let r=outbox_result(&mut c,&json!({"device_id":"sensor","generation":1,"delivered":delivered,"error":"TimeoutError"})).unwrap();
+            assert_eq!(r,json!({"changed":false}));
+        }
+        let r=outbox_result(&mut c,&json!({"device_id":"sensor","generation":2,"delivered":false,"error":"TimeoutError"})).unwrap();
+        assert_eq!(r,json!({"changed":true}));
+        let row:(i64,i64,String)=c.query_row("SELECT attempts,next_retry-unixepoch(),error FROM sensor_mqtt_outbox",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(row.0,1);
+        assert!((59..=60).contains(&row.1));
+        assert_eq!(row.2,"TimeoutError");
+        c.execute("UPDATE sensor_mqtt_outbox SET attempts=100",[]).unwrap();
+        outbox_result(&mut c,&json!({"device_id":"sensor","generation":2,"delivered":false,"error":"TimeoutError"})).unwrap();
+        let delay:i64=c.query_row("SELECT next_retry-unixepoch() FROM sensor_mqtt_outbox",[],|r|r.get(0)).unwrap();
+        assert!((3599..=3600).contains(&delay));
+        let r=outbox_result(&mut c,&json!({"device_id":"sensor","generation":2,"delivered":true})).unwrap();
+        assert_eq!(r,json!({"changed":true}));
+        let count:i64=c.query_row("SELECT count(*) FROM sensor_mqtt_outbox",[],|r|r.get(0)).unwrap();
+        assert_eq!(count,0);
+    }
 }

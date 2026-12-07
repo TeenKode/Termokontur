@@ -24,11 +24,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable && rustup default stable && rustup component add clippy
-      # TEMPORARY: resolve the new dependency once, then commit the CI-produced lock.
-      - name: Resolve new MQTT dependency lock
-        run: |
-          cargo metadata --format-version 1 > /dev/null
-          sed 's/^/CARGO_LOCK_LINE:/' Cargo.lock
       - run: cargo metadata --locked --format-version 1 > /dev/null
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
