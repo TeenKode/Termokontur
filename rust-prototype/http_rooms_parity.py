@@ -11,6 +11,7 @@ import time
 import httpx
 from fastapi.testclient import TestClient
 from termokontur import auth, db
+from termokontur.sensors import Config
 from termokontur.app import create_app
 from termokontur.web import access
 
@@ -54,6 +55,30 @@ def main():
             ])
             conn.execute("INSERT INTO sensor_firmware(version,model,sha256,image,created_at) VALUES(?,?,?,?,?)",
                          ("test-firmware","c3-sht40-v1","0"*64,b"synthetic","2026-01-01"))
+
+            config=Config().model_dump_json()
+            previous=Config(version=2,send_s=3600,measure_s=60).model_dump_json()
+            current=Config(version=3).model_dump_json()
+            now=int(time.time())
+            conn.execute("UPDATE sensor_devices SET config=?,token_hash=?,enrollment_hash=?,hardware_id=?,last_seen=?,config_version=1,battery_mv=4000,next_send_hint=? WHERE id='sensor-test'",
+                         (config,"secret-token-hash","secret-enrollment-hash","hardware-test",now-100,now+10000))
+            for ident,model,enabled,hw,seen,battery,version,cfg,hint,incomplete in [
+                ("disabled","c3-sht40-v1",0,"hw-d",now,4000,1,config,None,0),
+                ("waiting","c3-sht40-v1",1,"hw-w",None,None,0,config,now+10000,0),
+                ("unregistered","c3-sht40-v1",1,None,None,None,0,config,None,0),
+                ("retired","old-model",1,"hw-r",now,4000,1,config,None,0),
+                ("stale","c3-sht40-v1",1,"hw-s",now-100000,4000,1,config,now-10000,0),
+                ("low","c3-sht40-v1",1,"hw-l",now,3400,1,config,now+10000,0),
+                ("incomplete","c3-sht40-v1",1,"hw-i",now,4000,1,config,now+10000,1),
+                ("pending","c3-sht40-v1",1,"hw-p",now,4000,2,current,None,0),
+                ("unknown-config","c3-sht40-v1",1,"hw-u",now,4000,2,current,None,0),
+            ]:
+                conn.execute("INSERT INTO sensor_devices(id,name,room_id,enrollment_until,config,created_at,model,enabled,hardware_id,last_seen,battery_mv,config_version,next_send_hint,sync_incomplete) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                             (ident,ident,1,0,cfg,"2026-01-01T00:00:00+00:00",model,enabled,hw,seen,battery,version,hint,incomplete))
+            conn.execute("INSERT INTO sensor_config_history VALUES(?,?,?)",("pending",2,previous))
+            conn.execute("INSERT INTO sensor_boot_debug VALUES(?,?,?,?,?,?,?)",("sensor-test","a"*32,300,1,0,now+10000,None))
+            conn.execute("INSERT INTO sensor_boot_debug VALUES(?,?,?,?,?,?,?)",("disabled","b"*32,900,0,1,now-10000,None))
+            conn.execute("INSERT INTO sensor_boot_debug VALUES(?,?,?,?,?,?,?)",("low","c"*32,1800,1,1,now-10000,now-20000))
         auth.save_building_account("viewer", "Школа", "viewer-test-123", None)
         admin = access.session_cookie()
         payload = f"v:viewer:{int(time.time())+3600}:abcdefghijklmnop"
@@ -129,6 +154,13 @@ def main():
                             "/api/sensors/devices/sensor-test/events",
                             "/api/sensors/devices/unknown/events",
                             "/api/sensors/firmware",
+                            "/api/sensors/devices",
+                            "/api/sensors/devices/sensor-test/boot-debug",
+                            "/api/sensors/devices/disabled/boot-debug",
+                            "/api/sensors/devices/low/boot-debug",
+                            "/api/sensors/devices/waiting/boot-debug",
+                            "/api/sensors/devices/unknown/boot-debug",
+                            "/api/sensors/devices/retired/boot-debug",
                         ):
                             expected=python.get(path,headers=headers)
                             actual=rust.get(path,headers=headers)

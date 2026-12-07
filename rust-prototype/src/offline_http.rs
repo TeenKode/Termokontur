@@ -47,6 +47,8 @@ enum Operation {
     SensorRecords(String),
     SensorEvents(String),
     SensorFirmware,
+    SensorDevices,
+    SensorBootDebug(String),
 }
 
 type QueryResult = Result<Query<HashMap<String, String>>, axum::extract::rejection::QueryRejection>;
@@ -107,6 +109,12 @@ async fn sensor_records(State(state):State<Snapshot>,method:Method,headers:Heade
 }
 async fn sensor_events(State(state):State<Snapshot>,method:Method,headers:HeaderMap,axum::extract::Path(id):axum::extract::Path<String>)->Response {
     protected(state,method,headers,None,Operation::SensorEvents(id)).await
+}
+async fn sensor_devices(State(state):State<Snapshot>,method:Method,headers:HeaderMap)->Response {
+    protected(state,method,headers,None,Operation::SensorDevices).await
+}
+async fn sensor_boot_debug(State(state):State<Snapshot>,method:Method,headers:HeaderMap,axum::extract::Path(id):axum::extract::Path<String>)->Response {
+    protected(state,method,headers,None,Operation::SensorBootDebug(id)).await
 }
 async fn sensor_firmware(State(state):State<Snapshot>,method:Method,headers:HeaderMap)->Response {
     protected(state,method,headers,None,Operation::SensorFirmware).await
@@ -226,6 +234,14 @@ async fn protected(state: Snapshot, method: Method, headers: HeaderMap, query: O
                     Some(rows)=>Ok(Json(json!(rows)).into_response()),
                     None=>Ok(error(StatusCode::NOT_FOUND,"Датчик не найден")),
                 }
+            }
+            Operation::SensorDevices=>{
+                let rows=super::sensor_read::devices(&conn,now).map_err(|_|"Unable to read sensor catalog")?;
+                Ok(Json(json!(rows)).into_response())
+            }
+            Operation::SensorBootDebug(device)=>{
+                let (status,body)=super::sensor_read::boot_debug(&conn,&device,now).map_err(|_|"Unable to read boot debug")?;
+                Ok((StatusCode::from_u16(status)?,Json(body)).into_response())
             }
             Operation::SensorFirmware=>{
                 let rows=super::sensor_read::firmware(&conn).map_err(|_|"Unable to read firmware metadata")?;
@@ -659,6 +675,8 @@ pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dy
         .route("/api/sensors/devices/{id}/records",any(sensor_records))
         .route("/api/sensors/devices/{id}/events",any(sensor_events))
         .route("/api/sensors/firmware",any(sensor_firmware))
+        .route("/api/sensors/devices",any(sensor_devices))
+        .route("/api/sensors/devices/{id}/boot-debug",any(sensor_boot_debug))
         .route("/api/rooms/export.csv", any(export_rooms))
         .route("/api/export.csv", any(export_readings))
         .route("/api/rooms/bulk", any(bulk_rooms))
