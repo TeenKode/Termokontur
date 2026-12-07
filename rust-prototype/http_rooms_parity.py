@@ -510,10 +510,10 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
                         d=sensors.get_device(conn,ident)
                         latest=conn.execute("SELECT * FROM sensor_records WHERE device_id=? AND error='' ORDER BY seq DESC LIMIT 1",(ident,)).fetchone()
                     expected=list(sensor_mqtt.messages(d,latest,sensor_mqtt.configuration()))
-                    before=hashlib.sha256(destination.read_bytes()).digest()
+                    preview_before=hashlib.sha256(destination.read_bytes()).digest()
                     raw=subprocess.run([str(binary),"--mqtt-preview",str(destination),ident],capture_output=True,text=True,check=True)
                     actual=json.loads(raw.stdout)
-                    assert hashlib.sha256(destination.read_bytes()).digest()==before
+                    assert hashlib.sha256(destination.read_bytes()).digest()==preview_before
                     def normalized_messages(messages):
                         result=[]
                         for topic,payload in messages:
