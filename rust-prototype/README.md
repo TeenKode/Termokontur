@@ -2,7 +2,7 @@
 
 Baseline: Python 1.5.54, commit 461673ceeed111c96411197ab5b75b9d8e7c4499.
 Experimental branch only; do not deploy via the regular installer or promote to stable.
-Version 1.24.0 on this branch follows the repository versioning rule.
+Version 1.25.0 on this branch follows the repository versioning rule.
 
 ## Run
 
@@ -138,7 +138,10 @@ configuration version history, effective voltage limits, room history,
 debug-command cancellation and bounded events. CI compares SQLite outcomes.
 Boot-debug PUT and DELETE implement command generation, TTL, replacement,
 compare-and-cancel and accepted-command protection. Actual delivery awaits sync.
-Enrollment, remaining writes, sync and MQTT remain outstanding.
+Admin device creation and rekey now issue OS-random registration codes,
+store only SHA-256 digests and honor stored setup defaults. Rekey revokes
+existing credentials and pending debug commands; identity devices require
+new authorization. Enrollment handshake, sync and MQTT remain outstanding.
 
 ## Compare
 
