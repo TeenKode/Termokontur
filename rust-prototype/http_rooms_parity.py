@@ -718,6 +718,27 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
                         conn.commit()
                 print("Factory ticket rollback, consumption and token rotation passed")
 
+                # Compare administrator claims and board checks, including
+                # reauthorizing an existing linked board without changing rooms.
+                headers={"Host":"testserver","Cookie":"tk_session="+admin}
+                for endpoint in ("/api/sensors/claims","/api/sensors/usb/check/hw-l","/api/sensors/usb/check/0123456789ab","/api/sensors/usb/check/abcdefabcdef"):
+                    for h in (headers,{},{"Cookie":"tk_session="+viewer}):
+                        actual,expected=rust.get(endpoint,headers=h),python.get(endpoint,headers=h)
+                        assert (actual.status_code,actual.json())==(expected.status_code,expected.json()),endpoint
+                for action,ident,payload in [
+                    ("approve","unknown",{"name":"Test","room_id":1}),
+                    ("approve","synthetic-fp",{"name":"Test","room_id":2}),
+                    ("reject","unknown",None),
+                    ("reject","synthetic-fp",None),
+                    ("approve","synthetic-fp",{"name":"Recovered","room_id":1}),
+                    ("reject","synthetic-fp",None),
+                ]:
+                    endpoint=f"/api/sensors/claims/{ident}/{action}"
+                    actual,expected=rust.post(endpoint,headers=headers,json=payload),python.post(endpoint,headers=headers,json=payload)
+                    assert (actual.status_code,actual.json())==(expected.status_code,expected.json()),(action,ident,actual.json(),expected.json())
+                print("Sensor claims, reauthorization and board checks parity passed")
+
+
 
 
 

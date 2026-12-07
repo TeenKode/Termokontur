@@ -48,6 +48,8 @@ enum Operation {
     SensorEvents(String),
     SensorFirmware,
     SensorMqtt,
+    SensorClaims,
+    SensorBoard(String),
     SensorDevices,
     SensorBootDebug(String),
 }
@@ -252,6 +254,14 @@ async fn protected(state: Snapshot, method: Method, headers: HeaderMap, query: O
                 let (status,body)=super::sensor_read::boot_debug(&conn,&device,now).map_err(|_|"Unable to read boot debug")?;
                 Ok((StatusCode::from_u16(status)?,Json(body)).into_response())
             }
+            Operation::SensorClaims=>{
+                let rows=super::sensor_identity::claims(&conn).map_err(|_|"Unable to read sensor claims")?;
+                Ok(Json(json!(rows)).into_response())
+            }
+            Operation::SensorBoard(hardware)=>{
+                let (status,body)=super::sensor_identity::check_board(&conn,&hardware).map_err(|_|"Unable to check board")?;
+                Ok((StatusCode::from_u16(status)?,Json(body)).into_response())
+            }
             Operation::SensorMqtt=>{
                 let data=super::sensor_mqtt::public(&conn).map_err(|_|"Unable to read MQTT settings")?;
                 Ok(Json(data).into_response())
@@ -444,6 +454,8 @@ enum AdminWrite {
     SensorRekey(String),
     SensorOta(String,HashMap<String,String>),
     SensorMqttConfig,
+    ClaimApprove(String),
+    ClaimReject(String),
 }
 
 impl AdminWrite {
@@ -460,6 +472,8 @@ impl AdminWrite {
             Self::SensorRekey(_) => "/api/sensors/devices/{device}/rekey",
             Self::SensorOta(_,_) => "/api/sensors/devices/{device}/ota",
             Self::SensorMqttConfig => "/api/sensors/mqtt",
+            Self::ClaimApprove(_) => "/api/sensors/claims/{fp}/approve",
+            Self::ClaimReject(_) => "/api/sensors/claims/{fp}/reject",
         }
     }
 
@@ -477,8 +491,8 @@ impl AdminWrite {
             Self::CreateRoom => room_create_payload(body),
             Self::PatchRoom(_) => patch_payload(body),
             Self::BulkRooms => bulk_payload(body),
-            Self::SensorConfig(_) | Self::SensorPatch(_) | Self::DebugQueue(_) | Self::SensorCreate | Self::SensorMqttConfig => room_object(body).map(serde_json::Value::Object),
-            Self::DebugCancel(_,_) | Self::SensorRekey(_) | Self::SensorOta(_,_) => Ok(json!({})),
+            Self::SensorConfig(_) | Self::SensorPatch(_) | Self::DebugQueue(_) | Self::SensorCreate | Self::SensorMqttConfig | Self::ClaimApprove(_) => room_object(body).map(serde_json::Value::Object),
+            Self::DebugCancel(_,_) | Self::SensorRekey(_) | Self::SensorOta(_,_) | Self::ClaimReject(_) => Ok(json!({})),
         };
         let input = match input {
             Ok(value) => value,
@@ -554,6 +568,10 @@ impl AdminWrite {
                 }
                 if !errors.is_empty(){return Ok(invalid(errors));}
                 let (status,body)=super::sensor_write::ota_target(conn,id,firmware_id,bundled)?;
+                Ok((StatusCode::from_u16(status)?,Json(body)).into_response())
+            }
+            Self::ClaimApprove(fp) | Self::ClaimReject(fp) => {
+                let (status,body)=if matches!(self,Self::ClaimApprove(_)){super::sensor_identity::approve_claim(conn,fp,input.as_object().ok_or("invalid claim")?)?}else{super::sensor_identity::reject(conn,fp)?};
                 Ok((StatusCode::from_u16(status)?,Json(body)).into_response())
             }
             Self::SensorMqttConfig => {
@@ -843,6 +861,24 @@ async fn sensor_prove(State(state):State<Snapshot>,method:Method,body:Bytes)->Re
     identity_request(state,method,body,true).await
 }
 
+
+async fn sensor_claims(State(state):State<Snapshot>,method:Method,headers:HeaderMap)->Response{
+    protected(state,method,headers,None,Operation::SensorClaims).await
+}
+async fn sensor_board(State(state):State<Snapshot>,method:Method,headers:HeaderMap,axum::extract::Path(hardware):axum::extract::Path<String>)->Response{
+    protected(state,method,headers,None,Operation::SensorBoard(hardware)).await
+}
+async fn claim_approve(State(state):State<Snapshot>,method:Method,headers:HeaderMap,axum::extract::Path(fp):axum::extract::Path<String>,body:Bytes)->Response{
+    if !state.writable{return error(StatusCode::NOT_FOUND,"Not Found");}
+    if method!=Method::POST{return (StatusCode::METHOD_NOT_ALLOWED,[(header::ALLOW,"POST")],Json(json!({"detail":"Method Not Allowed"}))).into_response();}
+    admin_write(state,headers,body,AdminWrite::ClaimApprove(fp)).await
+}
+async fn claim_reject(State(state):State<Snapshot>,method:Method,headers:HeaderMap,axum::extract::Path(fp):axum::extract::Path<String>,body:Bytes)->Response{
+    if !state.writable{return error(StatusCode::NOT_FOUND,"Not Found");}
+    if method!=Method::POST{return (StatusCode::METHOD_NOT_ALLOWED,[(header::ALLOW,"POST")],Json(json!({"detail":"Method Not Allowed"}))).into_response();}
+    admin_write(state,headers,body,AdminWrite::ClaimReject(fp)).await
+}
+
 pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let secret = std::env::var("TERMOKONTUR_SECRET")?;
     if secret.chars().count() < 32 || secret.starts_with("REPLACE_WITH_") {
@@ -864,6 +900,10 @@ pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dy
         .route("/api/sensors/enroll",any(sensor_enroll))
         .route("/api/sensors/auth/challenge",any(sensor_challenge))
         .route("/api/sensors/auth/prove",any(sensor_prove))
+        .route("/api/sensors/claims",any(sensor_claims))
+        .route("/api/sensors/claims/{fp}/approve",any(claim_approve))
+        .route("/api/sensors/claims/{fp}/reject",any(claim_reject))
+        .route("/api/sensors/usb/check/{hardware_id}",any(sensor_board))
         .route("/api/sensors/devices/{id}/sync",any(sensor_sync))
         .route("/api/sensors/devices/{id}/ota",any(sensor_ota))
         .route("/api/sensors/devices/{id}/firmware/{firmware_id}",any(sensor_firmware_image))
