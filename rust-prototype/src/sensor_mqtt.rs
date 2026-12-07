@@ -135,6 +135,87 @@ pub fn outbox_result(conn:&mut Connection,input:&Value)->Result<Value,Box<dyn Er
     Ok(json!({"changed":changed==1}))
 }
 
+
+fn publish_confirmed(client:&rumqttc::Client,connection:&mut rumqttc::Connection,topic:String,payload:String)->Result<(),&'static str> {
+    use rumqttc::{Event,Incoming,Outgoing,QoS};
+    use std::time::{Duration,Instant};
+    client.try_publish(topic,QoS::AtLeastOnce,true,payload.into_bytes()).map_err(|_|"PublishError")?;
+    let deadline=Instant::now()+Duration::from_secs(5);
+    let mut packet=None;
+    loop {
+        let remaining=deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero(){return Err("TimeoutError");}
+        match connection.recv_timeout(remaining) {
+            Ok(Ok(Event::Outgoing(Outgoing::Publish(id)))) if id!=0=>packet=Some(id),
+            Ok(Ok(Event::Incoming(Incoming::PubAck(ack)))) if packet==Some(ack.pkid)=>return Ok(()),
+            Ok(Ok(_))=>{},
+            Ok(Err(_))=>return Err("ConnectionError"),
+            Err(_)=>return Err("TimeoutError"),
+        }
+    }
+}
+
+fn process_queue(conn:&mut Connection,path:&std::path::Path)->Result<Value,Box<dyn Error>> {
+    use rumqttc::{Client,MqttOptions,TlsConfiguration,Transport};
+    use std::time::Duration;
+    let config=configuration(conn)?;
+    if config["enabled"]!=true {return Ok(json!({"attempted":0,"delivered":0,"failed":0}));}
+    let now:i64=conn.query_row("SELECT unixepoch()",[],|r|r.get(0))?;
+    let devices=super::sensor_read::rows(conn,"SELECT d.*,h.config AS previous_config FROM sensor_devices d LEFT JOIN sensor_config_history h ON h.device_id=d.id AND h.version=d.config_version WHERE d.last_seen IS NOT NULL",[])?;
+    for d in devices {
+        let public=super::sensor_read::public_device(conn,d,now)?;
+        if matches!(public["status"].as_str(),Some("stale"|"disabled")){
+            conn.execute("INSERT OR IGNORE INTO sensor_mqtt_outbox(device_id) VALUES(?)",[public["id"].as_str().ok_or("invalid device")?])?;
+        }
+    }
+    let pending=super::sensor_read::rows(conn,"SELECT * FROM sensor_mqtt_outbox WHERE next_retry<=? LIMIT 20",[now])?;
+    if pending.is_empty(){return Ok(json!({"attempted":0,"delivered":0,"failed":0}));}
+    let host=config["host"].as_str().filter(|s|!s.is_empty()).ok_or("invalid broker host")?;
+    let port=u16::try_from(config["port"].as_i64().ok_or("invalid broker port")?)?;
+    let key=super::sensor_write::digest(&path.canonicalize()?.to_string_lossy());
+    let mut options=MqttOptions::new(format!("termokontur-{}",&key[..12]),host,port);
+    options.set_keep_alive(Duration::from_secs(30));
+    if config["tls"]==true {options.set_transport(Transport::tls_with_config(TlsConfiguration::Native));}
+    if let Some(username)=config["username"].as_str().filter(|s|!s.is_empty()){
+        options.set_credentials(username,config["password"].as_str().unwrap_or_default());
+    }
+    let (client,mut connection)=Client::new(options,1);
+    let mut delivered=0;
+    let mut failure=None;
+    for item in &pending {
+        let id=item["device_id"].as_str().ok_or("invalid queued device")?;
+        let d=super::sensor_read::rows(conn,"SELECT d.*,h.config AS previous_config FROM sensor_devices d LEFT JOIN sensor_config_history h ON h.device_id=d.id AND h.version=d.config_version WHERE d.id=?",[id])?.pop().ok_or("unknown queued sensor")?;
+        let latest=super::sensor_read::rows(conn,"SELECT * FROM sensor_records WHERE device_id=? AND error='' ORDER BY seq DESC LIMIT 1",[id])?.pop();
+        for (topic,payload) in messages(conn,d,latest,&config,now)? {
+            if let Err(reason)=publish_confirmed(&client,&mut connection,topic,payload){
+                failure=Some(reason);break;
+            }
+        }
+        if failure.is_some(){break;}
+        outbox_result(conn,&json!({"device_id":id,"generation":item["generation"],"delivered":true}))?;
+        delivered+=1;
+    }
+    let mut failed=0;
+    if let Some(reason)=failure {
+        // A successfully delivered or superseded generation is never rescheduled.
+        for item in &pending {
+            let result=outbox_result(conn,&json!({"device_id":item["device_id"],"generation":item["generation"],"delivered":false,"error":reason}))?;
+            if result["changed"]==true {failed+=1;}
+        }
+    } else if client.try_disconnect().is_ok() {
+        let _=connection.recv_timeout(Duration::from_millis(500));
+    }
+    Ok(json!({"attempted":pending.len(),"delivered":delivered,"failed":failed}))
+}
+
+pub fn drain_copy(source:&std::path::Path,target:&std::path::Path)->Result<Value,Box<dyn Error>> {
+    super::offline_write::copy_snapshot(source,target)?;
+    let mut conn=Connection::open_with_flags(target,rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.busy_timeout(std::time::Duration::from_secs(15))?;
+    conn.pragma_update(None,"foreign_keys",true)?;
+    process_queue(&mut conn,target)
+}
+
 #[cfg(test)]
 mod queue_tests {
     use super::*;

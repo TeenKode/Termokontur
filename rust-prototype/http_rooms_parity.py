@@ -549,6 +549,91 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
                     queue_source=target
                 print("MQTT generation-aware acknowledgment and retry passed")
 
+                # A local protocol fixture acknowledges retained QoS 1 messages.
+                # It is not a mock of the Rust queue: actual TCP MQTT is exchanged.
+                import socket
+                import threading
+                def run_broker(acknowledge):
+                    listener=socket.socket()
+                    listener.bind(("127.0.0.1",0))
+                    listener.listen(1)
+                    listener.settimeout(10)
+                    received=[]
+                    errors=[]
+                    def recv_exact(conn,n):
+                        result=b""
+                        while len(result)<n:
+                            chunk=conn.recv(n-len(result))
+                            if not chunk: raise EOFError()
+                            result+=chunk
+                        return result
+                    def packet(conn):
+                        kind=recv_exact(conn,1)[0]
+                        length=0
+                        multiplier=1
+                        while True:
+                            byte=recv_exact(conn,1)[0]
+                            length+=(byte&127)*multiplier
+                            if not byte&128: break
+                            multiplier*=128
+                            assert multiplier<=128**3
+                        return kind,recv_exact(conn,length)
+                    def worker():
+                        try:
+                            with listener:
+                                conn,_=listener.accept()
+                                with conn:
+                                    conn.settimeout(10)
+                                    kind,_=packet(conn)
+                                    assert kind==0x10
+                                    conn.sendall(b"\x20\x02\x00\x00")
+                                    while True:
+                                        try: kind,body=packet(conn)
+                                        except EOFError: break
+                                        if kind==0xe0: break
+                                        assert kind&0xf6==0x32 and kind&1
+                                        size=int.from_bytes(body[:2],"big")
+                                        topic=body[2:2+size].decode()
+                                        packet_id=body[2+size:4+size]
+                                        received.append((topic,body[4+size:].decode()))
+                                        if not acknowledge: break
+                                        conn.sendall(b"\x40\x02"+packet_id)
+                        except Exception as exc:
+                            errors.append(exc)
+                    thread=threading.Thread(target=worker,daemon=True)
+                    port=listener.getsockname()[1]
+                    thread.start()
+                    return port,thread,received,errors
+                for acknowledge in (True,False):
+                    port,thread,received,errors=run_broker(acknowledge)
+                    mqtt_source=destination.with_name(f"mqtt-transport-{acknowledge}.sqlite3")
+                    mqtt_target=destination.with_name(f"mqtt-delivery-{acknowledge}.sqlite3")
+                    with closing(sqlite3.connect(destination)) as src,closing(sqlite3.connect(mqtt_source)) as dst:
+                        src.backup(dst)
+                        dst.execute("UPDATE sensor_devices SET last_seen=NULL WHERE id<>?",(device,))
+                        dst.execute("DELETE FROM sensor_mqtt_outbox WHERE device_id<>?",(device,))
+                        cfg=dict(enabled=True,host="127.0.0.1",port=port,tls=False,username="",password=None,discovery_prefix="homeassistant")
+                        dst.execute("UPDATE sensor_mqtt_settings SET data=? WHERE id=1",(json.dumps(cfg),))
+                        dst.commit()
+                    before_transport=hashlib.sha256(mqtt_source.read_bytes()).digest()
+                    result=subprocess.run([str(binary),"--mqtt-drain-copy",str(mqtt_source),str(mqtt_target)],
+                                          capture_output=True,text=True,check=True,timeout=20)
+                    thread.join(10)
+                    assert not thread.is_alive() and not errors, errors
+                    assert hashlib.sha256(mqtt_source.read_bytes()).digest()==before_transport
+                    outcome=json.loads(result.stdout)
+                    with closing(sqlite3.connect(mqtt_target)) as conn:
+                        row=conn.execute("SELECT attempts,next_retry,error FROM sensor_mqtt_outbox WHERE device_id=?",(device,)).fetchone()
+                    if acknowledge:
+                        assert outcome=={"attempted":1,"delivered":1,"failed":0} and row is None,outcome
+                        assert len(received)==6,received
+                        assert received[-1][0]==f"termokontur/{device}/availability"
+                    else:
+                        assert outcome=={"attempted":1,"delivered":0,"failed":1},outcome
+                        assert row[0]==1 and row[1]>int(time.time()) and row[2] in ("ConnectionError","TimeoutError"),row
+                print("MQTT TCP publish and actual PUBACK parity passed")
+
+
 
 
 
