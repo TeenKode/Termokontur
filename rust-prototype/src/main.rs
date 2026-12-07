@@ -237,6 +237,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         [flag, source, target] if flag == "--bulk-rooms-copy" => {
             offline_write::write_copy(Path::new(source), Path::new(target), offline_room_write::bulk)?;
         }
+        [flag, source, target] if flag == "--mqtt-drain-copy" => {
+            let source=Path::new(source).to_path_buf();
+            let target=Path::new(target).to_path_buf();
+            let result=tokio::task::spawn_blocking(move || sensor_mqtt::drain_copy(&source,&target).map_err(|_| "MQTT drain failed")).await??;
+            println!("{result}");
+        }
         [flag, source, target] if flag == "--mqtt-result-copy" => {
             offline_write::write_copy(Path::new(source),Path::new(target),sensor_mqtt::outbox_result)?;
         }
@@ -269,7 +275,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let id: i64 = id.to_str().ok_or("reading ID is not UTF-8")?.parse()?;
             println!("{}", json!(reading_corrections(Path::new(path), id)?));
         }
-        _ => return Err("Usage: termokontur-prototype [--serve-offline OFFLINE_COPY | --serve-write-copy OFFLINE_COPY NEW_COPY | --write-reading-copy OFFLINE_COPY NEW_COPY | --create-room-copy OFFLINE_COPY NEW_COPY | --patch-room-copy OFFLINE_COPY NEW_COPY | --bulk-rooms-copy OFFLINE_COPY NEW_COPY | --mqtt-result-copy OFFLINE_COPY NEW_COPY | --mqtt-preview OFFLINE_COPY DEVICE | --check-auth OFFLINE_COPY | --check-db OFFLINE_COPY | --list-rooms OFFLINE_COPY [--include-inactive] | --bound-rooms OFFLINE_COPY USER_ID | --list-readings OFFLINE_COPY [--room-id ID] [--limit N] | --reading-corrections OFFLINE_COPY ID]".into()),
+        _ => return Err("Usage: termokontur-prototype [--serve-offline OFFLINE_COPY | --serve-write-copy OFFLINE_COPY NEW_COPY | --write-reading-copy OFFLINE_COPY NEW_COPY | --create-room-copy OFFLINE_COPY NEW_COPY | --patch-room-copy OFFLINE_COPY NEW_COPY | --bulk-rooms-copy OFFLINE_COPY NEW_COPY | --mqtt-drain-copy OFFLINE_COPY NEW_COPY | --mqtt-result-copy OFFLINE_COPY NEW_COPY | --mqtt-preview OFFLINE_COPY DEVICE | --check-auth OFFLINE_COPY | --check-db OFFLINE_COPY | --list-rooms OFFLINE_COPY [--include-inactive] | --bound-rooms OFFLINE_COPY USER_ID | --list-readings OFFLINE_COPY [--room-id ID] [--limit N] | --reading-corrections OFFLINE_COPY ID]".into()),
     }
     Ok(())
 }

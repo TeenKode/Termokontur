@@ -2,7 +2,7 @@
 
 Baseline: Python 1.5.54, commit 461673ceeed111c96411197ab5b75b9d8e7c4499.
 Experimental branch only; do not deploy via the regular installer or promote to stable.
-Version 1.31.0 on this branch follows the repository versioning rule.
+Version 1.32.0 on this branch follows the repository versioning rule.
 
 ## Run
 
@@ -165,7 +165,12 @@ Use --mqtt-preview OFFLINE_COPY DEVICE to compare discovery, state and
 availability payloads without publishing or reading credentials in output.
 The command is read-only. The --mqtt-result-copy OFFLINE_COPY NEW_COPY harness
 applies generation-aware acknowledgment or retry with bounded backoff, without
-contacting a broker. Transport and actual QoS 1 PUBACK remain outstanding.
+contacting a broker. The explicit --mqtt-drain-copy OFFLINE_COPY NEW_COPY
+command performs one actual MQTT pass on a fresh copy with retained QoS 1,
+PUBACK checking, TLS via the system certificate store and generation-aware
+retry. Run only against a test broker. CI uses a loopback protocol fixture.
+Background scheduling, real TLS broker integration and production deployment
+remain outstanding.
 
 ## Compare
 
