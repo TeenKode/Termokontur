@@ -423,6 +423,8 @@ enum AdminWrite {
     CreateRoom,
     PatchRoom(String),
     BulkRooms,
+    SensorConfig(String),
+    SensorPatch(String),
 }
 
 impl AdminWrite {
@@ -432,15 +434,17 @@ impl AdminWrite {
             Self::CreateRoom => "/api/rooms",
             Self::PatchRoom(_) => "/api/rooms/{room_id}",
             Self::BulkRooms => "/api/rooms/bulk",
+            Self::SensorConfig(_) => "/api/sensors/devices/{device}/config",
+            Self::SensorPatch(_) => "/api/sensors/devices/{device}",
         }
     }
 
     fn method(&self) -> &'static str {
-        if matches!(self,Self::PatchRoom(_)) {"PATCH"} else {"POST"}
+        match self { Self::PatchRoom(_) | Self::SensorPatch(_) => "PATCH", Self::SensorConfig(_) => "PUT", _ => "POST" }
     }
 
     fn target(&self) -> String {
-        if let Self::PatchRoom(id) = self { format!("room_id={id}").chars().take(200).collect() } else { String::new() }
+        match self { Self::PatchRoom(id)=>format!("room_id={id}").chars().take(200).collect(), Self::SensorConfig(id)|Self::SensorPatch(id)=>format!("device={id}").chars().take(200).collect(), _=>String::new() }
     }
 
     fn response(&self, conn: &Connection, body: &[u8]) -> Result<Response, Box<dyn Error>> {
@@ -449,6 +453,7 @@ impl AdminWrite {
             Self::CreateRoom => room_create_payload(body),
             Self::PatchRoom(_) => patch_payload(body),
             Self::BulkRooms => bulk_payload(body),
+            Self::SensorConfig(_) | Self::SensorPatch(_) => room_object(body).map(serde_json::Value::Object),
         };
         let input = match input {
             Ok(value) => value,
@@ -493,6 +498,11 @@ impl AdminWrite {
                     Some(detail) => Ok(error(StatusCode::UNPROCESSABLE_ENTITY,detail)),
                     None => Ok(Json(result).into_response()),
                 }
+            }
+            Self::SensorConfig(id) | Self::SensorPatch(id) => {
+                let obj=input.as_object().ok_or("invalid sensor input")?;
+                let (status,body)=if matches!(self,Self::SensorConfig(_)) {super::sensor_write::configure(conn,id,obj)?} else {super::sensor_write::patch(conn,id,obj)?};
+                Ok((StatusCode::from_u16(status)?,Json(body)).into_response())
             }
             Self::BulkRooms => {
                 if input["min_temp"].as_f64() >= input["max_temp"].as_f64() {
@@ -659,6 +669,17 @@ async fn patch_room(State(state): State<Snapshot>, method: Method, headers: Head
     admin_write(state,headers,body,AdminWrite::PatchRoom(id)).await
 }
 
+async fn sensor_config(State(state):State<Snapshot>,method:Method,headers:HeaderMap,axum::extract::Path(id):axum::extract::Path<String>,body:Bytes)->Response {
+    if !state.writable {return error(StatusCode::NOT_FOUND,"Not Found");}
+    if method!=Method::PUT {return (StatusCode::METHOD_NOT_ALLOWED,[(header::ALLOW,"PUT")],Json(json!({"detail":"Method Not Allowed"}))).into_response();}
+    admin_write(state,headers,body,AdminWrite::SensorConfig(id)).await
+}
+async fn sensor_patch(State(state):State<Snapshot>,method:Method,headers:HeaderMap,axum::extract::Path(id):axum::extract::Path<String>,body:Bytes)->Response {
+    if !state.writable {return error(StatusCode::NOT_FOUND,"Not Found");}
+    if method!=Method::PATCH {return (StatusCode::METHOD_NOT_ALLOWED,[(header::ALLOW,"PATCH")],Json(json!({"detail":"Method Not Allowed"}))).into_response();}
+    admin_write(state,headers,body,AdminWrite::SensorPatch(id)).await
+}
+
 pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let secret = std::env::var("TERMOKONTUR_SECRET")?;
     if secret.chars().count() < 32 || secret.starts_with("REPLACE_WITH_") {
@@ -676,6 +697,8 @@ pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dy
         .route("/api/sensors/devices/{id}/events",any(sensor_events))
         .route("/api/sensors/firmware",any(sensor_firmware))
         .route("/api/sensors/devices",any(sensor_devices))
+        .route("/api/sensors/devices/{id}/config",any(sensor_config))
+        .route("/api/sensors/devices/{id}",any(sensor_patch))
         .route("/api/sensors/devices/{id}/boot-debug",any(sensor_boot_debug))
         .route("/api/rooms/export.csv", any(export_rooms))
         .route("/api/export.csv", any(export_readings))

@@ -274,6 +274,26 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
                     assert (actual.status_code,a) == (expected.status_code,e), (method,path,payload,actual.status_code,a,expected.status_code,e)
                 print("Protected HTTP room patch and bulk parity passed")
 
+
+                for method,path,payload in [
+                    ("PUT","/api/sensors/devices/sensor-test/config",{}),
+                    ("PUT","/api/sensors/devices/pending/config",{"version":1,"wifi_min_mv":3100,"cutoff_mv":3400,"ota_min_mv":0}),
+                    ("PUT","/api/sensors/devices/sensor-test/config",{"measure_s":0}),
+                    ("PUT","/api/sensors/devices/sensor-test/config",{"enabled":1}),
+                    ("PUT","/api/sensors/devices/sensor-test/config",{"extra":1}),
+                    ("PUT","/api/sensors/devices/retired/config",{}),
+                    ("PUT","/api/sensors/devices/unknown/config",{}),
+                    ("PATCH","/api/sensors/devices/sensor-test",{"name":" Новое имя ","room_id":3,"enabled":True}),
+                    ("PATCH","/api/sensors/devices/sensor-test",{"name":"Новое имя","room_id":2,"enabled":True}),
+                    ("PATCH","/api/sensors/devices/sensor-test",{"name":"Новое имя","room_id":3,"enabled":False}),
+                    ("PATCH","/api/sensors/devices/sensor-test",{"name":"Новое имя","room_id":3,"enabled":"true"}),
+                    ("PATCH","/api/sensors/devices/retired",{"name":"старый","room_id":1,"enabled":True}),
+                ]:
+                    headers={"Host":"testserver","Cookie":"tk_session="+admin}
+                    actual=rust.request(method,path,headers=headers,json=payload)
+                    expected=python.request(method,path,headers=headers,json=payload)
+                    assert (actual.status_code,actual.json())==(expected.status_code,expected.json()),(method,path,payload,actual.status_code,actual.json(),expected.status_code,expected.json())
+                print("Sensor configuration and assignment parity passed")
                 # Integration keys are synthetic and written only to test databases.
                 from termokontur import settings
                 key = "synthetic-ingest-key-" + "x" * 32
@@ -322,6 +342,13 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
             "SELECT method,route,target,status FROM admin_audit ORDER BY id",
         ):
             assert rs.execute(query).fetchall() == py.execute(query).fetchall(), query
+        for query in ("SELECT id,name,room_id,enabled FROM sensor_devices ORDER BY id","SELECT device_id,room_id FROM sensor_room_history ORDER BY device_id,starts_at","SELECT device_id,command_id FROM sensor_boot_debug ORDER BY device_id","SELECT device_id,kind,detail FROM sensor_events ORDER BY id"):
+            assert rs.execute(query).fetchall() == py.execute(query).fetchall(), query
+        import json
+        for query in ("SELECT id,config FROM sensor_devices ORDER BY id","SELECT device_id,version,config FROM sensor_config_history ORDER BY device_id,version"):
+            def normalized(conn):
+                return [(*row[:-1],json.loads(row[-1])) for row in conn.execute(query)]
+            assert normalized(rs)==normalized(py),query
         assert rs.execute("PRAGMA integrity_check").fetchone() == ("ok",)
         assert not rs.execute("PRAGMA foreign_key_check").fetchall()
     print("Protected HTTP manual reading write parity passed")
