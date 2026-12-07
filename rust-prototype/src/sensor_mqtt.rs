@@ -111,3 +111,54 @@ pub fn preview(path:&std::path::Path,id:&str)->Result<Vec<Message>,Box<dyn Error
     let now:i64=conn.query_row("SELECT unixepoch()",[],|r|r.get(0))?;
     messages(&conn,device,latest,&configuration(&conn)?,now)
 }
+
+pub fn outbox_result(conn:&mut Connection,input:&Value)->Result<Value,Box<dyn Error>> {
+    use rusqlite::{params,TransactionBehavior};
+    let id=input["device_id"].as_str().ok_or("missing device_id")?;
+    let generation=input["generation"].as_i64().filter(|n|*n>=1).ok_or("invalid generation")?;
+    let delivered=input["delivered"].as_bool().ok_or("missing delivered flag")?;
+    // This offline harness accepts only the class name, never network error text,
+    // which might contain an endpoint or credentials.
+    let failure=if delivered {None} else {
+        Some(input["error"].as_str().filter(|s|!s.is_empty()&&s.len()<=128&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_')).ok_or("invalid error class")?)
+    };
+    let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let changed=if let Some(failure)=failure {
+        let attempts:Option<i64>=tx.query_row("SELECT attempts FROM sensor_mqtt_outbox WHERE device_id=? AND generation=?",params![id,generation],|r|r.get(0)).optional()?;
+        if let Some(attempts)=attempts {
+            let next=attempts.saturating_add(1);
+            let delay=(30_i64*2_i64.pow(next.clamp(0,7) as u32)).min(3600);
+            tx.execute("UPDATE sensor_mqtt_outbox SET attempts=?,next_retry=unixepoch()+?,error=? WHERE device_id=? AND generation=?",params![next,delay,failure,id,generation])?
+        } else {0}
+    } else {tx.execute("DELETE FROM sensor_mqtt_outbox WHERE device_id=? AND generation=?",params![id,generation])?};
+    tx.commit()?;
+    Ok(json!({"changed":changed==1}))
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+    #[test]
+    fn old_generation_cannot_ack_or_backoff_a_newer_measurement() {
+        let mut c=Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE sensor_mqtt_outbox(device_id TEXT PRIMARY KEY,generation INTEGER,attempts INTEGER,next_retry INTEGER,error TEXT); INSERT INTO sensor_mqtt_outbox VALUES('sensor',2,0,0,'');").unwrap();
+        for delivered in [true,false] {
+            let r=outbox_result(&mut c,&json!({"device_id":"sensor","generation":1,"delivered":delivered,"error":"TimeoutError"})).unwrap();
+            assert_eq!(r,json!({"changed":false}));
+        }
+        let r=outbox_result(&mut c,&json!({"device_id":"sensor","generation":2,"delivered":false,"error":"TimeoutError"})).unwrap();
+        assert_eq!(r,json!({"changed":true}));
+        let row:(i64,i64,String)=c.query_row("SELECT attempts,next_retry-unixepoch(),error FROM sensor_mqtt_outbox",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(row.0,1);
+        assert!((59..=60).contains(&row.1));
+        assert_eq!(row.2,"TimeoutError");
+        c.execute("UPDATE sensor_mqtt_outbox SET attempts=100",[]).unwrap();
+        outbox_result(&mut c,&json!({"device_id":"sensor","generation":2,"delivered":false,"error":"TimeoutError"})).unwrap();
+        let delay:i64=c.query_row("SELECT next_retry-unixepoch() FROM sensor_mqtt_outbox",[],|r|r.get(0)).unwrap();
+        assert!((3599..=3600).contains(&delay));
+        let r=outbox_result(&mut c,&json!({"device_id":"sensor","generation":2,"delivered":true})).unwrap();
+        assert_eq!(r,json!({"changed":true}));
+        let count:i64=c.query_row("SELECT count(*) FROM sensor_mqtt_outbox",[],|r|r.get(0)).unwrap();
+        assert_eq!(count,0);
+    }
+}

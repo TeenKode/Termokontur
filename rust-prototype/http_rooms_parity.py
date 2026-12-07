@@ -522,6 +522,34 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
                     assert normalized_messages(actual)==normalized_messages(expected),ident
                 print("MQTT discovery topic and payload parity passed")
 
+                # Exercise the exact compare-and-delete/update semantics on
+                # isolated copies, including an obsolete acknowledgement.
+                with closing(sqlite3.connect(destination)) as conn:
+                    generation=conn.execute("SELECT generation FROM sensor_mqtt_outbox WHERE device_id=?",(device,)).fetchone()[0]
+                queue_source=destination
+                for index,(gen,delivered,changed) in enumerate([
+                    (generation-1,True,False),
+                    (generation-1,False,False),
+                    (generation,False,True),
+                    (generation,True,True),
+                ]):
+                    target=destination.with_name(f"mqtt-result-{index}.sqlite3")
+                    before=hashlib.sha256(queue_source.read_bytes()).digest()
+                    raw=subprocess.run([str(binary),"--mqtt-result-copy",str(queue_source),str(target)],
+                        input=json.dumps(dict(device_id=device,generation=gen,delivered=delivered,error="TimeoutError")),text=True,capture_output=True,check=True)
+                    assert json.loads(raw.stdout)=={"changed":changed}
+                    assert hashlib.sha256(queue_source.read_bytes()).digest()==before
+                    with closing(sqlite3.connect(target)) as conn:
+                        row=conn.execute("SELECT generation,attempts,next_retry,error FROM sensor_mqtt_outbox WHERE device_id=?",(device,)).fetchone()
+                        if index==3: assert row is None
+                        elif index==2:
+                            assert row[:2]==(generation,1) and row[3]=="TimeoutError"
+                            assert abs(row[2]-int(time.time())-60)<=5
+                        else: assert row==(generation,0,0,"")
+                    queue_source=target
+                print("MQTT generation-aware acknowledgment and retry passed")
+
+
 
 
 
