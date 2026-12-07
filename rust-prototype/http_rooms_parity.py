@@ -390,6 +390,30 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
                         conn.execute("DELETE FROM sensor_devices WHERE id=?",(ident,))
                         conn.commit()
                 print("Sensor registration and rekey parity passed")
+
+                # Deterministic enrollment tokens must be identical on retries.
+                import hmac
+                code="synthetic-code-"+"x"*32
+                device="tk-0123456789abcdef"
+                now=int(time.time())
+                for path in (source,destination):
+                    with closing(sqlite3.connect(path)) as conn:
+                        conn.execute("INSERT INTO sensor_devices(id,name,room_id,enrollment_hash,enrollment_until,config,created_at) VALUES(?,?,?,?,?,?,?)",
+                                     (device,"Enrollment test",1,hashlib.sha256(code.encode()).hexdigest(),now+3600,Config().model_dump_json(),"2026-01-01T00:00:00+00:00"))
+                        conn.commit()
+                payload={"device_id":device,"code":code,"hardware_id":"0123456789ab","model":"c3-sht40-v1","sensor_type":"sht3x"}
+                for data in ({**payload,"code":"z"*43},payload,payload,{**payload,"hardware_id":"0123456789ac"},
+                             {**payload,"hardware_id":"invalid"},{**payload,"code":"short"},
+                             {**payload,"device_id":"tk-0000000000000000"}):
+                    actual=rust.post("/api/sensors/enroll",json=data)
+                    expected=python.post("/api/sensors/enroll",json=data)
+                    assert (actual.status_code,actual.json())==(expected.status_code,expected.json()),(actual.status_code,expected.status_code)
+                    if actual.status_code==200:
+                        assert actual.json()["token"]==hmac.new(code.encode(),(device+":"+payload["hardware_id"]).encode(),"sha256").hexdigest()
+                with closing(sqlite3.connect(source)) as py,closing(sqlite3.connect(destination)) as rs:
+                    query="SELECT hardware_id,token_hash,sensor_type,enrollment_hash FROM sensor_devices WHERE id=?"
+                    assert rs.execute(query,(device,)).fetchone()==py.execute(query,(device,)).fetchone()
+                print("Deterministic sensor enrollment parity passed")
                 # Integration keys are synthetic and written only to test databases.
                 from termokontur import settings
                 key = "synthetic-ingest-key-" + "x" * 32

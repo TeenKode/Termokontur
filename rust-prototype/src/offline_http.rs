@@ -638,7 +638,7 @@ fn ingest_payload(body: &[u8]) -> Result<serde_json::Value, Vec<serde_json::Valu
     Ok(payload)
 }
 
-fn same_secret(expected: &str, provided: &str) -> bool {
+pub(crate) fn same_secret(expected: &str, provided: &str) -> bool {
     // HMAC verification provides a constant-time comparison of fixed-length tags.
     use ring::hmac;
     let message = b"termokontur-ingest-key-check";
@@ -718,6 +718,27 @@ async fn sensor_rekey(State(state):State<Snapshot>,method:Method,headers:HeaderM
     admin_write(state,headers,body,AdminWrite::SensorRekey(id)).await
 }
 
+
+async fn sensor_enroll(State(state):State<Snapshot>,method:Method,body:Bytes)->Response {
+    if !state.writable{return error(StatusCode::NOT_FOUND,"Not Found");}
+    if method!=Method::POST{return (StatusCode::METHOD_NOT_ALLOWED,[(header::ALLOW,"POST")],Json(json!({"detail":"Method Not Allowed"}))).into_response();}
+    if body.len()>65536{return error(StatusCode::PAYLOAD_TOO_LARGE,"Request body too large");}
+    let input=match room_object(&body){Ok(v)=>v,Err(e)=>return invalid(e)};
+    let result=tokio::task::spawn_blocking(move || {
+        let work=||->Result<Response,Box<dyn Error>>{
+        let mut conn=Connection::open_with_flags(&state.path,OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.busy_timeout(Duration::from_secs(15))?;
+        conn.pragma_update(None,"foreign_keys",true)?;
+        let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (status,body)=super::sensor_write::enroll(&tx,&input)?;
+        if status==200{tx.commit()?;}else{tx.rollback()?;}
+        Ok((StatusCode::from_u16(status)?,Json(body)).into_response())
+        };
+        work().unwrap_or_else(|_|error(StatusCode::INTERNAL_SERVER_ERROR,"Internal Server Error"))
+    }).await;
+    result.unwrap_or_else(|_|error(StatusCode::INTERNAL_SERVER_ERROR,"Internal Server Error"))
+}
+
 pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let secret = std::env::var("TERMOKONTUR_SECRET")?;
     if secret.chars().count() < 32 || secret.starts_with("REPLACE_WITH_") {
@@ -735,6 +756,7 @@ pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dy
         .route("/api/sensors/devices/{id}/events",any(sensor_events))
         .route("/api/sensors/firmware",any(sensor_firmware))
         .route("/api/sensors/devices",any(sensor_devices))
+        .route("/api/sensors/enroll",any(sensor_enroll))
         .route("/api/sensors/devices/{id}/config",any(sensor_config))
         .route("/api/sensors/devices/{id}/rekey",any(sensor_rekey))
         .route("/api/sensors/devices/{id}",any(sensor_patch))

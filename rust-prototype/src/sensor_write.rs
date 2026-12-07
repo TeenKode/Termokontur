@@ -291,3 +291,67 @@ pub fn rekey(conn:&Connection,id:&str)->Result<Outcome,Box<dyn Error>> {
     event(conn,id,"rekey","Ключ отозван. Настройте датчик заново.")?;
     Ok((200,json!({"device_id":id,"code":code,"expires_in":604800})))
 }
+
+pub fn enroll(conn:&Connection,input:&Map<String,Value>)->Result<Outcome,Box<dyn Error>> {
+    use ring::hmac;
+    let mut errors=Vec::new();
+    let original=Value::Object(input.clone());
+    for (name,pattern) in [("device_id","^tk-[a-f0-9]{16}$"),("code",""),("hardware_id","^[a-f0-9]{12}$"),("model","")] {
+        match input.get(name) {
+            None=>errors.push(json!({"type":"missing","loc":["body",name],"msg":"Field required","input":original})),
+            Some(v)=>match v.as_str(){
+                None=>errors.push(json!({"type":"string_type","loc":["body",name],"msg":"Input should be a valid string","input":v})),
+                Some(s)=>{
+                    let is_hex=|s:&str,n:usize|s.len()==n&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b));
+                    let matches=match name {
+                        "device_id"=>s.strip_prefix("tk-").is_some_and(|x|is_hex(x,16)),
+                        "hardware_id"=>is_hex(s,12),
+                        _=>true,
+                    };
+                    if !matches {
+                        errors.push(json!({"type":"string_pattern_mismatch","loc":["body",name],"msg":format!("String should match pattern '{pattern}'"),"input":v,"ctx":{"pattern":pattern}}));
+                    } else if name=="code" && s.chars().count()<32 {
+                        errors.push(json!({"type":"string_too_short","loc":["body",name],"msg":"String should have at least 32 characters","input":v,"ctx":{"min_length":32}}));
+                    } else if name=="code" && s.chars().count()>100 {
+                        errors.push(json!({"type":"string_too_long","loc":["body",name],"msg":"String should have at most 100 characters","input":v,"ctx":{"max_length":100}}));
+                    } else if name=="model" && s!="c3-sht40-v1" {
+                        errors.push(json!({"type":"literal_error","loc":["body",name],"msg":"Input should be 'c3-sht40-v1'","input":v,"ctx":{"expected":"'c3-sht40-v1'"}}));
+                    }
+                },
+            },
+        }
+    }
+    let sensor_type=input.get("sensor_type").and_then(Value::as_str).unwrap_or("sht4x");
+    if input.contains_key("sensor_type") && (input["sensor_type"].as_str().is_none()||!matches!(sensor_type,"sht4x"|"sht3x"|"aht20"|"bme280"|"bmp280"|"dht11"|"dht22"|"ds18b20")) {
+        let expected="'sht4x', 'sht3x', 'aht20', 'bme280', 'bmp280', 'dht11', 'dht22' or 'ds18b20'";
+        errors.push(json!({"type":"literal_error","loc":["body","sensor_type"],"msg":format!("Input should be {expected}"),"input":input["sensor_type"],"ctx":{"expected":expected}}));
+    }
+    extra_fields(input,&["device_id","code","hardware_id","model","sensor_type"],&mut errors);
+    if !errors.is_empty(){return Ok(validation(errors));}
+    let id=input["device_id"].as_str().ok_or("missing device")?;
+    let code=input["code"].as_str().ok_or("missing code")?;
+    let hardware=input["hardware_id"].as_str().ok_or("missing hardware")?;
+    if let Some(result)=supported(conn,id)?{return Ok(result);}
+    type EnrollmentState=(i64,Option<String>,i64,Option<String>,i64);
+    let (enabled,stored,expires,old_hardware,room):EnrollmentState=conn.query_row(
+        "SELECT enabled,enrollment_hash,enrollment_until,hardware_id,room_id FROM sensor_devices WHERE id=?",[id],
+        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+    let now:i64=conn.query_row("SELECT unixepoch()",[],|r|r.get(0))?;
+    let valid=stored.as_deref().is_some_and(|s|super::offline_http::same_secret(s,&digest(code)));
+    if enabled==0||expires<=now||!valid{return Ok(error(403,"Код недействителен; обратитесь к администратору"));}
+    let active:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM rooms WHERE id=? AND active=1)",[room],|r|r.get(0))?;
+    if !active{return Ok(error(403,"Помещение отключено"));}
+    if old_hardware.as_deref().is_some_and(|s|!s.is_empty()&&s!=hardware){return Ok(error(409,"Код уже привязан к другой плате"));}
+    let key=hmac::Key::new(hmac::HMAC_SHA256,code.as_bytes());
+    let token=hex(hmac::sign(&key,format!("{id}:{hardware}").as_bytes()).as_ref());
+    let previous:Option<(String,i64)>=conn.query_row("SELECT id,enabled FROM sensor_devices WHERE hardware_id=? AND id<>?",params![hardware,id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    if let Some((previous,enabled))=previous {
+        if enabled==0 {
+            conn.execute("UPDATE sensor_devices SET hardware_id=NULL,token_hash=NULL,enrollment_hash=NULL,pending_sensor_type=NULL WHERE id=?",[&previous])?;
+            event(conn,&previous,"retired","Плата перенесена в новую регистрацию; архив сохранён")?;
+        } else {return Ok(error(409,"Плата уже зарегистрирована"));}
+    }
+    conn.execute("UPDATE sensor_devices SET hardware_id=?,token_hash=?,sensor_type=?,pending_sensor_type=NULL WHERE id=?",params![hardware,digest(&token),sensor_type,id])?;
+    event(conn,id,"enrolled","Ключ выдан. Код будет использован при первой передаче данных.")?;
+    Ok((200,json!({"token":token})))
+}
