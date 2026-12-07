@@ -54,7 +54,7 @@ pub fn config(input:&Map<String,Value>)->Result<Value,Vec<Value>> {
     Ok(result)
 }
 
-fn event(conn:&Connection,id:&str,kind:&str,detail:&str)->rusqlite::Result<()> {
+pub(crate) fn event(conn:&Connection,id:&str,kind:&str,detail:&str)->rusqlite::Result<()> {
     conn.execute("INSERT INTO sensor_events(device_id,at,kind,detail) VALUES(?,unixepoch(),?,?)",params![id,kind,detail])?;
     conn.execute("DELETE FROM sensor_events WHERE device_id=? AND id NOT IN (SELECT id FROM sensor_events WHERE device_id=? ORDER BY id DESC LIMIT 200)",params![id,id])?;
     Ok(())
@@ -208,7 +208,7 @@ fn hex(bytes:&[u8])->String {
     result
 }
 
-fn digest(value:&str)->String {
+pub(crate) fn digest(value:&str)->String {
     hex(ring::digest::digest(&ring::digest::SHA256,value.as_bytes()).as_ref())
 }
 

@@ -414,6 +414,45 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
                     query="SELECT hardware_id,token_hash,sensor_type,enrollment_hash FROM sensor_devices WHERE id=?"
                     assert rs.execute(query,(device,)).fetchone()==py.execute(query,(device,)).fetchone()
                 print("Deterministic sensor enrollment parity passed")
+
+                # Exercise first sync, idempotent retry, rollback on a conflict,
+                # lost-sequence acknowledgement, and persisted fingerprints.
+                token=hmac.new(code.encode(),(device+":"+payload["hardware_id"]).encode(),"sha256").hexdigest()
+                path="/api/sensors/devices/"+device+"/sync"
+                auth_header={"Authorization":"Bearer "+token}
+                def record(seq,temp=20.5):
+                    return dict(seq=seq,boot_id="0123456789abcdef",uptime_s=100,
+                                measured_at=1700000000+seq,time_quality="sntp",
+                                temperature=temp,humidity=45.0,battery_mv=3900,interval_s=1800)
+                def packet(records,next_seq,lost=0,**kw):
+                    return dict(model="c3-sht40-v1",sensor_type="sht3x",firmware="1.0.0",
+                                records=records,next_seq=next_seq,lost=lost,rssi=-60,
+                                battery_mv=3900,config_version=1,boots=1,**kw)
+                for data,headers in [
+                    (packet([record(1)],2),{}),
+                    (packet([record(1)],2),auth_header),
+                    (packet([record(1)],2),auth_header),
+                    (packet([record(1,22)],2),auth_header),
+                    (packet([record(2),record(4)],5),auth_header),
+                    (packet([record(2),record(4)],5,1),auth_header),
+                    (packet([],6,1,journal_end=True),auth_header),
+                    (packet([],6,2,journal_end=True),auth_header),
+                ]:
+                    actual=rust.post(path,json=data,headers=headers)
+                    expected=python.post(path,json=data,headers=headers)
+                    a,e=actual.json(),expected.json()
+                    if expected.status_code==200:
+                        assert abs(a.pop("time")-e.pop("time"))<=5
+                    assert (actual.status_code,a)==(expected.status_code,e),(data,actual.status_code,a,expected.status_code,e)
+                with closing(sqlite3.connect(source)) as py,closing(sqlite3.connect(destination)) as rs:
+                    for query in (
+                        "SELECT seq,room_id,measured_at,temperature,humidity,fingerprint FROM sensor_records WHERE device_id=? ORDER BY seq",
+                        "SELECT ack_seq,lost,acknowledged_lost,sync_incomplete,enrollment_hash FROM sensor_devices WHERE id=?",
+                        "SELECT generation,attempts,next_retry,error FROM sensor_mqtt_outbox WHERE device_id=?",
+                    ):
+                        assert rs.execute(query,(device,)).fetchall()==py.execute(query,(device,)).fetchall(),query
+                print("Transactional sensor synchronization parity passed")
+
                 # Integration keys are synthetic and written only to test databases.
                 from termokontur import settings
                 key = "synthetic-ingest-key-" + "x" * 32
