@@ -818,6 +818,31 @@ async fn sensor_mqtt(State(state):State<Snapshot>,method:Method,headers:HeaderMa
     protected(state,method,headers,None,Operation::SensorMqtt).await
 }
 
+
+async fn identity_request(state:Snapshot,method:Method,body:Bytes,proof:bool)->Response {
+    if !state.writable{return error(StatusCode::NOT_FOUND,"Not Found");}
+    if method!=Method::POST{return (StatusCode::METHOD_NOT_ALLOWED,[(header::ALLOW,"POST")],Json(json!({"detail":"Method Not Allowed"}))).into_response();}
+    if body.len()>65536{return error(StatusCode::PAYLOAD_TOO_LARGE,"Request body too large");}
+    let input=match room_object(&body){Ok(v)=>v,Err(e)=>return invalid(e)};
+    let result=tokio::task::spawn_blocking(move || {
+        let work=||->Result<Response,Box<dyn Error>>{
+            let mut conn=Connection::open_with_flags(&state.path,OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            conn.busy_timeout(Duration::from_secs(15))?;
+            conn.pragma_update(None,"foreign_keys",true)?;
+            let (status,body)=if proof{super::sensor_identity::prove(&mut conn,&input)?}else{super::sensor_identity::challenge(&mut conn,&input)?};
+            Ok((StatusCode::from_u16(status)?,Json(body)).into_response())
+        };
+        work().unwrap_or_else(|_|error(StatusCode::INTERNAL_SERVER_ERROR,"Internal Server Error"))
+    }).await;
+    result.unwrap_or_else(|_|error(StatusCode::INTERNAL_SERVER_ERROR,"Internal Server Error"))
+}
+async fn sensor_challenge(State(state):State<Snapshot>,method:Method,body:Bytes)->Response {
+    identity_request(state,method,body,false).await
+}
+async fn sensor_prove(State(state):State<Snapshot>,method:Method,body:Bytes)->Response {
+    identity_request(state,method,body,true).await
+}
+
 pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let secret = std::env::var("TERMOKONTUR_SECRET")?;
     if secret.chars().count() < 32 || secret.starts_with("REPLACE_WITH_") {
@@ -837,6 +862,8 @@ pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dy
         .route("/api/sensors/devices",any(sensor_devices))
         .route("/api/sensors/mqtt",any(sensor_mqtt))
         .route("/api/sensors/enroll",any(sensor_enroll))
+        .route("/api/sensors/auth/challenge",any(sensor_challenge))
+        .route("/api/sensors/auth/prove",any(sensor_prove))
         .route("/api/sensors/devices/{id}/sync",any(sensor_sync))
         .route("/api/sensors/devices/{id}/ota",any(sensor_ota))
         .route("/api/sensors/devices/{id}/firmware/{firmware_id}",any(sensor_firmware_image))

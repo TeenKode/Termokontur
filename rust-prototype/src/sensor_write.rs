@@ -122,7 +122,7 @@ pub fn patch(conn:&Connection,id:&str,input:&Map<String,Value>)->Result<Outcome,
     Ok((200,json!({"ok":true})))
 }
 
-fn random_hex(bytes:usize)->Result<String,Box<dyn Error>> {
+pub(crate) fn random_hex(bytes:usize)->Result<String,Box<dyn Error>> {
     use ring::rand::{SecureRandom,SystemRandom};
     use std::fmt::Write;
     let mut raw=vec![0;bytes];
@@ -201,7 +201,7 @@ pub fn debug_cancel(conn:&Connection,id:&str,command:Option<&str>)->Result<Outco
     Ok((200,json!({"ok":true})))
 }
 
-fn hex(bytes:&[u8])->String {
+pub(crate) fn hex(bytes:&[u8])->String {
     use std::fmt::Write;
     let mut result=String::with_capacity(bytes.len()*2);
     for byte in bytes {let _=write!(result,"{byte:02x}");}
