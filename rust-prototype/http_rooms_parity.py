@@ -294,6 +294,48 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
                     expected=python.request(method,path,headers=headers,json=payload)
                     assert (actual.status_code,actual.json())==(expected.status_code,expected.json()),(method,path,payload,actual.status_code,actual.json(),expected.status_code,expected.json())
                 print("Sensor configuration and assignment parity passed")
+
+                # Queue operations generate distinct random IDs. Verify structure
+                # and behavior, not equality of independently generated secrets.
+                headers={"Host":"testserver","Cookie":"tk_session="+admin}
+                for path,payload in [
+                    ("/api/sensors/devices/sensor-test/boot-debug",{}),
+                    ("/api/sensors/devices/disabled/boot-debug",{}),
+                    ("/api/sensors/devices/retired/boot-debug",{}),
+                    ("/api/sensors/devices/unknown/boot-debug",{}),
+                    ("/api/sensors/devices/sensor-test/boot-debug",{"duration_s":301}),
+                    ("/api/sensors/devices/sensor-test/boot-debug",{"send_now":1}),
+                ]:
+                    actual=rust.put(path,headers=headers,json=payload)
+                    expected=python.put(path,headers=headers,json=payload)
+                    assert (actual.status_code,actual.json())==(expected.status_code,expected.json()),(path,payload,actual.json(),expected.json())
+                # Use another enabled, enrolled sensor for the successful queue.
+                for path in (source,destination):
+                    with closing(sqlite3.connect(path)) as conn:
+                        conn.execute("UPDATE sensor_devices SET token_hash='synthetic-token-hash' WHERE id='waiting'")
+                        conn.commit()
+                path="/api/sensors/devices/waiting/boot-debug"
+                actual=rust.put(path,headers=headers,json={"duration_s":900,"send_now":False})
+                expected=python.put(path,headers=headers,json={"duration_s":900,"send_now":False})
+                assert actual.status_code==expected.status_code==200
+                a,e=actual.json(),expected.json()
+                a_id,e_id=a.pop("command_id"),e.pop("command_id")
+                assert len(a_id)==len(e_id)==32 and all(c in "0123456789abcdef" for c in a_id+e_id)
+                assert abs(a.pop("expires_at")-e.pop("expires_at"))<=5
+                assert a==e
+                for token in (None,viewer,revoked):
+                    h={"Host":"testserver"} if token is None else {"Host":"testserver","Cookie":"tk_session="+token}
+                    assert rust.put(path,headers=h,json={}).status_code==python.put(path,headers=h,json={}).status_code==401
+                for path2 in (path+"?command_id="+"f"*32,path+"?command_id=bad",
+                              "/api/sensors/devices/low/boot-debug"):
+                    actual=rust.delete(path2,headers=headers)
+                    expected=python.delete(path2,headers=headers)
+                    assert (actual.status_code,actual.json())==(expected.status_code,expected.json()),(path2,actual.json(),expected.json())
+                actual=rust.delete(path+"?command_id="+a_id,headers=headers)
+                expected=python.delete(path+"?command_id="+e_id,headers=headers)
+                assert (actual.status_code,actual.json())==(expected.status_code,expected.json())==(200,{"ok":True})
+                assert rust.get(path,headers=headers).json()==python.get(path,headers=headers).json() is None
+                print("Sensor boot debug queue and cancel parity passed")
                 # Integration keys are synthetic and written only to test databases.
                 from termokontur import settings
                 key = "synthetic-ingest-key-" + "x" * 32

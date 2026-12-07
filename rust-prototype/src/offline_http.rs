@@ -113,7 +113,14 @@ async fn sensor_events(State(state):State<Snapshot>,method:Method,headers:Header
 async fn sensor_devices(State(state):State<Snapshot>,method:Method,headers:HeaderMap)->Response {
     protected(state,method,headers,None,Operation::SensorDevices).await
 }
-async fn sensor_boot_debug(State(state):State<Snapshot>,method:Method,headers:HeaderMap,axum::extract::Path(id):axum::extract::Path<String>)->Response {
+async fn sensor_boot_debug(State(state):State<Snapshot>,method:Method,headers:HeaderMap,axum::extract::Path(id):axum::extract::Path<String>,query:QueryResult,body:Bytes)->Response {
+    if state.writable && method==Method::PUT {
+        return admin_write(state,headers,body,AdminWrite::DebugQueue(id)).await;
+    }
+    if state.writable && method==Method::DELETE {
+        let command=match query {Ok(Query(q))=>q.get("command_id").cloned(),Err(_)=>return error(StatusCode::UNPROCESSABLE_ENTITY,"Invalid query")};
+        return admin_write(state,headers,body,AdminWrite::DebugCancel(id,command)).await;
+    }
     protected(state,method,headers,None,Operation::SensorBootDebug(id)).await
 }
 async fn sensor_firmware(State(state):State<Snapshot>,method:Method,headers:HeaderMap)->Response {
@@ -425,6 +432,8 @@ enum AdminWrite {
     BulkRooms,
     SensorConfig(String),
     SensorPatch(String),
+    DebugQueue(String),
+    DebugCancel(String,Option<String>),
 }
 
 impl AdminWrite {
@@ -436,15 +445,16 @@ impl AdminWrite {
             Self::BulkRooms => "/api/rooms/bulk",
             Self::SensorConfig(_) => "/api/sensors/devices/{device}/config",
             Self::SensorPatch(_) => "/api/sensors/devices/{device}",
+            Self::DebugQueue(_) | Self::DebugCancel(_,_) => "/api/sensors/devices/{device}/boot-debug",
         }
     }
 
     fn method(&self) -> &'static str {
-        match self { Self::PatchRoom(_) | Self::SensorPatch(_) => "PATCH", Self::SensorConfig(_) => "PUT", _ => "POST" }
+        match self { Self::PatchRoom(_) | Self::SensorPatch(_) => "PATCH", Self::SensorConfig(_) | Self::DebugQueue(_) => "PUT", Self::DebugCancel(_,_) => "DELETE", _ => "POST" }
     }
 
     fn target(&self) -> String {
-        match self { Self::PatchRoom(id)=>format!("room_id={id}").chars().take(200).collect(), Self::SensorConfig(id)|Self::SensorPatch(id)=>format!("device={id}").chars().take(200).collect(), _=>String::new() }
+        match self { Self::PatchRoom(id)=>format!("room_id={id}").chars().take(200).collect(), Self::SensorConfig(id)|Self::SensorPatch(id)|Self::DebugQueue(id)|Self::DebugCancel(id,_)=>format!("device={id}").chars().take(200).collect(), _=>String::new() }
     }
 
     fn response(&self, conn: &Connection, body: &[u8]) -> Result<Response, Box<dyn Error>> {
@@ -453,7 +463,8 @@ impl AdminWrite {
             Self::CreateRoom => room_create_payload(body),
             Self::PatchRoom(_) => patch_payload(body),
             Self::BulkRooms => bulk_payload(body),
-            Self::SensorConfig(_) | Self::SensorPatch(_) => room_object(body).map(serde_json::Value::Object),
+            Self::SensorConfig(_) | Self::SensorPatch(_) | Self::DebugQueue(_) => room_object(body).map(serde_json::Value::Object),
+            Self::DebugCancel(_,_) => Ok(json!({})),
         };
         let input = match input {
             Ok(value) => value,
@@ -502,6 +513,14 @@ impl AdminWrite {
             Self::SensorConfig(id) | Self::SensorPatch(id) => {
                 let obj=input.as_object().ok_or("invalid sensor input")?;
                 let (status,body)=if matches!(self,Self::SensorConfig(_)) {super::sensor_write::configure(conn,id,obj)?} else {super::sensor_write::patch(conn,id,obj)?};
+                Ok((StatusCode::from_u16(status)?,Json(body)).into_response())
+            }
+            Self::DebugQueue(id) | Self::DebugCancel(id,_) => {
+                let (status,body)=match self {
+                    Self::DebugQueue(_)=>super::sensor_write::debug_queue(conn,id,input.as_object().ok_or("invalid debug input")?)?,
+                    Self::DebugCancel(_,command)=>super::sensor_write::debug_cancel(conn,id,command.as_deref())?,
+                    _=>unreachable!(),
+                };
                 Ok((StatusCode::from_u16(status)?,Json(body)).into_response())
             }
             Self::BulkRooms => {

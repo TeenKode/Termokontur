@@ -121,3 +121,82 @@ pub fn patch(conn:&Connection,id:&str,input:&Map<String,Value>)->Result<Outcome,
     event(conn,id,"updated","Изменены имя, помещение или доступ")?;
     Ok((200,json!({"ok":true})))
 }
+
+fn random_hex(bytes:usize)->Result<String,Box<dyn Error>> {
+    use ring::rand::{SecureRandom,SystemRandom};
+    use std::fmt::Write;
+    let mut raw=vec![0;bytes];
+    SystemRandom::new().fill(&mut raw).map_err(|_|"OS random generator failed")?;
+    let mut result=String::with_capacity(bytes*2);
+    for byte in raw {write!(result,"{byte:02x}")?;}
+    Ok(result)
+}
+
+fn supported(conn:&Connection,id:&str)->Result<Option<Outcome>,Box<dyn Error>> {
+    let model:Option<String>=conn.query_row("SELECT model FROM sensor_devices WHERE id=?",[id],|r|r.get(0)).optional()?;
+    Ok(match model.as_deref() {
+        None=>Some(error(404,"Датчик не найден")),
+        Some("c3-sht40-v1")=>None,
+        Some(_)=>Some(error(410,"Поддержка модели завершена. История показаний доступна в карточке.")),
+    })
+}
+
+pub fn debug_queue(conn:&Connection,id:&str,input:&Map<String,Value>)->Result<Outcome,Box<dyn Error>> {
+    let mut errors=Vec::new();
+    let duration=match input.get("duration_s") {
+        None=>300,
+        Some(v)=>match v.as_i64() {
+            Some(n) if [300,900,1800,3600].contains(&n)=>n,
+            Some(_)=>{errors.push(json!({"type":"value_error","loc":["body","duration_s"],"msg":"Value error, Выберите 5, 15, 30 или 60 минут","input":v,"ctx":{"error":{}}}));300},
+            None=>{errors.push(json!({"type":"int_type","loc":["body","duration_s"],"msg":"Input should be a valid integer","input":v}));300},
+        },
+    };
+    let mut boolean=|name:&str|->bool {
+        match input.get(name) {
+            None=>true,
+            Some(v)=>match v.as_bool() {
+                Some(b)=>b,
+                None=>{errors.push(json!({"type":"bool_type","loc":["body",name],"msg":"Input should be a valid boolean","input":v}));true},
+            }
+        }
+    };
+    let send_now=boolean("send_now");
+    let preserve_schedule=boolean("preserve_schedule");
+    extra_fields(input,&["duration_s","send_now","preserve_schedule"],&mut errors);
+    if !errors.is_empty(){return Ok(validation(errors));}
+    if let Some(result)=supported(conn,id)? {return Ok(result);}
+    let (room,enabled,hardware,token):(i64,i64,Option<String>,Option<String>)=conn.query_row(
+        "SELECT room_id,enabled,hardware_id,token_hash FROM sensor_devices WHERE id=?",[id],
+        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+    let active:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM rooms WHERE id=? AND active=1)",[room],|r|r.get(0))?;
+    if !active {return Ok(error(422,"Выберите активное помещение"));}
+    if enabled==0||hardware.as_deref().is_none_or(str::is_empty)||token.as_deref().is_none_or(str::is_empty) {
+        return Ok(error(409,"Сначала подключите и разрешите датчик"));
+    }
+    let now:i64=conn.query_row("SELECT unixepoch()",[],|r|r.get(0))?;
+    let command=random_hex(16)?;
+    conn.execute("INSERT INTO sensor_boot_debug(device_id,command_id,duration_s,send_now,preserve_schedule,expires_at,accepted_at)
+        VALUES(?,?,?,?,?,?,NULL) ON CONFLICT(device_id) DO UPDATE SET command_id=excluded.command_id,
+        duration_s=excluded.duration_s,send_now=excluded.send_now,preserve_schedule=excluded.preserve_schedule,
+        expires_at=excluded.expires_at,accepted_at=NULL",
+        params![id,command,duration,send_now,preserve_schedule,now+7*86400])?;
+    event(conn,id,"boot_debug","Отладка ожидает доставки при синхронизации")?;
+    super::sensor_read::boot_debug(conn,id,now)
+}
+
+pub fn debug_cancel(conn:&Connection,id:&str,command:Option<&str>)->Result<Outcome,Box<dyn Error>> {
+    if let Some(value)=command {
+        if value.len()!=32||!value.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)) {
+            return Ok(validation(vec![json!({"type":"string_pattern_mismatch","loc":["query","command_id"],"msg":"String should match pattern '^[0-9a-f]{32}$'","input":value,"ctx":{"pattern":"^[0-9a-f]{32}$"}})]));
+        }
+    }
+    if let Some(result)=supported(conn,id)? {return Ok(result);}
+    let row:Option<(String,Option<i64>)>=conn.query_row("SELECT command_id,accepted_at FROM sensor_boot_debug WHERE device_id=?",[id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    if let Some((current,accepted))=row {
+        if command.is_some_and(|value|value!=current) {return Ok(error(409,"Команда изменилась. Обновите состояние датчика."));}
+        if accepted.is_some() {return Ok(error(409,"Датчик уже подтвердил команду; отменить сессию таким способом нельзя."));}
+        conn.execute("DELETE FROM sensor_boot_debug WHERE device_id=?",[id])?;
+        event(conn,id,"boot_debug","Ожидающая команда отладки удалена")?;
+    }
+    Ok((200,json!({"ok":true})))
+}
