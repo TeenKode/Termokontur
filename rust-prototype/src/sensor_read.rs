@@ -3,7 +3,7 @@ use rusqlite::{types::ValueRef, Connection, OptionalExtension, Params};
 use serde_json::{json,Map,Value};
 use std::error::Error;
 
-fn rows<P: Params>(conn: &Connection, sql: &str, params: P) -> Result<Vec<Value>,Box<dyn Error>> {
+pub(crate) fn rows<P: Params>(conn: &Connection, sql: &str, params: P) -> Result<Vec<Value>,Box<dyn Error>> {
     let mut statement=conn.prepare(sql)?;
     let names:Vec<String>=statement.column_names().iter().map(|name|(*name).to_owned()).collect();
     let mut query=statement.query(params)?;

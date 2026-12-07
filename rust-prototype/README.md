@@ -2,7 +2,7 @@
 
 Baseline: Python 1.5.54, commit 461673ceeed111c96411197ab5b75b9d8e7c4499.
 Experimental branch only; do not deploy via the regular installer or promote to stable.
-Version 1.26.0 on this branch follows the repository versioning rule.
+Version 1.27.0 on this branch follows the repository versioning rule.
 
 ## Run
 
@@ -143,7 +143,12 @@ store only SHA-256 digests and honor stored setup defaults. Rekey revokes
 existing credentials and pending debug commands; identity devices require
 new authorization. POST /api/sensors/enroll implements existing code validation and deterministic
 HMAC token issuance, including retries and hardware binding conflicts.
-First sync, identity-based onboarding and MQTT remain outstanding.
+POST /api/sensors/devices/{device}/sync ports transactional journal writes,
+ACK, sequence gaps, replay, receipts, config rescheduling, OTA/debug metadata
+and MQTT outbox generation. CI compares first sync, duplicate and conflicting
+records, confirmed losses and fingerprints against Python. Full Pydantic
+validation error shape, extreme numeric fingerprints, recovery matrix, physical
+firmware tests, identity onboarding and MQTT transport remain outstanding.
 
 ## Compare
 
