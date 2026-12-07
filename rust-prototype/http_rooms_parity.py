@@ -502,6 +502,27 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
                     assert rs.execute(query).fetchall()==py.execute(query).fetchall()
                 print("MQTT configuration and durable generation parity passed")
 
+                # Compare the actual MQTT topics and decoded payloads without
+                # starting a broker or exposing stored MQTT credentials.
+                from termokontur import sensor_mqtt, sensors
+                for ident in ("sensor-test","waiting","low",device):
+                    with db.connect() as conn:
+                        d=sensors.get_device(conn,ident)
+                        latest=conn.execute("SELECT * FROM sensor_records WHERE device_id=? AND error='' ORDER BY seq DESC LIMIT 1",(ident,)).fetchone()
+                    expected=list(sensor_mqtt.messages(d,latest,sensor_mqtt.configuration()))
+                    before=hashlib.sha256(destination.read_bytes()).digest()
+                    raw=subprocess.run([str(binary),"--mqtt-preview",str(destination),ident],capture_output=True,text=True,check=True)
+                    actual=json.loads(raw.stdout)
+                    assert hashlib.sha256(destination.read_bytes()).digest()==before
+                    def normalized_messages(messages):
+                        result=[]
+                        for topic,payload in messages:
+                            result.append((topic,json.loads(payload) if payload.startswith("{") else payload))
+                        return result
+                    assert normalized_messages(actual)==normalized_messages(expected),ident
+                print("MQTT discovery topic and payload parity passed")
+
+
 
 
                 # Integration keys are synthetic and written only to test databases.

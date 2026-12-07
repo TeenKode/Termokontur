@@ -2,7 +2,7 @@
 
 Baseline: Python 1.5.54, commit 461673ceeed111c96411197ab5b75b9d8e7c4499.
 Experimental branch only; do not deploy via the regular installer or promote to stable.
-Version 1.29.0 on this branch follows the repository versioning rule.
+Version 1.30.0 on this branch follows the repository versioning rule.
 
 ## Run
 
@@ -161,7 +161,10 @@ firmware upload/validation and hardware OTA tests remain outstanding.
 GET/PUT /api/sensors/mqtt provide administrator-only configuration, password
 redaction/preservation and transactional generation bumps for all sensors.
 CI compares the settings and outbox with Python without connecting to a broker.
-Discovery messages and broker transport remain separate milestones.
+Use --mqtt-preview OFFLINE_COPY DEVICE to compare discovery, state and
+availability payloads without publishing or reading credentials in output.
+The command is read-only. Broker transport, QoS 1 acknowledgment and retries
+remain separate milestones.
 
 ## Compare
 

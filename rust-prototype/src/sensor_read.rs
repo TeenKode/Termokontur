@@ -64,7 +64,7 @@ fn schedule(conn: &Connection, device: &Value, applied: Option<&Value>) -> Resul
     Ok(Some((scheduled,scheduled.checked_add(grace).ok_or("deadline overflow")?)))
 }
 
-fn public_device(conn: &Connection, mut device: Value, now:i64) -> Result<Value,Box<dyn Error>> {
+pub(crate) fn public_device(conn: &Connection, mut device: Value, now:i64) -> Result<Value,Box<dyn Error>> {
     let config: Value = serde_json::from_str(device["config"].as_str().ok_or("invalid config")?)?;
     let previous = device["previous_config"].as_str().map(serde_json::from_str::<Value>).transpose()?;
     let applied = if device["last_seen"].is_null() || device["config_version"] == config["version"] {

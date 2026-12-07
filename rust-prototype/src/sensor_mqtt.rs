@@ -59,3 +59,55 @@ pub fn configure(conn:&Connection,input:&Map<String,Value>)->Result<Outcome,Box<
     conn.execute("INSERT INTO sensor_mqtt_outbox(device_id) SELECT id FROM sensor_devices WHERE 1 ON CONFLICT(device_id) DO UPDATE SET generation=generation+1,next_retry=0",[])?;
     Ok((200,public(conn)?))
 }
+
+type Message=(String,String);
+
+fn messages(conn:&Connection,device:Value,latest:Option<Value>,config:&Value,now:i64)->Result<Vec<Message>,Box<dyn Error>> {
+    let id=device["id"].as_str().ok_or("invalid device id")?;
+    let base=format!("termokontur/{id}");
+    let prefix=config["discovery_prefix"].as_str().ok_or("invalid discovery prefix")?;
+    let sensor_type=device["sensor_type"].as_str().unwrap_or("sht4x");
+    let common=json!({"identifiers":[id],"name":device["name"],"manufacturer":"Термоконтур","model":sensor_type,"sw_version":device["firmware"]});
+    let mut result=Vec::new();
+    for (key,name,unit,class) in [
+        ("temperature","Температура","°C","temperature"),
+        ("humidity","Влажность","%","humidity"),
+        ("voltage","Напряжение аккумулятора","V","voltage"),
+        ("rssi","Сигнал Wi-Fi","dBm","signal_strength"),
+    ] {
+        let topic=format!("{prefix}/sensor/{id}/{key}/config");
+        if key=="humidity"&&matches!(sensor_type,"ds18b20"|"bmp280"){
+            result.push((topic,String::new()));continue;
+        }
+        let discovery=json!({"name":name,"unique_id":format!("{id}_{key}"),"state_topic":format!("{base}/state"),
+            "value_template":format!("{{{{ value_json.{key} }}}}"),"device_class":class,"unit_of_measurement":unit,
+            "device":common,"availability_topic":format!("{base}/availability"),"state_class":"measurement"});
+        result.push((topic,discovery.to_string()));
+    }
+    let voltage=device["battery_mv"].as_i64().filter(|n|*n!=0).map(|n|n as f64/1000.0);
+    let mut state=json!({"voltage":voltage,"rssi":device["rssi"],"measured_at":null,"temperature":null,"humidity":null});
+    if let Some(latest)=latest {
+        for key in ["temperature","humidity"]{state[key]=latest[key].clone();}
+        if let Some(epoch)=latest["measured_at"].as_i64().filter(|n|*n!=0){
+            let stamp:String=conn.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%S+00:00',?,'unixepoch')",[epoch],|r|r.get(0))?;
+            state["measured_at"]=json!(stamp);
+        }
+    }
+    result.push((format!("{base}/state"),state.to_string()));
+    let public=super::sensor_read::public_device(conn,device,now)?;
+    let status=public["status"].as_str().unwrap_or_default();
+    let availability=if matches!(status,"stale"|"disabled"|"not_enrolled"|"waiting") {"offline"}else{"online"};
+    result.push((format!("{base}/availability"),availability.to_owned()));
+    Ok(result)
+}
+
+pub fn preview(path:&std::path::Path,id:&str)->Result<Vec<Message>,Box<dyn Error>> {
+    let conn=Connection::open_with_flags(path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(std::time::Duration::from_secs(15))?;
+    conn.pragma_update(None,"query_only",true)?;
+    conn.execute_batch("BEGIN")?;
+    let device=super::sensor_read::rows(&conn,"SELECT d.*,h.config AS previous_config FROM sensor_devices d LEFT JOIN sensor_config_history h ON h.device_id=d.id AND h.version=d.config_version WHERE d.id=?",[id])?.pop().ok_or("unknown sensor")?;
+    let latest=super::sensor_read::rows(&conn,"SELECT * FROM sensor_records WHERE device_id=? AND error='' ORDER BY seq DESC LIMIT 1",[id])?.pop();
+    let now:i64=conn.query_row("SELECT unixepoch()",[],|r|r.get(0))?;
+    messages(&conn,device,latest,&configuration(&conn)?,now)
+}
