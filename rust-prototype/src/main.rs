@@ -5,6 +5,7 @@ mod offline_http;
 mod offline_write;
 mod offline_room_write;
 mod sensor_read;
+mod sensor_write;
 
 use axum::{
     http::{header, HeaderValue, Method, StatusCode},
