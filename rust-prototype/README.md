@@ -2,7 +2,7 @@
 
 Baseline: Python 1.5.54, commit 461673ceeed111c96411197ab5b75b9d8e7c4499.
 Experimental branch only; do not deploy via the regular installer or promote to stable.
-Version 1.28.0 on this branch follows the repository versioning rule.
+Version 1.29.0 on this branch follows the repository versioning rule.
 
 ## Run
 
@@ -155,6 +155,13 @@ Admin assignment/cancellation and authenticated download of existing SQLite
 firmware images use model, version and assigned-device checks. Tests compare
 stored image bytes and authorization against Python. Bundled release download,
 firmware upload/validation and hardware OTA tests remain outstanding.
+
+### MQTT settings and durable queue
+
+GET/PUT /api/sensors/mqtt provide administrator-only configuration, password
+redaction/preservation and transactional generation bumps for all sensors.
+CI compares the settings and outbox with Python without connecting to a broker.
+Discovery messages and broker transport remain separate milestones.
 
 ## Compare
 
