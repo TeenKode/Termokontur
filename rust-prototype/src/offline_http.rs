@@ -456,6 +456,7 @@ enum AdminWrite {
     SensorMqttConfig,
     ClaimApprove(String),
     ClaimReject(String),
+    FactoryPrepare,
 }
 
 impl AdminWrite {
@@ -474,6 +475,7 @@ impl AdminWrite {
             Self::SensorMqttConfig => "/api/sensors/mqtt",
             Self::ClaimApprove(_) => "/api/sensors/claims/{fp}/approve",
             Self::ClaimReject(_) => "/api/sensors/claims/{fp}/reject",
+            Self::FactoryPrepare => "/api/sensors/usb/prepare",
         }
     }
 
@@ -491,7 +493,7 @@ impl AdminWrite {
             Self::CreateRoom => room_create_payload(body),
             Self::PatchRoom(_) => patch_payload(body),
             Self::BulkRooms => bulk_payload(body),
-            Self::SensorConfig(_) | Self::SensorPatch(_) | Self::DebugQueue(_) | Self::SensorCreate | Self::SensorMqttConfig | Self::ClaimApprove(_) => room_object(body).map(serde_json::Value::Object),
+            Self::SensorConfig(_) | Self::SensorPatch(_) | Self::DebugQueue(_) | Self::SensorCreate | Self::SensorMqttConfig | Self::ClaimApprove(_) | Self::FactoryPrepare => room_object(body).map(serde_json::Value::Object),
             Self::DebugCancel(_,_) | Self::SensorRekey(_) | Self::SensorOta(_,_) | Self::ClaimReject(_) => Ok(json!({})),
         };
         let input = match input {
@@ -573,6 +575,12 @@ impl AdminWrite {
             Self::ClaimApprove(fp) | Self::ClaimReject(fp) => {
                 let (status,body)=if matches!(self,Self::ClaimApprove(_)){super::sensor_identity::approve_claim(conn,fp,input.as_object().ok_or("invalid claim")?)?}else{super::sensor_identity::reject(conn,fp)?};
                 Ok((StatusCode::from_u16(status)?,Json(body)).into_response())
+            }
+            Self::FactoryPrepare => {
+                let (status,body)=super::sensor_identity::prepare_factory(conn,input.as_object().ok_or("invalid factory input")?)?;
+                let mut response=(StatusCode::from_u16(status)?,Json(body)).into_response();
+                if status==200 {response.headers_mut().insert(header::CACHE_CONTROL,header::HeaderValue::from_static("no-store"));}
+                Ok(response)
             }
             Self::SensorMqttConfig => {
                 let (status,body)=super::sensor_mqtt::configure(conn,input.as_object().ok_or("invalid MQTT input")?)?;
@@ -879,6 +887,12 @@ async fn claim_reject(State(state):State<Snapshot>,method:Method,headers:HeaderM
     admin_write(state,headers,body,AdminWrite::ClaimReject(fp)).await
 }
 
+async fn factory_prepare(State(state):State<Snapshot>,method:Method,headers:HeaderMap,body:Bytes)->Response{
+    if !state.writable{return error(StatusCode::NOT_FOUND,"Not Found");}
+    if method!=Method::POST{return (StatusCode::METHOD_NOT_ALLOWED,[(header::ALLOW,"POST")],Json(json!({"detail":"Method Not Allowed"}))).into_response();}
+    admin_write(state,headers,body,AdminWrite::FactoryPrepare).await
+}
+
 pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let secret = std::env::var("TERMOKONTUR_SECRET")?;
     if secret.chars().count() < 32 || secret.starts_with("REPLACE_WITH_") {
@@ -904,6 +918,7 @@ pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dy
         .route("/api/sensors/claims/{fp}/approve",any(claim_approve))
         .route("/api/sensors/claims/{fp}/reject",any(claim_reject))
         .route("/api/sensors/usb/check/{hardware_id}",any(sensor_board))
+        .route("/api/sensors/usb/prepare",any(factory_prepare))
         .route("/api/sensors/devices/{id}/sync",any(sensor_sync))
         .route("/api/sensors/devices/{id}/ota",any(sensor_ota))
         .route("/api/sensors/devices/{id}/firmware/{firmware_id}",any(sensor_firmware_image))

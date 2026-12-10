@@ -279,3 +279,75 @@ pub fn approve_claim(conn:&Connection,fp:&str,input:&Map<String,Value>)->Result<
     event(conn,&device,"approved",&format!("Авторизован администратором по открытому ключу {}",fp.chars().take(16).collect::<String>()))?;
     Ok((200,json!({"device_id":device,"fingerprint":fp,"config":config,"status":"approved","pending_sensor_type":pending})))
 }
+
+// Caller owns the immediate transaction, including rollback on domain errors.
+pub fn prepare_factory(conn:&Connection,input:&Map<String,Value>)->Result<Outcome,Box<dyn Error>>{
+    let mut errors=Vec::new();
+    for k in ["hardware_id","name","room_id","sensor_type"] {
+        let Some(v)=input.get(k) else{errors.push(json!({"type":"missing","loc":["body",k],"msg":"Field required","input":input}));continue;};
+        if k=="room_id" {
+            match v.as_i64(){
+                None=>errors.push(json!({"type":"int_type","loc":["body",k],"msg":"Input should be a valid integer","input":v})),
+                Some(n) if n<=0=>errors.push(json!({"type":"greater_than","loc":["body",k],"msg":"Input should be greater than 0","input":v,"ctx":{"gt":0}})),
+                _=>{}
+            }
+        }else if k=="sensor_type" {
+            if !matches!(v.as_str(),Some("sht4x"|"sht3x"|"aht20"|"bme280"|"bmp280"|"dht11"|"dht22"|"ds18b20")){
+                let expected="'sht4x', 'sht3x', 'aht20', 'bme280', 'bmp280', 'dht11', 'dht22' or 'ds18b20'";
+                errors.push(json!({"type":"literal_error","loc":["body",k],"msg":format!("Input should be {expected}"),"input":v,"ctx":{"expected":expected}}));
+            }
+        }else{
+            match v.as_str(){
+                None=>errors.push(json!({"type":"string_type","loc":["body",k],"msg":"Input should be a valid string","input":v})),
+                Some(s) if k=="hardware_id" && (s.len()!=12 || !hex_chars(s))=>errors.push(json!({"type":"string_pattern_mismatch","loc":["body",k],"msg":"String should match pattern '^[a-f0-9]{12}$'","input":v,"ctx":{"pattern":"^[a-f0-9]{12}$"}})),
+                Some("") if k=="name"=>errors.push(json!({"type":"string_too_short","loc":["body",k],"msg":"String should have at least 1 character","input":v,"ctx":{"min_length":1}})),
+                Some(s) if k=="name" && s.chars().count()>100=>errors.push(json!({"type":"string_too_long","loc":["body",k],"msg":"String should have at most 100 characters","input":v,"ctx":{"max_length":100}})),
+                _=>{}
+            }
+        }
+    }
+    let mut explicit_config=None;
+    if let Some(v)=input.get("config").filter(|v|!v.is_null()){
+        if let Some(obj)=v.as_object(){
+            match super::sensor_write::config(obj){
+                Ok(c)=>explicit_config=Some(c),
+                Err(mut nested)=>{
+                    for e in &mut nested {
+                        if let Some(loc)=e["loc"].as_array_mut(){loc.insert(1,json!("config"));}
+                    }
+                    errors.extend(nested);
+                }
+            }
+        }else{errors.push(json!({"type":"model_type","loc":["body","config"],"msg":"Input should be a valid dictionary or instance of Config","input":v,"ctx":{"class_name":"Config"}}));}
+    }
+    for (k,v) in input{
+        if !matches!(k.as_str(),"hardware_id"|"name"|"room_id"|"sensor_type"|"config"){
+            errors.push(json!({"type":"extra_forbidden","loc":["body",k],"msg":"Extra inputs are not permitted","input":v}));
+        }
+    }
+    if !errors.is_empty(){return Ok((422,json!({"detail":errors})));}
+    let name=input["name"].as_str().ok_or("invalid name")?.trim();
+    let hardware=input["hardware_id"].as_str().ok_or("invalid hardware")?;
+    let room=input["room_id"].as_i64().ok_or("invalid room")?;
+    let sensor_type=input["sensor_type"].as_str().ok_or("invalid sensor type")?;
+    if name.is_empty(){return Ok(fail(422,"Укажите название датчика"));}
+    if !active_room(conn,room)?{return Ok(fail(422,"Выберите активное помещение"));}
+    let exists:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sensor_devices WHERE hardware_id=? AND enabled=1)",[hardware],|r|r.get(0))?;
+    if exists{return Ok(fail(409,"Плата уже подключена. Сначала отключите старую запись."));}
+    let now=now(conn)?;
+    conn.execute("DELETE FROM sensor_factory_tickets WHERE expires<?",[now-86400])?;
+    conn.execute("DELETE FROM sensor_factory_tickets WHERE hardware_id=?",[hardware])?;
+    let count:i64=conn.query_row("SELECT count(*) FROM sensor_factory_tickets",[],|r|r.get(0))?;
+    if count>=512{return Ok(fail(503,"Слишком много разрешений заводской настройки"));}
+    let mut config=if let Some(c)=explicit_config{c}else{
+        let raw:Option<String>=conn.query_row("SELECT value FROM settings WHERE key='sensor_setup_defaults'",[],|r|r.get(0)).optional()?;
+        let defaults:Value=raw.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_else(||json!({}));
+        let empty=Map::new();
+        super::sensor_write::config(defaults.get("config").and_then(Value::as_object).unwrap_or(&empty)).map_err(|_|"invalid defaults")?
+    };
+    config["version"]=json!(1);
+    let ticket=random_hex(32)?;
+    conn.execute("INSERT INTO sensor_factory_tickets(ticket_hash,hardware_id,name,room_id,sensor_type,config,expires) VALUES(?,?,?,?,?,?,?)",
+        params![digest(&ticket),hardware,name,room,sensor_type,config.to_string(),now+86400])?;
+    Ok((200,json!({"ticket":ticket,"expires_in":86400})))
+}

@@ -738,6 +738,35 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
                     assert (actual.status_code,actual.json())==(expected.status_code,expected.json()),(action,ident,actual.json(),expected.json())
                 print("Sensor claims, reauthorization and board checks parity passed")
 
+                # Factory preparation must issue independent random tickets,
+                # store only digests, reset config version, and replace old grants.
+                prepare="/api/sensors/usb/prepare"
+                setup=dict(hardware_id="123456abcdef",name=" Factory USB ",room_id=1,sensor_type="sht4x",config={"version":9,"measure_s":60})
+                for payload in ({**setup,"name":" "},{**setup,"room_id":999},{**setup,"hardware_id":"bad"},{**setup,"config":{"measure_s":0}}):
+                    a,e=rust.post(prepare,headers=headers,json=payload),python.post(prepare,headers=headers,json=payload)
+                    assert (a.status_code,a.json())==(e.status_code,e.json()),(a.json(),e.json())
+                for client,dbpath in ((rust,destination),(python,source)):
+                    previous=None
+                    for _ in range(2):
+                        response=client.post(prepare,headers=headers,json=setup)
+                        assert response.status_code==200,response.text
+                        assert response.headers["cache-control"]=="no-store"
+                        data=response.json()
+                        ticket=data["ticket"]
+                        assert len(ticket)==64 and data["expires_in"]==86400 and ticket!=previous
+                        with closing(sqlite3.connect(dbpath)) as conn:
+                            rows=conn.execute("SELECT ticket_hash,name,room_id,sensor_type,config,expires FROM sensor_factory_tickets WHERE hardware_id=?",(setup["hardware_id"],)).fetchall()
+                            assert len(rows)==1
+                            row=rows[0]
+                            assert row[:4]==(hashlib.sha256(ticket.encode()).hexdigest(),"Factory USB",1,"sht4x")
+                            assert json.loads(row[4])==Config(measure_s=60).model_dump()
+                            assert abs(row[5]-int(time.time())-86400)<=5
+                        previous=ticket
+                    with closing(sqlite3.connect(dbpath)) as conn:
+                        conn.execute("DELETE FROM sensor_factory_tickets WHERE hardware_id=?",(setup["hardware_id"],))
+                        conn.commit()
+                print("USB factory preparation and ticket rotation parity passed")
+
 
 
 

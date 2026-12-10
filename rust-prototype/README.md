@@ -2,7 +2,7 @@
 
 Baseline: Python 1.5.54, commit 461673ceeed111c96411197ab5b75b9d8e7c4499.
 Experimental branch only; do not deploy via the regular installer or promote to stable.
-Version 1.34.0 on this branch follows the repository versioning rule.
+Version 1.35.0 on this branch follows the repository versioning rule.
 
 ## Run
 
@@ -202,4 +202,4 @@ perform all work of the Python application.
 
 Challenge and proof endpoints on writable copies use the existing TK-AUTH-1 message, P-256 point validation, DER ECDSA verification, one-use challenges, durable proof rate limits and token rotation. Factory ticket processing is included; dedicated ticket/USB approval and archive-recovery coverage remains outstanding. The listener is loopback-only. No firmware or signature protocol change.
 
-Administrative claims listing, approval, rejection and USB board checks now have protected HTTP routes. USB preparation and archive recovery remain separate milestones.
+Administrative claims listing, approval, rejection and USB board checks now have protected HTTP routes. USB factory preparation now issues administrator-protected, one-day hashed tickets with rotation, configuration validation and no-store responses. Archive recovery remains a separate milestone. Background MQTT scheduling is deferred; the existing transport is unchanged.
