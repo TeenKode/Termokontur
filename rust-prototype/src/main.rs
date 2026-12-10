@@ -9,6 +9,7 @@ mod sensor_write;
 mod sensor_sync;
 mod sensor_mqtt;
 mod sensor_identity;
+mod sensor_setup;
 
 use axum::{
     http::{header, HeaderValue, Method, StatusCode},
