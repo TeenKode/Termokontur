@@ -767,6 +767,35 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
                         conn.commit()
                 print("USB factory preparation and ticket rotation parity passed")
 
+                defaults="/api/sensors/defaults"
+                options="/api/sensors/usb/options"
+                for endpoint in (defaults,options):
+                    for h in ({},{"Cookie":"tk_session="+viewer},headers):
+                        a,e=rust.get(endpoint,headers=h),python.get(endpoint,headers=h)
+                        assert (a.status_code,a.json())==(e.status_code,e.json()),endpoint
+                        if a.status_code==200:
+                            assert a.headers["cache-control"]==e.headers["cache-control"]=="no-store"
+                for payload in (
+                    {"ssid":"я"*17},{"dns_primary":"127.0.0.1"},{"dns_secondary":"224.0.0.1"},
+                    {"password":"test-password"},{"ssid":"lab","password":"short"},
+                    {"config":{"measure_s":0}},{"sensor_type":"unknown"},
+                    {"ssid":"lab","password":"test-password","dns_primary":" 192.168.0.1 ","config":{"version":9,"measure_s":60}},
+                    {"ssid":"lab"},{"ssid":"new-network"},{"ssid":"new-network","password":"another-password"},
+                    {"ssid":"new-network","password":""},
+                ):
+                    a,e=rust.put(defaults,headers=headers,json=payload),python.put(defaults,headers=headers,json=payload)
+                    assert (a.status_code,a.json())==(e.status_code,e.json()),(a.status_code,e.status_code)
+                    if a.status_code==200:
+                        assert "password" not in a.json()
+                        assert a.headers["cache-control"]==e.headers["cache-control"]=="no-store"
+                        assert a.json()["config"]["version"]==1
+                        a,e=rust.get(options,headers=headers),python.get(options,headers=headers)
+                        assert a.json()==e.json()
+                with closing(sqlite3.connect(source)) as py,closing(sqlite3.connect(destination)) as rs:
+                    query="SELECT value FROM settings WHERE key='sensor_setup_defaults'"
+                    assert json.loads(py.execute(query).fetchone()[0])==json.loads(rs.execute(query).fetchone()[0])
+                print("Factory setup defaults, Wi-Fi password and DNS parity passed")
+
 
 
 
