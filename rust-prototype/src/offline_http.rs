@@ -462,6 +462,7 @@ enum AdminWrite {
     ClaimApprove(String),
     ClaimReject(String),
     FactoryPrepare,
+    SensorOnboard,
     SensorSetup,
 }
 
@@ -482,6 +483,7 @@ impl AdminWrite {
             Self::ClaimApprove(_) => "/api/sensors/claims/{fp}/approve",
             Self::ClaimReject(_) => "/api/sensors/claims/{fp}/reject",
             Self::FactoryPrepare => "/api/sensors/usb/prepare",
+            Self::SensorOnboard => "/api/sensors/onboard",
             Self::SensorSetup => "/api/sensors/defaults",
         }
     }
@@ -500,7 +502,7 @@ impl AdminWrite {
             Self::CreateRoom => room_create_payload(body),
             Self::PatchRoom(_) => patch_payload(body),
             Self::BulkRooms => bulk_payload(body),
-            Self::SensorConfig(_) | Self::SensorPatch(_) | Self::DebugQueue(_) | Self::SensorCreate | Self::SensorMqttConfig | Self::ClaimApprove(_) | Self::FactoryPrepare | Self::SensorSetup => room_object(body).map(serde_json::Value::Object),
+            Self::SensorConfig(_) | Self::SensorPatch(_) | Self::DebugQueue(_) | Self::SensorCreate | Self::SensorMqttConfig | Self::ClaimApprove(_) | Self::FactoryPrepare | Self::SensorSetup | Self::SensorOnboard => room_object(body).map(serde_json::Value::Object),
             Self::DebugCancel(_,_) | Self::SensorRekey(_) | Self::SensorOta(_,_) | Self::ClaimReject(_) => Ok(json!({})),
         };
         let input = match input {
@@ -588,6 +590,10 @@ impl AdminWrite {
                 let mut response=(StatusCode::from_u16(status)?,Json(body)).into_response();
                 if status==200 {response.headers_mut().insert(header::CACHE_CONTROL,header::HeaderValue::from_static("no-store"));}
                 Ok(response)
+            }
+            Self::SensorOnboard => {
+                let (status,body)=super::sensor_identity::onboard(conn,input.as_object().ok_or("invalid onboard input")?)?;
+                Ok((StatusCode::from_u16(status)?,Json(body)).into_response())
             }
             Self::FactoryPrepare => {
                 let (status,body)=super::sensor_identity::prepare_factory(conn,input.as_object().ok_or("invalid factory input")?)?;
@@ -910,6 +916,12 @@ async fn usb_options(State(state):State<Snapshot>,method:Method,headers:HeaderMa
     protected(state,method,headers,None,Operation::SensorSetup(true)).await
 }
 
+async fn sensor_onboard(State(state):State<Snapshot>,method:Method,headers:HeaderMap,body:Bytes)->Response{
+    if !state.writable{return error(StatusCode::NOT_FOUND,"Not Found");}
+    if method!=Method::POST{return (StatusCode::METHOD_NOT_ALLOWED,[(header::ALLOW,"POST")],Json(json!({"detail":"Method Not Allowed"}))).into_response();}
+    admin_write(state,headers,body,AdminWrite::SensorOnboard).await
+}
+
 async fn factory_prepare(State(state):State<Snapshot>,method:Method,headers:HeaderMap,body:Bytes)->Response{
     if !state.writable{return error(StatusCode::NOT_FOUND,"Not Found");}
     if method!=Method::POST{return (StatusCode::METHOD_NOT_ALLOWED,[(header::ALLOW,"POST")],Json(json!({"detail":"Method Not Allowed"}))).into_response();}
@@ -942,6 +954,7 @@ pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dy
         .route("/api/sensors/claims/{fp}/reject",any(claim_reject))
         .route("/api/sensors/usb/check/{hardware_id}",any(sensor_board))
         .route("/api/sensors/usb/prepare",any(factory_prepare))
+        .route("/api/sensors/onboard",any(sensor_onboard))
         .route("/api/sensors/defaults",any(sensor_setup))
         .route("/api/sensors/usb/options",any(usb_options))
         .route("/api/sensors/devices/{id}/sync",any(sensor_sync))
