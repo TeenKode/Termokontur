@@ -18,6 +18,37 @@ from termokontur.app import create_app
 from termokontur.web import access
 
 
+def admin_read_parity(rust, python, admin, viewer, revoked):
+    """Compare protected administrative GETs, including ignored query filters."""
+    routes = {
+        "/api/audit": ("?limit=1", "?limit=999"),
+        "/api/building-accounts": ("?building=Школа", "?building=Другой"),
+        "/api/reports/subscriptions": ("?limit=1",),
+        "/api/school-calendar": ("?building=Школа",),
+        "/api/max/users": ("?building=Школа", "?room_id=1"),
+        "/api/max/pairing-codes": ("?room_id=1", "?room_id=999"),
+        "/api/notifications/recipients": ("?building=Школа",),
+        "/api/notifications/history": ("?limit=1", "?limit=999"),
+    }
+    for path, queries in routes.items():
+        for query in ("", *queries):
+            url = path + query
+            expected = python.get(url, headers={"Cookie": "tk_session=" + admin})
+            actual = rust.get(url, headers={"Cookie": "tk_session=" + admin})
+            assert (actual.status_code, actual.json()) == (expected.status_code, expected.json()), (
+                url, actual.status_code, actual.json(), expected.status_code, expected.json())
+            assert actual.headers["cache-control"] == expected.headers["cache-control"], url
+            assert actual.json(), (url, "fixture unexpectedly empty")
+            for token in (None, viewer, revoked, "invalid"):
+                headers = {} if token is None else {"Cookie": "tk_session=" + token}
+                denied = rust.get(url, headers=headers)
+                baseline = python.get(url, headers=headers)
+                assert (denied.status_code, denied.json()) == (baseline.status_code, baseline.json()), (
+                    url, token, denied.status_code, baseline.status_code)
+                assert denied.status_code == 401, (url, token, denied.status_code)
+    print("Protected administrative GET parity passed")
+
+
 def main():
     binary = Path("target/release/termokontur-prototype").resolve()
     with tempfile.TemporaryDirectory(prefix="tk-http-parity-") as tmp:
@@ -43,6 +74,18 @@ def main():
                 (3,2,22,"ha","датчик","2026-02-03T01:00:00+00:00","b"),
             ])
             conn.execute("INSERT INTO max_reading_corrections VALUES(?,?,?,?,?,?,?)", ("event-a","10",2,20,21,"2026-02-02","2026-02-03"))
+            conn.execute("INSERT INTO admin_audit(recorded_at,method,route,target,status) VALUES(?,?,?,?,?)",
+                         ("2026-02-02T00:00:00+00:00", "POST", "/api/rooms", "room_id=1", 201))
+            conn.execute("INSERT INTO report_subscriptions(user_id,building,frequency,send_time,weekday,enabled,created_at) VALUES(?,?,?,?,?,?,?)",
+                         ("10", "Школа", "weekly", "08:30", 1, 1, "2026-02-02T00:00:00+00:00"))
+            conn.execute("INSERT INTO pairing_codes(digest,room_id,expires_at) VALUES(?,?,?)",
+                         ("f" * 64, 1, "2099-01-01T00:00:00+00:00"))
+            conn.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                         ("school_calendar", '{"weekly":{"Школа":[0,1,2,3,4]},"exceptions":[]}'))
+            conn.execute("INSERT INTO notification_batches(id,created_at,text,recipients,silent,payload_hash) VALUES(?,?,?,?,?,?)",
+                         ("parity-batch", "2026-02-02T00:00:00+00:00", "Synthetic notification", 1, 0, "e" * 64))
+            conn.execute("INSERT INTO notification_recipients(batch_id,user_id,event_id) VALUES(?,?,?)",
+                         ("parity-batch", "10", "parity-event"))
 
             conn.execute("INSERT INTO sensor_devices(id,name,room_id,enrollment_until,config,created_at) VALUES(?,?,?,?,?,?)",
                          ("sensor-test","Тестовый датчик",1,0,"{}","2026-01-01"))
@@ -119,6 +162,7 @@ def main():
                         if time.monotonic() >= deadline or server.poll() is not None:
                             raise RuntimeError("Offline Rust server did not start")
                         time.sleep(.1)
+                    admin_read_parity(rust, python, admin, viewer, revoked)
                     for token in (None, admin, viewer, revoked, "invalid"):
                         headers = {"Cookie": "tk_session="+token} if token is not None else {}
                         for query in ("", "?include_inactive=true", "?include_inactive=false", "?include_inactive=yes", "?include_inactive=invalid"):
@@ -240,7 +284,67 @@ def main():
                 server.wait(timeout=10)
         assert hashlib.sha256(backup.read_bytes()).digest() == before
         print("Offline authenticated HTTP catalog and readings parity passed")
+        dashboard_parity(binary, source, Path(tmp) / "dashboard.sqlite3", admin, viewer, revoked)
         write_http_parity(binary, source, backup, Path(tmp) / "writable.sqlite3", admin, viewer, revoked)
+
+
+def dashboard_parity(binary, source, snapshot, admin, viewer, revoked):
+    from datetime import datetime, timedelta, timezone
+    from zoneinfo import ZoneInfo
+
+    with closing(sqlite3.connect(source)) as src, closing(sqlite3.connect(snapshot)) as dst:
+        src.backup(dst)
+    os.environ["TERMOKONTUR_DB"] = str(snapshot)
+    zone = ZoneInfo("Asia/Vladivostok")
+    today = datetime.now(zone).replace(hour=0, minute=0, second=0, microsecond=0)
+    with db.connect() as conn:
+        conn.execute("INSERT OR REPLACE INTO settings VALUES('timezone','Asia/Vladivostok')")
+        conn.execute("INSERT INTO rooms(id,building,name,created_at) VALUES(101,'Детсад','Группа', '2025-01-01')")
+        conn.execute("INSERT INTO rooms(id,building,name,created_at) VALUES(102,'Школа','Актовый зал', '2025-01-01')")
+        for room, day, seconds, value in [
+            (1,-89,0,21.5), (1,-90,86399,18), (1,-6,0,20), (1,-6,1,22),
+            (1,-6,2,18), (102,-6,0,25), (101,-1,86399,21), (101,0,0,26),
+        ]:
+            observed = (today + timedelta(days=day, seconds=seconds)).astimezone(timezone.utc)
+            conn.execute("INSERT INTO readings(room_id,value,source,reporter,observed_at) VALUES(?,?,'manual','test',?)",
+                         (room,value,observed.isoformat(timespec="seconds")))
+    try:
+        with subprocess.Popen([str(binary), "--serve-offline", str(snapshot)]) as server:
+            try:
+                with httpx.Client(base_url="http://127.0.0.1:18092", timeout=5, trust_env=False) as rust, TestClient(create_app()) as python:
+                    deadline = time.monotonic()+15
+                    while True:
+                        try:
+                            if rust.get("/health").status_code == 200:
+                                break
+                        except httpx.TransportError:
+                            pass
+                        if time.monotonic() >= deadline or server.poll() is not None:
+                            raise RuntimeError("Dashboard test server did not start")
+                        time.sleep(.1)
+                    for token in (None, admin, viewer, revoked, "invalid"):
+                        headers = {"Cookie":"tk_session="+token} if token else {}
+                        for path in ("/api/session", "/api/daily", "/api/dashboard",
+                                     "/api/dashboard/history", "/api/dashboard/history?days=7",
+                                     "/api/dashboard/history?days=30", "/api/dashboard/history?days=90",
+                                     "/api/dashboard/history?building=Детсад", "/api/dashboard/history?building=нет",
+                                     "/api/dashboard/history?days=5", "/api/dashboard/history?days=95",
+                                     "/api/dashboard/history?days=10", "/api/dashboard/history?days=bad"):
+                            expected, actual = python.get(path,headers=headers), rust.get(path,headers=headers)
+                            assert expected.status_code == actual.status_code,(path,expected.status_code,actual.status_code,actual.text[:200])
+                            left,right=expected.json(),actual.json()
+                            if "generated_at" in left:
+                                stamp=datetime.fromisoformat(right.pop("generated_at"))
+                                assert abs((stamp-datetime.fromisoformat(left.pop("generated_at"))).total_seconds()) < 5
+                            assert left == right,(path,[(key,str(left.get(key))[:300],str(right.get(key))[:300]) for key in left if left[key]!=right.get(key)])
+                            if token==viewer and "rooms" in right:
+                                assert all(r["building"]=="Школа" for r in right["rooms"])
+                    print("Session, scoped dashboard, history and daily parity passed")
+            finally:
+                server.terminate()
+                server.wait(timeout=10)
+    finally:
+        os.environ["TERMOKONTUR_DB"] = str(source)
 
 
 def write_http_parity(binary, source, backup, destination, admin, viewer, revoked):
@@ -259,6 +363,60 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
                     if time.monotonic() >= deadline or server.poll() is not None:
                         raise RuntimeError("Writable Rust server did not start")
                     time.sleep(.1)
+                # Calendar writes are compared on the two independent writable
+                # copies.  Failed writes must leave the last valid schedule in
+                # place, since later parity checks depend on stable fixtures.
+                def calendar_put(payload, token=admin):
+                    headers = {"Host": "testserver"}
+                    if token is not None:
+                        headers["Cookie"] = "tk_session=" + token
+                    expected = python.put("/api/school-calendar", headers=headers, json=payload)
+                    actual = rust.put("/api/school-calendar", headers=headers, json=payload)
+                    if expected.status_code == 200:
+                        assert actual.status_code == 200, (actual.status_code, actual.text)
+                        assert actual.json() == expected.json(), (actual.json(), expected.json())
+                    else:
+                        assert actual.status_code == expected.status_code, (
+                            actual.status_code, expected.status_code)
+                        assert "detail" in actual.json() and "detail" in expected.json()
+                        if isinstance(expected.json()["detail"], str):
+                            assert actual.json()["detail"] == expected.json()["detail"]
+                    assert actual.headers["cache-control"] == expected.headers["cache-control"]
+                    return expected, actual
+
+                valid_calendar = {
+                    "weekly": {"Школа": [0, 2, 4]},
+                    "exceptions": [],
+                }
+                calendar_put(valid_calendar)
+                with_exception = {
+                    "weekly": {"Школа": [0, 2, 4]},
+                    "exceptions": [{"building": "Школа", "start": "2026-02-10",
+                                    "end": "2026-02-12", "expected": False}],
+                }
+                calendar_put(with_exception)
+                calendar_get = lambda: (python.get("/api/school-calendar", headers={"Cookie": "tk_session=" + admin}),
+                                        rust.get("/api/school-calendar", headers={"Cookie": "tk_session=" + admin}))
+                expected_before, actual_before = calendar_get()
+                assert actual_before.json() == expected_before.json() == with_exception | {
+                    "default_weekdays": [0, 1, 2, 3, 4], "buildings": ["Школа"]}
+                for invalid in (
+                    {"weekly": {"Другой корпус": [0]}, "exceptions": []},
+                    {"weekly": {"Школа": [0]}, "exceptions": [
+                        {"building": "Школа", "start": "2026-02-10", "end": "2026-02-12", "expected": False},
+                        {"building": "Школа", "start": "2026-02-12", "end": "2026-02-14", "expected": True},
+                    ]},
+                    {"weekly": {"Школа": ["not-a-day"]}, "exceptions": []},
+                ):
+                    calendar_put(invalid)
+                    expected_after, actual_after = calendar_get()
+                    assert expected_after.status_code == actual_after.status_code == 200
+                    assert actual_after.json() == expected_after.json() == expected_before.json()
+                for token in (None, viewer, revoked, "invalid"):
+                    expected, actual = calendar_put(valid_calendar, token=token)
+                    assert expected.status_code == actual.status_code == 401
+                    assert "detail" in expected.json() and "detail" in actual.json()
+                print("School calendar write parity passed")
                 for token, origin, payload in [
                     (None, None, {"room_id":1,"value":21}),
                     (viewer, None, {"room_id":1,"value":21}),

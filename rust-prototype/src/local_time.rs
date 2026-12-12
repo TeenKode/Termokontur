@@ -1,0 +1,107 @@
+//! Local school dates from the host's IANA zoneinfo files.
+use super::*;
+use std::cell::RefCell;
+use tz::{DateTime, TimeZone};
+
+type TimeResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+
+thread_local! {
+    static CACHE: RefCell<Option<(String,TimeZone)>> = const { RefCell::new(None) };
+}
+
+fn with_zone<T>(key: &str, apply: impl FnOnce(&TimeZone) -> TimeResult<T>) -> TimeResult<T> {
+    CACHE.with(|cache| {
+        let mut entry = cache.borrow_mut();
+        if entry.as_ref().is_none_or(|(name, _)| name != key) {
+            if key.is_empty()
+                || key.split('/').any(|part| {
+                    part.is_empty()
+                        || part == "."
+                        || part == ".."
+                        || !part
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"+-._".contains(&b))
+                })
+            {
+                return Err("Invalid zone key".into());
+            }
+            let zone = if key == "UTC" {
+                TimeZone::utc()
+            } else {
+                let data = std::fs::read(Path::new("/usr/share/zoneinfo").join(key))?;
+                TimeZone::from_tz_data(&data)?
+            };
+            *entry = Some((key.into(), zone));
+        }
+        apply(&entry.as_ref().expect("zone cached").1)
+    })
+}
+
+pub(super) fn local_zone(conn: &Connection) -> rusqlite::Result<String> {
+    let value: Option<String> = conn
+        .query_row("SELECT value FROM settings WHERE key='timezone'", [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let key = value
+        .or_else(|| std::env::var("TERMOKONTUR_TZ").ok())
+        .unwrap_or_default();
+    Ok(if with_zone(key.trim(), |_| Ok(())).is_ok() {
+        key.trim().to_owned()
+    } else {
+        "UTC".into()
+    })
+}
+
+pub(super) fn local_day(zone: &str, timestamp: i64) -> TimeResult<String> {
+    with_zone(zone, |tz| {
+        let dt = DateTime::from_timespec(timestamp, 0, tz.as_ref())?;
+        Ok(format!(
+            "{:04}-{:02}-{:02}",
+            dt.year(),
+            dt.month(),
+            dt.month_day()
+        ))
+    })
+}
+
+pub(super) fn day_bounds(zone: &str, now: i64) -> TimeResult<(i64, i64)> {
+    let today = local_day(zone, now)?;
+    let boundary = |mut left: i64, mut right: i64, after: bool| -> TimeResult<i64> {
+        while left < right {
+            let mid = left + (right - left) / 2;
+            let date = local_day(zone, mid)?;
+            if date < today || (after && date == today) {
+                left = mid + 1;
+            } else {
+                right = mid;
+            }
+        }
+        Ok(left)
+    };
+    Ok((
+        boundary(now - 172800, now, false)?,
+        boundary(now, now + 172800, true)?,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn local_midnight_and_clock_changes() {
+        assert_eq!(
+            local_day("Asia/Vladivostok", 1_767_189_600).unwrap(),
+            "2026-01-01"
+        );
+        assert_eq!(
+            local_day("Asia/Vladivostok", 1_767_189_599).unwrap(),
+            "2025-12-31"
+        );
+        for (now, hours) in [(1743336000, 23), (1761480000, 25)] {
+            let (start, end) = day_bounds("Europe/Berlin", now).unwrap();
+            assert_eq!(end - start, hours * 3600);
+        }
+        assert!(local_day("../UTC", 0).is_err());
+    }
+}
