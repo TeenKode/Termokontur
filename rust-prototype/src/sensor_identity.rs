@@ -240,8 +240,13 @@ pub fn approve_claim(conn:&Connection,fp:&str,input:&Map<String,Value>)->Result<
     }
     for (k,v) in input{if !matches!(k.as_str(),"name"|"room_id"){errors.push(json!({"type":"extra_forbidden","loc":["body",k],"msg":"Extra inputs are not permitted","input":v}));}}
     if !errors.is_empty(){return Ok((422,json!({"detail":errors})));}
-    let name=input["name"].as_str().ok_or("invalid name")?.trim();
+    let name=input["name"].as_str().ok_or("invalid name")?;
     let room=input["room_id"].as_i64().ok_or("invalid room")?;
+    approve_device(conn,fp,name,room,None,None)
+}
+
+fn approve_device(conn:&Connection,fp:&str,name:&str,room:i64,wanted:Option<Value>,requested_type:Option<&str>)->Result<Outcome,Box<dyn Error>>{
+    let name=name.trim();
     if !active_room(conn,room)?{return Ok(fail(422,"Выберите активное помещение"));}
     let Some(identity)=super::sensor_read::rows(conn,"SELECT * FROM sensor_identities WHERE fingerprint=?",[fp])?.pop() else{return Ok(fail(404,"Заявка не найдена"));};
     let hardware=strval(&identity,"hardware_id");
@@ -259,19 +264,35 @@ pub fn approve_claim(conn:&Connection,fp:&str,input:&Map<String,Value>)->Result<
     }
     let (device,config,sensor_type,pending)=if let Some(d)=current{
         let id=strval(&d,"id").to_owned();
-        let config:Value=serde_json::from_str(strval(&d,"config"))?;
+        let raw=strval(&d,"config");
+        let mut config:Value=serde_json::from_str(raw)?;
+        if let Some(mut wanted)=wanted{
+            wanted["version"]=config["version"].clone();
+            if wanted!=config{
+                let old=config["version"].as_i64().ok_or("invalid config version")?;
+                let latest=old.max(d["config_version"].as_i64().unwrap_or_default());
+                if latest>=2147483647{return Ok(fail(409,"Исчерпан диапазон версий настроек датчика"));}
+                conn.execute("INSERT OR IGNORE INTO sensor_config_history(device_id,version,config) VALUES(?,?,?)",params![id,old,raw])?;
+                wanted["version"]=json!(latest+1);
+                config=wanted;
+            }
+        }
         let sensor_type=strval(&d,"sensor_type").to_owned();
-        let pending=d["pending_sensor_type"].clone();
-        conn.execute("UPDATE sensor_devices SET enabled=1,name=?,hardware_id=? WHERE id=?",params![name,hardware,id])?;
+        let pending=match requested_type{
+            Some(t) if t!=sensor_type=>json!(t),
+            Some(_)=>Value::Null,
+            None=>d["pending_sensor_type"].clone(),
+        };
+        conn.execute("UPDATE sensor_devices SET enabled=1,name=?,config=?,pending_sensor_type=?,hardware_id=? WHERE id=?",params![name,config.to_string(),pending.as_str(),hardware,id])?;
         (id,config,sensor_type,pending)
     }else{
         let id=format!("tk-{}",random_hex(8)?);
         let raw:Option<String>=conn.query_row("SELECT value FROM settings WHERE key='sensor_setup_defaults'",[],|r|r.get(0)).optional()?;
         let defaults:Value=raw.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_else(||json!({}));
         let empty=Map::new();
-        let mut config=super::sensor_write::config(defaults.get("config").and_then(Value::as_object).unwrap_or(&empty)).map_err(|_|"invalid defaults")?;
+        let mut config=if let Some(c)=wanted{c}else{super::sensor_write::config(defaults.get("config").and_then(Value::as_object).unwrap_or(&empty)).map_err(|_|"invalid defaults")?};
         config["version"]=json!(1);
-        let sensor_type=strval(&identity,"sensor_type").to_owned();
+        let sensor_type=requested_type.unwrap_or_else(||strval(&identity,"sensor_type")).to_owned();
         conn.execute("INSERT INTO sensor_devices(id,name,room_id,hardware_id,enrollment_until,config,created_at,sensor_type) VALUES(?,?,?,?,0,?,strftime('%Y-%m-%dT%H:%M:%S+00:00','now'),?)",params![id,name,room,hardware,config.to_string(),sensor_type])?;
         (id,config,sensor_type,Value::Null)
     };
@@ -350,4 +371,86 @@ pub fn prepare_factory(conn:&Connection,input:&Map<String,Value>)->Result<Outcom
     conn.execute("INSERT INTO sensor_factory_tickets(ticket_hash,hardware_id,name,room_id,sensor_type,config,expires) VALUES(?,?,?,?,?,?,?)",
         params![digest(&ticket),hardware,name,room,sensor_type,config.to_string(),now+86400])?;
     Ok((200,json!({"ticket":ticket,"expires_in":86400})))
+}
+
+
+// The protected HTTP caller owns the transaction, including challenge consumption.
+pub fn onboard(conn:&Connection,input:&Map<String,Value>)->Result<Outcome,Box<dyn Error>>{
+    let mut proof=input.clone();
+    for k in ["name","room_id","config","archive_device","archive_recovery"]{proof.remove(k);}
+    // Onboard accepts Proof, not FactoryProof.
+    let mut errors=Vec::new();
+    if let Some(v)=proof.remove("setup_ticket"){
+        errors.push(json!({"type":"extra_forbidden","loc":["body","setup_ticket"],"msg":"Extra inputs are not permitted","input":v}));
+    }
+    let identity=match validate(&proof,true){
+        Ok(i)=>Some(i),
+        Err((_,body))=>{
+            if let Some(es)=body["detail"].as_array(){
+                errors.extend(es.iter().cloned().map(|mut e|{
+                    if e["type"]=="missing"||e["loc"]==json!(["body"]){e["input"]=json!(input);}
+                    e
+                }));
+            }
+            None
+        }
+    };
+    for k in ["name","room_id"]{
+        let Some(v)=input.get(k) else{errors.push(json!({"type":"missing","loc":["body",k],"msg":"Field required","input":input}));continue;};
+        if k=="name"{
+            match v.as_str(){
+                None=>errors.push(json!({"type":"string_type","loc":["body",k],"msg":"Input should be a valid string","input":v})),
+                Some("")=>errors.push(json!({"type":"string_too_short","loc":["body",k],"msg":"String should have at least 1 character","input":v,"ctx":{"min_length":1}})),
+                Some(s) if s.chars().count()>100=>errors.push(json!({"type":"string_too_long","loc":["body",k],"msg":"String should have at most 100 characters","input":v,"ctx":{"max_length":100}})),
+                _=>{}
+            }
+        }else{
+            match v.as_i64(){
+                None=>errors.push(json!({"type":"int_type","loc":["body",k],"msg":"Input should be a valid integer","input":v})),
+                Some(n) if n<=0=>errors.push(json!({"type":"greater_than","loc":["body",k],"msg":"Input should be greater than 0","input":v,"ctx":{"gt":0}})),
+                _=>{}
+            }
+        }
+    }
+    let mut config=None;
+    if let Some(v)=input.get("config").filter(|v|!v.is_null()){
+        if let Some(obj)=v.as_object(){
+            match super::sensor_write::config(obj){
+                Ok(c)=>config=Some(c),
+                Err(mut nested)=>{
+                    for e in &mut nested{if let Some(loc)=e["loc"].as_array_mut(){loc.insert(1,json!("config"));}}
+                    errors.extend(nested);
+                }
+            }
+        }else{errors.push(json!({"type":"model_type","loc":["body","config"],"msg":"Input should be a valid dictionary or instance of Config","input":v,"ctx":{"class_name":"Config"}}));}
+    }
+    if let Some(v)=input.get("archive_device").filter(|v|!v.is_null()){
+        match v.as_str(){
+            None=>errors.push(json!({"type":"string_type","loc":["body","archive_device"],"msg":"Input should be a valid string","input":v})),
+            Some(s) if !s.strip_prefix("tk-").is_some_and(|s|s.len()==16&&hex_chars(s))=>errors.push(json!({"type":"string_pattern_mismatch","loc":["body","archive_device"],"msg":"String should match pattern '^tk-[a-f0-9]{16}$'","input":v,"ctx":{"pattern":"^tk-[a-f0-9]{16}$"}})),
+            _=>{}
+        }
+    }
+    if let Some(v)=input.get("archive_recovery").filter(|v|!v.is_boolean()){
+        errors.push(json!({"type":"bool_type","loc":["body","archive_recovery"],"msg":"Input should be a valid boolean","input":v}));
+    }
+    if !errors.is_empty(){return Ok((422,json!({"detail":errors})));}
+    let i=identity.ok_or("missing identity")?;
+    let now=now(conn)?;
+    if let Some(e)=verify(conn,&i,input["challenge"].as_str().unwrap_or_default(),input["signature"].as_str().unwrap_or_default(),now)?{return Ok(e);}
+    if let Some(e)=remember(conn,&i,true,now)?{return Ok(e);}
+    let archive=input.get("archive_device").and_then(Value::as_str);
+    let recovery=input.get("archive_recovery").and_then(Value::as_bool).unwrap_or(false);
+    if archive.is_some()||recovery{
+        let linked:Option<String>=conn.query_row("SELECT device_id FROM sensor_identities WHERE fingerprint=?",[&i.fp],|r|r.get(0))?;
+        if !(linked.is_some()&&(archive.is_none()||linked.as_deref()==archive)){
+            let error=||fail(409,"Откройте панель с прежней карточкой датчика. Журнал привязан к ней.");
+            let current:Option<(String,i64)>=conn.query_row("SELECT id,ack_seq FROM sensor_devices WHERE hardware_id=?",[&i.hardware],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+            let Some((id,ack))=current else{return Ok(error());};
+            let occupied:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sensor_identities WHERE device_id=?)",[&id],|r|r.get(0))?;
+            if linked.is_some()||archive.is_some_and(|a|a!=id)||(archive.is_none()&&ack<=1)||occupied{return Ok(error());}
+            conn.execute("UPDATE sensor_identities SET device_id=? WHERE fingerprint=?",params![id,i.fp])?;
+        }
+    }
+    approve_device(conn,&i.fp,input["name"].as_str().ok_or("invalid name")?,input["room_id"].as_i64().ok_or("invalid room")?,config,Some(&i.sensor_type))
 }

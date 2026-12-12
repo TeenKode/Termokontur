@@ -796,6 +796,54 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
                     assert json.loads(py.execute(query).fetchone()[0])==json.loads(rs.execute(query).fetchone()[0])
                 print("Factory setup defaults, Wi-Fi password and DNS parity passed")
 
+                # Signed USB archive adoption preserves the old journal and
+                # defers sensor-type changes until the board proves the new type.
+                archive_id="tk-1234567890abcdef"
+                archive_hw="fedcba987654"
+                private=ec.generate_private_key(ec.SECP256R1())
+                pub=private.public_key().public_bytes(serialization.Encoding.X962,serialization.PublicFormat.UncompressedPoint)
+                fp=hashlib.sha256(pub).hexdigest()
+                ident=dict(public_key=pub.hex(),hardware_id=archive_hw,sensor_type="sht3x",firmware="1.0.0")
+                onboard="/api/sensors/onboard"
+                results=[]
+                for client,dbpath in ((rust,destination),(python,source)):
+                    with closing(sqlite3.connect(dbpath)) as conn:
+                        conn.execute("INSERT INTO sensor_devices(id,name,room_id,hardware_id,enrollment_until,config,created_at,ack_seq,config_version) VALUES(?,?,?,?,0,?,?,5,3)",
+                                     (archive_id,"Archive",1,archive_hw,Config(version=2).model_dump_json(),"2026-01-01T00:00:00+00:00"))
+                        conn.execute("INSERT INTO sensor_records(device_id,seq,room_id,received_at,boot_id,uptime_s,time_quality,temperature,battery_mv,interval_s,error,fingerprint) VALUES(?,4,1,1700000000,'0000000000000000',1,'unknown',20,4000,1800,'','archive-fixture')",(archive_id,))
+                        conn.commit()
+                    reply=client.post(challenge_path,json=ident)
+                    assert reply.status_code==200,reply.status_code
+                    nonce=reply.json()
+                    payload={**ident,"challenge":nonce["challenge"],"signature":private.sign(nonce["message"].encode(),ec.ECDSA(hashes.SHA256())).hex(),
+                             "name":"Recovered archive","room_id":1,"config":{"measure_s":60},"archive_device":archive_id}
+                    assert client.post(onboard,json=payload).status_code==401
+                    wrong=client.post(onboard,headers=headers,json={**payload,"archive_device":"tk-0000000000000000"})
+                    assert wrong.status_code==409,wrong.text
+                    assert client.post(onboard,headers=headers,json={**payload,"signature":"00"*32}).status_code==401
+                    with closing(sqlite3.connect(dbpath)) as conn:
+                        assert conn.execute("SELECT count(*) FROM sensor_identities WHERE fingerprint=?",(fp,)).fetchone()==(0,)
+                        assert conn.execute("SELECT count(*) FROM sensor_auth_challenges WHERE nonce=?",(nonce["challenge"],)).fetchone()==(1,)
+                    response=client.post(onboard,headers=headers,json=payload)
+                    assert response.status_code==200,response.text
+                    result=response.json()
+                    assert result["device_id"]==archive_id and result["config"]["version"]==4 and result["pending_sensor_type"]=="sht3x"
+                    results.append(result)
+                    assert client.post(onboard,headers=headers,json=payload).status_code==401
+                    with closing(sqlite3.connect(dbpath)) as conn:
+                        assert conn.execute("SELECT ack_seq,sensor_type,pending_sensor_type FROM sensor_devices WHERE id=?",(archive_id,)).fetchone()==(5,"sht4x","sht3x")
+                        assert conn.execute("SELECT temperature FROM sensor_records WHERE device_id=? AND seq=4",(archive_id,)).fetchone()==(20.0,)
+                        assert conn.execute("SELECT version FROM sensor_config_history WHERE device_id=?",(archive_id,)).fetchone()==(2,)
+                        assert conn.execute("SELECT device_id,state FROM sensor_identities WHERE fingerprint=?",(fp,)).fetchone()==(archive_id,"approved")
+                        conn.execute("DELETE FROM sensor_identities WHERE fingerprint=?",(fp,))
+                        conn.execute("DELETE FROM sensor_records WHERE device_id=?",(archive_id,))
+                        conn.execute("DELETE FROM sensor_config_history WHERE device_id=?",(archive_id,))
+                        conn.execute("DELETE FROM sensor_events WHERE device_id=?",(archive_id,))
+                        conn.execute("DELETE FROM sensor_devices WHERE id=?",(archive_id,))
+                        conn.commit()
+                assert results[0]==results[1]
+                print("Signed USB archive adoption and replay protection parity passed")
+
 
 
 

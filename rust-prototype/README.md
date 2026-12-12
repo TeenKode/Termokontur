@@ -2,7 +2,7 @@
 
 Baseline: Python 1.5.54, commit 461673ceeed111c96411197ab5b75b9d8e7c4499.
 Experimental branch only; do not deploy via the regular installer or promote to stable.
-Version 1.36.0 on this branch follows the repository versioning rule.
+Version 1.37.0 on this branch follows the repository versioning rule.
 
 ## Run
 
@@ -205,3 +205,5 @@ Challenge and proof endpoints on writable copies use the existing TK-AUTH-1 mess
 Administrative claims listing, approval, rejection and USB board checks now have protected HTTP routes. USB factory preparation now issues administrator-protected, one-day hashed tickets with rotation, configuration validation and no-store responses. Archive recovery remains a separate milestone. Background MQTT scheduling is deferred; the existing transport is unchanged.
 
 Administrator GET/PUT `/api/sensors/defaults` and GET `/api/sensors/usb/options` now validate factory profiles, preserve a password only for the same SSID, normalize IPv4 DNS, reset configuration version and return no-store responses. The password is omitted from the defaults response and available only in authenticated USB options. CI compares profile reads, writes and errors with Python on synthetic snapshots.
+
+Protected POST `/api/sensors/onboard` now verifies the existing signed USB proof, supports explicit and journal-based archive adoption, keeps device IDs and measurement history, and defers sensor-type changes until device proof. Failed requests roll back challenge consumption and identity changes. CI includes a synthetic archive fixture and replay checks. MQTT remains unchanged.
