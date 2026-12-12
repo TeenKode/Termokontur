@@ -2,7 +2,7 @@
 
 Baseline: Python 1.5.54, commit 461673ceeed111c96411197ab5b75b9d8e7c4499.
 Experimental branch only; do not deploy via the regular installer or promote to stable.
-Version 1.38.0 on this branch follows the repository versioning rule.
+Version 1.39.0 on this branch follows the repository versioning rule.
 
 ## Run
 
@@ -213,3 +213,11 @@ Protected POST `/api/sensors/onboard` now verifies the existing signed USB proof
 Administrators can export a device's full history at GET `/api/sensors/devices/{id}/records.csv`. The response streams a UTF-8 BOM, the column names and descending sequence numbers from one SQLite snapshot in batches of up to 500 rows. Pagination parameters apply only to the JSON endpoint.
 
 GET `/api/sensors/installer` returns the latest installer metadata or JSON null. GET `/api/sensors/installer/{id}/factory.bin` returns the stored image by ID. These read-only routes use the existing administrator session and disable caching. Building or uploading an installer is outside this change.
+
+### Dashboard and administration (1.39.0)
+
+The snapshot listener now exposes session status, the dashboard, daily coverage and 7/14/30/90-day history. A building account sees its own rooms and cannot request another building's history. Local dates use the host's IANA files under /usr/share/zoneinfo. Install tzdata and restart the prototype after zone updates.
+
+Administrator reads cover audit entries, building accounts, school calendar, report subscriptions, MAX users and active pairing metadata, notification recipients and delivery history. PUT /api/school-calendar is limited to a writable copy. Invalid calendars are rejected before saving. Validation messages for malformed structures can differ from Pydantic.
+
+Run `python migration_inventory.py contract.json` after generating the Python contract. The remaining_endpoints list uses static handler inspection. It estimates HTTP coverage only. Background work, deployment readiness and runtime parity require separate checks.

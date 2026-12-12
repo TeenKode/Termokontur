@@ -12,6 +12,22 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde_json::json;
 use std::{collections::HashMap, error::Error, path::{Path, PathBuf}, sync::Arc, time::{Duration, SystemTime, UNIX_EPOCH}};
 
+#[path = "calendar_write.rs"]
+mod calendar_write;
+#[path = "admin_max.rs"]
+mod admin_max;
+#[path = "admin_read.rs"]
+mod admin_read;
+#[path = "daily.rs"]
+mod daily;
+#[path = "dashboard.rs"]
+mod dashboard;
+#[path = "dashboard_history.rs"]
+mod dashboard_history;
+#[path = "local_time.rs"]
+mod local_time;
+use local_time::{local_zone,local_day,day_bounds};
+
 #[path = "sensor_installer.rs"]
 mod sensor_installer;
 
@@ -41,7 +57,14 @@ fn error(status: StatusCode, detail: &str) -> Response {
     (status, Json(json!({"detail": detail}))).into_response()
 }
 
+type AdminGet = fn(&Connection, i64, &HashMap<String,String>) -> Result<Response,Box<dyn Error+Send+Sync>>;
+
 enum Operation {
+    Session,
+    Daily,
+    Dashboard,
+    History,
+    Admin(AdminGet),
     Rooms,
     Readings,
     Corrections(String),
@@ -157,30 +180,91 @@ fn bounded_query(query:&HashMap<String,String>,name:&str,max:i64,errors:&mut Vec
     parsed
 }
 
+async fn get_session(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult) -> Response {
+    protected(state, method, headers, Some(query), Operation::Session).await
+}
+
+async fn get_daily(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult) -> Response {
+    protected(state, method, headers, Some(query), Operation::Daily).await
+}
+
+async fn get_dashboard(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult) -> Response {
+    protected(state, method, headers, Some(query), Operation::Dashboard).await
+}
+
+async fn get_dashboard_history(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult) -> Response {
+    protected(state, method, headers, Some(query), Operation::History).await
+}
+
+async fn get_audit(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult) -> Response {
+    protected(state, method, headers, Some(query), Operation::Admin(admin_read::audit)).await
+}
+
+async fn get_building_accounts(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult) -> Response {
+    protected(state, method, headers, Some(query), Operation::Admin(admin_read::accounts)).await
+}
+
+async fn get_reports_subscriptions(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult) -> Response {
+    protected(state, method, headers, Some(query), Operation::Admin(admin_read::subscriptions)).await
+}
+
+async fn get_school_calendar(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult, body: Bytes) -> Response {
+    if state.writable && method == Method::PUT {
+        return admin_write(state,headers,body,AdminWrite::Calendar).await;
+    }
+    protected(state, method, headers, Some(query), Operation::Admin(admin_read::calendar)).await
+}
+
+async fn get_max_users(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult) -> Response {
+    protected(state, method, headers, Some(query), Operation::Admin(admin_max::users)).await
+}
+
+async fn get_max_pairing_codes(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult) -> Response {
+    protected(state, method, headers, Some(query), Operation::Admin(admin_max::codes)).await
+}
+
+async fn get_notifications_recipients(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult) -> Response {
+    protected(state, method, headers, Some(query), Operation::Admin(admin_max::recipients)).await
+}
+
+async fn get_notifications_history(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult) -> Response {
+    protected(state, method, headers, Some(query), Operation::Admin(admin_max::history)).await
+}
+
 async fn protected(state: Snapshot, method: Method, headers: HeaderMap, query: Option<QueryResult>, operation: Operation) -> Response {
     if method != Method::GET {
         return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")], Json(json!({"detail":"Method Not Allowed"}))).into_response();
     }
-    let Some(cookie) = cookie(&headers) else {
-        return error(StatusCode::UNAUTHORIZED, "Войдите как администратор");
-    };
+    let cookie = cookie(&headers).unwrap_or_default();
     let result = tokio::task::spawn_blocking(move || -> Result<Response, Box<dyn Error + Send + Sync>> {
         let conn = Connection::open_with_flags(&state.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(Duration::from_secs(15))?;
         conn.pragma_update(None, "query_only", true)?;
         conn.execute_batch("BEGIN")?;
         let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
-        let session = super::auth::session(&conn, &state.secret, &cookie, now)?;
-        if session.get("authenticated").and_then(serde_json::Value::as_bool) != Some(true)
-            || session.get("building").is_some() {
-            return Ok(error(StatusCode::UNAUTHORIZED, "Войдите как администратор"));
+        let mut session = super::auth::session(&conn, &state.secret, &cookie, now)?;
+        let authenticated = session["authenticated"] == true;
+        if matches!(operation, Operation::Session) {
+            if authenticated { session["timezone"] = json!(local_zone(&conn)?); }
+            return Ok(Json(session).into_response());
         }
+        let scoped = matches!(operation, Operation::Dashboard | Operation::History | Operation::Daily);
+        let building = session.get("building");
+        if !authenticated || building.is_some() && (!scoped || building.and_then(|v| v.as_str()).is_none_or(str::is_empty)) {
+            return Ok(error(StatusCode::UNAUTHORIZED, if scoped {"Войдите в панель"} else {"Войдите как администратор"}));
+        }
+        let scope = building.and_then(|v|v.as_str()).unwrap_or("");
         let query = match query {
             Some(Ok(Query(q))) => q,
             Some(Err(_)) => return Ok(error(StatusCode::UNPROCESSABLE_ENTITY, "Invalid query")),
             None => HashMap::new(),
         };
         match operation {
+            Operation::Session => unreachable!(),
+            Operation::Admin(read) => read(&conn,now,&query),
+            Operation::Dashboard => dashboard::dashboard(&conn,now,scope),
+            Operation::History => dashboard_history::history(&conn,now,scope,&query),
+            Operation::Daily => Ok(Json(daily::summary(&conn,now,scope)?).into_response()),
             Operation::Rooms => {
                 let include = match query.get("include_inactive") {
                     None => false,
@@ -494,6 +578,7 @@ enum AdminWrite {
     FactoryPrepare,
     SensorOnboard,
     SensorSetup,
+    Calendar,
 }
 
 impl AdminWrite {
@@ -515,24 +600,25 @@ impl AdminWrite {
             Self::FactoryPrepare => "/api/sensors/usb/prepare",
             Self::SensorOnboard => "/api/sensors/onboard",
             Self::SensorSetup => "/api/sensors/defaults",
+            Self::Calendar => "/api/school-calendar",
         }
     }
 
     fn method(&self) -> &'static str {
-        match self { Self::PatchRoom(_) | Self::SensorPatch(_) => "PATCH", Self::SensorConfig(_) | Self::DebugQueue(_) | Self::SensorOta(_,_) | Self::SensorMqttConfig | Self::SensorSetup => "PUT", Self::DebugCancel(_,_) => "DELETE", _ => "POST" }
+        match self { Self::PatchRoom(_) | Self::SensorPatch(_) => "PATCH", Self::SensorConfig(_) | Self::DebugQueue(_) | Self::SensorOta(_,_) | Self::SensorMqttConfig | Self::SensorSetup | Self::Calendar => "PUT", Self::DebugCancel(_,_) => "DELETE", _ => "POST" }
     }
 
     fn target(&self) -> String {
         match self { Self::PatchRoom(id)=>format!("room_id={id}").chars().take(200).collect(), Self::SensorConfig(id)|Self::SensorPatch(id)|Self::DebugQueue(id)|Self::DebugCancel(id,_)|Self::SensorRekey(id)|Self::SensorOta(id,_)=>format!("device={id}").chars().take(200).collect(), _=>String::new() }
     }
 
-    fn response(&self, conn: &Connection, body: &[u8]) -> Result<Response, Box<dyn Error>> {
+    fn response(&self, conn: &Connection, body: &[u8], now: i64) -> Result<Response, Box<dyn Error>> {
         let input = match self {
             Self::ManualReading => manual_payload(body),
             Self::CreateRoom => room_create_payload(body),
             Self::PatchRoom(_) => patch_payload(body),
             Self::BulkRooms => bulk_payload(body),
-            Self::SensorConfig(_) | Self::SensorPatch(_) | Self::DebugQueue(_) | Self::SensorCreate | Self::SensorMqttConfig | Self::ClaimApprove(_) | Self::FactoryPrepare | Self::SensorSetup | Self::SensorOnboard => room_object(body).map(serde_json::Value::Object),
+            Self::SensorConfig(_) | Self::SensorPatch(_) | Self::DebugQueue(_) | Self::SensorCreate | Self::SensorMqttConfig | Self::ClaimApprove(_) | Self::FactoryPrepare | Self::Calendar | Self::SensorSetup | Self::SensorOnboard => room_object(body).map(serde_json::Value::Object),
             Self::DebugCancel(_,_) | Self::SensorRekey(_) | Self::SensorOta(_,_) | Self::ClaimReject(_) => Ok(json!({})),
         };
         let input = match input {
@@ -615,6 +701,7 @@ impl AdminWrite {
                 let (status,body)=if matches!(self,Self::ClaimApprove(_)){super::sensor_identity::approve_claim(conn,fp,input.as_object().ok_or("invalid claim")?)?}else{super::sensor_identity::reject(conn,fp)?};
                 Ok((StatusCode::from_u16(status)?,Json(body)).into_response())
             }
+            Self::Calendar => calendar_write::save(conn,&input,now).map_err(|err|err as Box<dyn Error>),
             Self::SensorSetup => {
                 let (status,body)=super::sensor_setup::save(conn,input.as_object().ok_or("invalid setup input")?)?;
                 let mut response=(StatusCode::from_u16(status)?,Json(body)).into_response();
@@ -673,7 +760,7 @@ fn admin_on_copy(state: Snapshot, headers: HeaderMap, body: Bytes, operation: Ad
     let response = if body.len() > 65536 {
         error(StatusCode::PAYLOAD_TOO_LARGE,"Request body too large")
     } else {
-        operation.response(&tx,&body)?
+        operation.response(&tx,&body,now)?
     };
     if response.status().is_success() { tx.commit()?; } else { tx.rollback()?; }
     // Match Python's separate, best-effort operational audit. Never log bodies,
@@ -971,6 +1058,18 @@ pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dy
     } else { path };
     let state = Snapshot { path: path.canonicalize()?, secret: Arc::from(secret), writable };
     let api = Router::new().route("/api/rooms", any(rooms))
+        .route("/api/session", any(get_session))
+        .route("/api/daily", any(get_daily))
+        .route("/api/dashboard", any(get_dashboard))
+        .route("/api/dashboard/history", any(get_dashboard_history))
+        .route("/api/audit", any(get_audit))
+        .route("/api/building-accounts", any(get_building_accounts))
+        .route("/api/reports/subscriptions", any(get_reports_subscriptions))
+        .route("/api/school-calendar", any(get_school_calendar))
+        .route("/api/max/users", any(get_max_users))
+        .route("/api/max/pairing-codes", any(get_max_pairing_codes))
+        .route("/api/notifications/recipients", any(get_notifications_recipients))
+        .route("/api/notifications/history", any(get_notifications_history))
         .route("/api/sensors/installer", any(sensor_installer::installer))
         .route("/api/sensors/installer/{id}/factory.bin", any(sensor_installer::installer_image))
         .route("/api/sensors/devices/{id}/records.csv", any(sensor_csv))
