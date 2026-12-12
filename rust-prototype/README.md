@@ -2,7 +2,7 @@
 
 Baseline: Python 1.5.54, commit 461673ceeed111c96411197ab5b75b9d8e7c4499.
 Experimental branch only; do not deploy via the regular installer or promote to stable.
-Version 1.37.0 on this branch follows the repository versioning rule.
+Version 1.38.0 on this branch follows the repository versioning rule.
 
 ## Run
 
@@ -207,3 +207,9 @@ Administrative claims listing, approval, rejection and USB board checks now have
 Administrator GET/PUT `/api/sensors/defaults` and GET `/api/sensors/usb/options` now validate factory profiles, preserve a password only for the same SSID, normalize IPv4 DNS, reset configuration version and return no-store responses. The password is omitted from the defaults response and available only in authenticated USB options. CI compares profile reads, writes and errors with Python on synthetic snapshots.
 
 Protected POST `/api/sensors/onboard` now verifies the existing signed USB proof, supports explicit and journal-based archive adoption, keeps device IDs and measurement history, and defers sensor-type changes until device proof. Failed requests roll back challenge consumption and identity changes. CI includes a synthetic archive fixture and replay checks. MQTT remains unchanged.
+
+### Sensor downloads (1.38.0)
+
+Administrators can export a device's full history at GET `/api/sensors/devices/{id}/records.csv`. The response streams a UTF-8 BOM, the column names and descending sequence numbers from one SQLite snapshot in batches of up to 500 rows. Pagination parameters apply only to the JSON endpoint.
+
+GET `/api/sensors/installer` returns the latest installer metadata or JSON null. GET `/api/sensors/installer/{id}/factory.bin` returns the stored image by ID. These read-only routes use the existing administrator session and disable caching. Building or uploading an installer is outside this change.

@@ -1,5 +1,7 @@
 """HTTP parity for protected room catalog on a synthetic offline copy."""
 from contextlib import closing
+import csv
+import io
 import hashlib
 import os
 from pathlib import Path
@@ -55,6 +57,22 @@ def main():
             ])
             conn.execute("INSERT INTO sensor_firmware(version,model,sha256,image,created_at) VALUES(?,?,?,?,?)",
                          ("test-firmware","c3-sht40-v1","0"*64,b"synthetic","2026-01-01"))
+
+            # Exercise binary responses and selection by latest installer ID.
+            conn.executemany("INSERT INTO sensor_installers(id,version,sha256,source_commit,image,created_at) VALUES(?,?,?,?,?,?)", [
+                (1,"9.0.0","a"*64,"older",b"old\x00image","2026-01-01"),
+                (2,"1.0.0","b"*64,"latest-id",bytes(range(256)),"2026-01-02"),
+            ])
+            # Cross the CSV fetchmany(500) boundary and include CSV quoting,
+            # Unicode, nulls, numeric formatting and records from an old room.
+            conn.execute("INSERT INTO sensor_devices(id,name,room_id,enrollment_until,config,created_at) VALUES('csv-fixture','CSV',1,0,?,'2026-01-01')", (Config().model_dump_json(),))
+            conn.executemany("INSERT INTO sensor_records(device_id,seq,room_id,measured_at,received_at,boot_id,uptime_s,time_quality,temperature,humidity,battery_mv,interval_s,error,fingerprint) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [
+                ("csv-fixture",seq,2 if seq==502 else 1,None if seq==501 else 1700000000+seq,
+                 1700001000+seq,"csv-boot",seq,"unknown" if seq==501 else "sntp",
+                 None if seq==501 else -0.25, None if seq==501 else 45.0,0,1800,
+                 'ошибка,"строка"\r\nещё' if seq==501 else "",f"csv-{seq}")
+                for seq in range(1,503)
+            ])
 
             config=Config().model_dump_json()
             previous=Config(version=2,send_s=3600,measure_s=60).model_dump_json()
@@ -165,6 +183,52 @@ def main():
                             expected=python.get(path,headers=headers)
                             actual=rust.get(path,headers=headers)
                             assert (actual.status_code,actual.json())==(expected.status_code,expected.json()),(path,actual.status_code,actual.json(),expected.status_code,expected.json())
+                    for token in (None,admin,viewer,revoked,"invalid"):
+                        headers={} if token is None else {"Cookie":"tk_session="+token}
+                        for device,query in (
+                            ("sensor-test",""),("csv-fixture",""),("waiting",""),
+                            ("retired",""),("unknown",""),
+                            # CSV has no query parameters: pagination and filters
+                            # (including malformed values) must be ignored.
+                            ("csv-fixture","?limit=1&before_seq=2&room_id=1"),
+                            ("csv-fixture","?limit=bad&before_seq=bad"),
+                        ):
+                            path=f"/api/sensors/devices/{device}/records.csv"+query
+                            actual,expected=rust.get(path,headers=headers),python.get(path,headers=headers)
+                            assert actual.status_code==expected.status_code,(path,actual.status_code,expected.status_code)
+                            for name in ("content-type","cache-control","x-content-type-options","x-frame-options","referrer-policy","content-security-policy"):
+                                assert actual.headers.get(name)==expected.headers.get(name),(path,name)
+                            if expected.status_code==200:
+                                assert actual.content==expected.content,(path,actual.content[:200],expected.content[:200])
+                                assert actual.headers["content-disposition"]==expected.headers["content-disposition"]==f'attachment; filename="{device}.csv"'
+                                assert actual.headers["cache-control"]=="no-store"
+                                assert actual.content.startswith(b"\xef\xbb\xbf")
+                                rows=list(csv.reader(io.StringIO(actual.content.decode("utf-8-sig"),newline="")))
+                                assert rows[0]==["seq","measured_at","received_at","time_quality","temperature","humidity","battery_mv","error"]
+                                if device=="csv-fixture":
+                                    assert len(rows)==503 and rows[1][0]=="502" and rows[-1][0]=="1"
+                                    assert rows[2]==["501","","1700001501","unknown","","","0",'ошибка,"строка"\r\nещё']
+                                elif device in ("waiting","retired"):
+                                    assert len(rows)==1
+                            else:
+                                assert actual.json()==expected.json(),(path,actual.json(),expected.json())
+                        for path in ("/api/sensors/installer","/api/sensors/installer/1/factory.bin",
+                                     "/api/sensors/installer/2/factory.bin","/api/sensors/installer/999/factory.bin",
+                                     "/api/sensors/installer/bad/factory.bin"):
+                            actual,expected=rust.get(path,headers=headers),python.get(path,headers=headers)
+                            assert actual.status_code==expected.status_code,(path,actual.status_code,expected.status_code)
+                            for name in ("content-type","cache-control","x-content-type-options","x-frame-options","referrer-policy","content-security-policy"):
+                                assert actual.headers.get(name)==expected.headers.get(name),(path,name)
+                            if expected.status_code==200 and path.endswith("factory.bin"):
+                                assert actual.content==expected.content==(b"old\x00image" if "/1/" in path else bytes(range(256)))
+                                assert actual.headers["content-type"]=="application/octet-stream"
+                                assert actual.headers["cache-control"]=="no-store"
+                            else:
+                                assert actual.json()==expected.json(),(path,actual.json(),expected.json())
+                                if expected.status_code==200:
+                                    assert actual.json()==dict(id=2,version="1.0.0",sha256="b"*64,source_commit="latest-id",size=256)
+                    print("Protected sensor CSV and installer read parity passed")
+
                     for method in ("POST", "PATCH", "DELETE", "OPTIONS"):
                         # POST /api/rooms exists in Python but writes are deliberately
                         # absent from this experimental Rust server.
