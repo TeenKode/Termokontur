@@ -417,6 +417,9 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
                     assert expected.status_code == actual.status_code == 401
                     assert "detail" in expected.json() and "detail" in actual.json()
                 print("School calendar write parity passed")
+                import admin_writes_parity, assignment_parity
+                for suite in (admin_writes_parity, assignment_parity):
+                    suite.compare(python, rust, admin, viewer, revoked, source, destination)
                 for token, origin, payload in [
                     (None, None, {"room_id":1,"value":21}),
                     (viewer, None, {"room_id":1,"value":21}),

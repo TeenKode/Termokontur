@@ -2,7 +2,7 @@
 
 Baseline: Python 1.5.54, commit 461673ceeed111c96411197ab5b75b9d8e7c4499.
 Experimental branch only; do not deploy via the regular installer or promote to stable.
-Version 1.39.0 on this branch follows the repository versioning rule.
+Version 1.40.0 on this branch follows the repository versioning rule.
 
 ## Run
 
@@ -221,3 +221,7 @@ The snapshot listener now exposes session status, the dashboard, daily coverage 
 Administrator reads cover audit entries, building accounts, school calendar, report subscriptions, MAX users and active pairing metadata, notification recipients and delivery history. PUT /api/school-calendar is limited to a writable copy. Invalid calendars are rejected before saving. Validation messages for malformed structures can differ from Pydantic.
 
 Run `python migration_inventory.py contract.json` after generating the Python contract. The remaining_endpoints list uses static handler inspection. It estimates HTTP coverage only. Background work, deployment readiness and runtime parity require separate checks.
+
+### MAX administration and report scheduling (1.40.0)
+
+On a writable copy, administrators can create, pause, resume and delete report subscriptions, issue single and bulk pairing codes (JSON or CSV), revoke codes, remove bindings, assign rooms, and queue notifications. A repeated notification request with the same ID and payload returns the existing batch. Assignments optionally queue one message for newly added rooms. These routes only write to the disposable database. They do not contact MAX or start delivery workers.

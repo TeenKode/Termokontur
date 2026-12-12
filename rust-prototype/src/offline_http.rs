@@ -12,6 +12,14 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde_json::json;
 use std::{collections::HashMap, error::Error, path::{Path, PathBuf}, sync::Arc, time::{Duration, SystemTime, UNIX_EPOCH}};
 
+#[path = "assignments.rs"]
+mod assignments;
+#[path = "notify.rs"]
+mod notify;
+#[path = "pairing.rs"]
+mod pairing;
+#[path = "subscriptions.rs"]
+mod subscriptions;
 #[path = "calendar_write.rs"]
 mod calendar_write;
 #[path = "admin_max.rs"]
@@ -85,6 +93,23 @@ enum Operation {
 }
 
 type QueryResult = Result<Query<HashMap<String, String>>, axum::extract::rejection::QueryRejection>;
+
+fn input_bool(value: &serde_json::Value) -> Option<bool> {
+    use serde_json::Value;
+    match value {
+        Value::Bool(value) => Some(*value),
+        Value::Number(n) if n.as_i64() == Some(0) => Some(false),
+        Value::Number(n) if n.as_i64() == Some(1) => Some(true),
+        Value::Number(n) if n.as_f64() == Some(0.0) => Some(false),
+        Value::Number(n) if n.as_f64() == Some(1.0) => Some(true),
+        Value::String(s) => match s.to_ascii_lowercase().as_str() {
+            "1" | "true" | "t" | "yes" | "y" | "on" => Some(true),
+            "0" | "false" | "f" | "no" | "n" | "off" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
 
 fn integer(value: &str) -> Option<i64> {
     let value = value.trim();
@@ -204,7 +229,10 @@ async fn get_building_accounts(State(state): State<Snapshot>, method: Method, he
     protected(state, method, headers, Some(query), Operation::Admin(admin_read::accounts)).await
 }
 
-async fn get_reports_subscriptions(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult) -> Response {
+async fn get_reports_subscriptions(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult, body: Bytes) -> Response {
+    if state.writable && method == Method::POST {
+        return admin_write(state,headers,body,AdminWrite::SubscriptionCreate).await;
+    }
     protected(state, method, headers, Some(query), Operation::Admin(admin_read::subscriptions)).await
 }
 
@@ -219,7 +247,10 @@ async fn get_max_users(State(state): State<Snapshot>, method: Method, headers: H
     protected(state, method, headers, Some(query), Operation::Admin(admin_max::users)).await
 }
 
-async fn get_max_pairing_codes(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult) -> Response {
+async fn get_max_pairing_codes(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult, body: Bytes) -> Response {
+    if state.writable && method == Method::POST {
+        return admin_write(state,headers,body,AdminWrite::PairingBulk(false)).await;
+    }
     protected(state, method, headers, Some(query), Operation::Admin(admin_max::codes)).await
 }
 
@@ -229,6 +260,44 @@ async fn get_notifications_recipients(State(state): State<Snapshot>, method: Met
 
 async fn get_notifications_history(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult) -> Response {
     protected(state, method, headers, Some(query), Operation::Admin(admin_max::history)).await
+}
+
+async fn subscription(State(state): State<Snapshot>, method: Method, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>, body: Bytes) -> Response {
+    if !state.writable { return error(StatusCode::NOT_FOUND,"Not Found"); }
+    if method == Method::PATCH { return admin_write(state,headers,body,AdminWrite::SubscriptionPatch(id)).await; }
+    if method == Method::DELETE { return admin_write(state,headers,body,AdminWrite::SubscriptionDelete(id)).await; }
+    (StatusCode::METHOD_NOT_ALLOWED,[(header::ALLOW,"PATCH, DELETE")],Json(json!({"detail":"Method Not Allowed"}))).into_response()
+}
+
+async fn pairing_csv(State(state): State<Snapshot>, method: Method, headers: HeaderMap, body: Bytes) -> Response {
+    if !state.writable { return error(StatusCode::NOT_FOUND,"Not Found"); }
+    if method == Method::POST { return admin_write(state,headers,body,AdminWrite::PairingBulk(true)).await; }
+    (StatusCode::METHOD_NOT_ALLOWED,[(header::ALLOW,"POST")],Json(json!({"detail":"Method Not Allowed"}))).into_response()
+}
+
+async fn room_pairing(State(state): State<Snapshot>, method: Method, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>, body: Bytes) -> Response {
+    if !state.writable { return error(StatusCode::NOT_FOUND,"Not Found"); }
+    if method == Method::POST { return admin_write(state,headers,body,AdminWrite::PairingIssue(id)).await; }
+    if method == Method::DELETE { return admin_write(state,headers,body,AdminWrite::PairingRevoke(id)).await; }
+    (StatusCode::METHOD_NOT_ALLOWED,[(header::ALLOW,"POST, DELETE")],Json(json!({"detail":"Method Not Allowed"}))).into_response()
+}
+
+async fn unbind(State(state): State<Snapshot>, method: Method, headers: HeaderMap, axum::extract::Path((id,user)): axum::extract::Path<(String,String)>, body: Bytes) -> Response {
+    if !state.writable { return error(StatusCode::NOT_FOUND,"Not Found"); }
+    if method == Method::DELETE { return admin_write(state,headers,body,AdminWrite::Unbind(id,user)).await; }
+    (StatusCode::METHOD_NOT_ALLOWED,[(header::ALLOW,"DELETE")],Json(json!({"detail":"Method Not Allowed"}))).into_response()
+}
+
+async fn assign_rooms(State(state): State<Snapshot>, method: Method, headers: HeaderMap, axum::extract::Path(user): axum::extract::Path<String>, body: Bytes) -> Response {
+    if !state.writable { return error(StatusCode::NOT_FOUND,"Not Found"); }
+    if method == Method::PUT { return admin_write(state,headers,body,AdminWrite::Assign(user)).await; }
+    (StatusCode::METHOD_NOT_ALLOWED,[(header::ALLOW,"PUT")],Json(json!({"detail":"Method Not Allowed"}))).into_response()
+}
+
+async fn send_notification(State(state): State<Snapshot>, method: Method, headers: HeaderMap, body: Bytes) -> Response {
+    if !state.writable { return error(StatusCode::NOT_FOUND,"Not Found"); }
+    if method == Method::POST { return admin_write(state,headers,body,AdminWrite::Notify).await; }
+    (StatusCode::METHOD_NOT_ALLOWED,[(header::ALLOW,"POST")],Json(json!({"detail":"Method Not Allowed"}))).into_response()
 }
 
 async fn protected(state: Snapshot, method: Method, headers: HeaderMap, query: Option<QueryResult>, operation: Operation) -> Response {
@@ -561,6 +630,15 @@ fn bulk_payload(body: &[u8]) -> Result<serde_json::Value, Vec<serde_json::Value>
 }
 
 enum AdminWrite {
+    SubscriptionCreate,
+    SubscriptionPatch(String),
+    SubscriptionDelete(String),
+    PairingBulk(bool),
+    PairingIssue(String),
+    PairingRevoke(String),
+    Unbind(String,String),
+    Assign(String),
+    Notify,
     ManualReading,
     CreateRoom,
     PatchRoom(String),
@@ -584,6 +662,14 @@ enum AdminWrite {
 impl AdminWrite {
     fn route(&self) -> &'static str {
         match self {
+            Self::SubscriptionCreate => "/api/reports/subscriptions",
+            Self::SubscriptionPatch(_) | Self::SubscriptionDelete(_) => "/api/reports/subscriptions/{subscription_id}",
+            Self::PairingBulk(false) => "/api/max/pairing-codes",
+            Self::PairingBulk(true) => "/api/max/pairing-codes.csv",
+            Self::PairingIssue(_) | Self::PairingRevoke(_) => "/api/rooms/{room_id}/pairing",
+            Self::Unbind(_,_) => "/api/rooms/{room_id}/max-bindings/{user_id}",
+            Self::Assign(_) => "/api/max/users/{user_id}/rooms",
+            Self::Notify => "/api/notifications/send",
             Self::ManualReading => "/api/readings",
             Self::CreateRoom => "/api/rooms",
             Self::PatchRoom(_) => "/api/rooms/{room_id}",
@@ -605,15 +691,24 @@ impl AdminWrite {
     }
 
     fn method(&self) -> &'static str {
-        match self { Self::PatchRoom(_) | Self::SensorPatch(_) => "PATCH", Self::SensorConfig(_) | Self::DebugQueue(_) | Self::SensorOta(_,_) | Self::SensorMqttConfig | Self::SensorSetup | Self::Calendar => "PUT", Self::DebugCancel(_,_) => "DELETE", _ => "POST" }
+        match self {
+            Self::SubscriptionDelete(_) | Self::PairingRevoke(_) | Self::Unbind(_,_) => "DELETE",
+            Self::Assign(_) => "PUT",
+            Self::SubscriptionPatch(_) | Self::PatchRoom(_) | Self::SensorPatch(_) => "PATCH", Self::SensorConfig(_) | Self::DebugQueue(_) | Self::SensorOta(_,_) | Self::SensorMqttConfig | Self::SensorSetup | Self::Calendar => "PUT", Self::DebugCancel(_,_) => "DELETE", _ => "POST" }
     }
 
     fn target(&self) -> String {
-        match self { Self::PatchRoom(id)=>format!("room_id={id}").chars().take(200).collect(), Self::SensorConfig(id)|Self::SensorPatch(id)|Self::DebugQueue(id)|Self::DebugCancel(id,_)|Self::SensorRekey(id)|Self::SensorOta(id,_)=>format!("device={id}").chars().take(200).collect(), _=>String::new() }
+        match self {
+            Self::SubscriptionPatch(id) | Self::SubscriptionDelete(id) => format!("subscription_id={id}").chars().take(200).collect(),
+            Self::Assign(user) => format!("user_id={user}").chars().take(200).collect(),
+            Self::Unbind(id,user) => format!("room_id={id}, user_id={user}").chars().take(200).collect(),
+            Self::PairingIssue(id) | Self::PairingRevoke(id) | Self::PatchRoom(id)=>format!("room_id={id}").chars().take(200).collect(), Self::SensorConfig(id)|Self::SensorPatch(id)|Self::DebugQueue(id)|Self::DebugCancel(id,_)|Self::SensorRekey(id)|Self::SensorOta(id,_)=>format!("device={id}").chars().take(200).collect(), _=>String::new() }
     }
 
     fn response(&self, conn: &Connection, body: &[u8], now: i64) -> Result<Response, Box<dyn Error>> {
         let input = match self {
+            Self::SubscriptionCreate | Self::SubscriptionPatch(_) | Self::PairingBulk(_) | Self::Assign(_) | Self::Notify => room_object(body).map(serde_json::Value::Object),
+            Self::SubscriptionDelete(_) | Self::PairingIssue(_) | Self::PairingRevoke(_) | Self::Unbind(_,_) => Ok(json!({})),
             Self::ManualReading => manual_payload(body),
             Self::CreateRoom => room_create_payload(body),
             Self::PatchRoom(_) => patch_payload(body),
@@ -626,6 +721,15 @@ impl AdminWrite {
             Err(errors) => return Ok(invalid(errors)),
         };
         match self {
+            Self::SubscriptionCreate => subscriptions::create(conn,&input),
+            Self::SubscriptionPatch(id) => subscriptions::change(conn,id,Some(&input)),
+            Self::SubscriptionDelete(id) => subscriptions::change(conn,id,None),
+            Self::Assign(user) => assignments::assign(conn,user,&input),
+            Self::Notify => notify::send(conn,&input,now),
+            Self::PairingBulk(csv) => pairing::bulk(conn,&input,*csv),
+            Self::PairingIssue(id) => pairing::room(conn,id,None,true),
+            Self::PairingRevoke(id) => pairing::room(conn,id,None,false),
+            Self::Unbind(id,user) => pairing::room(conn,id,Some(user),false),
             Self::ManualReading => {
                 let result = super::offline_write::add_reading_on(conn,&input)?;
                 match result.get("error").and_then(serde_json::Value::as_str) {
@@ -1058,6 +1162,12 @@ pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dy
     } else { path };
     let state = Snapshot { path: path.canonicalize()?, secret: Arc::from(secret), writable };
     let api = Router::new().route("/api/rooms", any(rooms))
+        .route("/api/reports/subscriptions/{id}", any(subscription))
+        .route("/api/max/pairing-codes.csv", any(pairing_csv))
+        .route("/api/rooms/{id}/pairing", any(room_pairing))
+        .route("/api/rooms/{id}/max-bindings/{user}", any(unbind))
+        .route("/api/max/users/{user}/rooms", any(assign_rooms))
+        .route("/api/notifications/send", any(send_notification))
         .route("/api/session", any(get_session))
         .route("/api/daily", any(get_daily))
         .route("/api/dashboard", any(get_dashboard))
