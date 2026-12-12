@@ -36,6 +36,12 @@ mod dashboard_history;
 mod local_time;
 use local_time::{local_zone,local_day,day_bounds};
 
+#[path = "firmware_http.rs"]
+mod firmware_http;
+#[path = "firmware_store.rs"]
+mod firmware_store;
+#[path = "firmware_kit.rs"]
+mod firmware_kit;
 #[path = "sensor_installer.rs"]
 mod sensor_installer;
 
@@ -84,6 +90,8 @@ enum Operation {
     InstallerImage(String),
     SensorEvents(String),
     SensorFirmware,
+    UploadPermit,
+    Bundle(Option<(String,String)>),
     SensorMqtt,
     SensorClaims,
     SensorBoard(String),
@@ -189,7 +197,8 @@ async fn sensor_boot_debug(State(state):State<Snapshot>,method:Method,headers:He
     }
     protected(state,method,headers,None,Operation::SensorBootDebug(id)).await
 }
-async fn sensor_firmware(State(state):State<Snapshot>,method:Method,headers:HeaderMap)->Response {
+async fn sensor_firmware(State(state):State<Snapshot>,method:Method,headers:HeaderMap,request:axum::extract::Request)->Response {
+    if state.writable && method==Method::POST { return firmware_http::upload(state,headers,request,false).await; }
     protected(state,method,headers,None,Operation::SensorFirmware).await
 }
 
@@ -454,6 +463,8 @@ async fn protected(state: Snapshot, method: Method, headers: HeaderMap, query: O
                 let data=super::sensor_mqtt::public(&conn).map_err(|_|"Unable to read MQTT settings")?;
                 Ok(Json(data).into_response())
             }
+            Operation::UploadPermit => Ok(StatusCode::NO_CONTENT.into_response()),
+            Operation::Bundle(selection) => firmware_store::bundled(&conn,selection.as_ref().map(|(v,t)|(v.as_str(),t.as_str()))),
             Operation::SensorFirmware=>{
                 let rows=super::sensor_read::firmware(&conn).map_err(|_|"Unable to read firmware metadata")?;
                 Ok(Json(json!(rows)).into_response())
@@ -630,6 +641,7 @@ fn bulk_payload(body: &[u8]) -> Result<serde_json::Value, Vec<serde_json::Value>
 }
 
 enum AdminWrite {
+    Upload(bool),
     SubscriptionCreate,
     SubscriptionPatch(String),
     SubscriptionDelete(String),
@@ -662,6 +674,8 @@ enum AdminWrite {
 impl AdminWrite {
     fn route(&self) -> &'static str {
         match self {
+            Self::Upload(true) => "/api/sensors/installer",
+            Self::Upload(false) => "/api/sensors/firmware",
             Self::SubscriptionCreate => "/api/reports/subscriptions",
             Self::SubscriptionPatch(_) | Self::SubscriptionDelete(_) => "/api/reports/subscriptions/{subscription_id}",
             Self::PairingBulk(false) => "/api/max/pairing-codes",
@@ -707,6 +721,7 @@ impl AdminWrite {
 
     fn response(&self, conn: &Connection, body: &[u8], now: i64) -> Result<Response, Box<dyn Error>> {
         let input = match self {
+            Self::Upload(_) => Ok(json!(null)),
             Self::SubscriptionCreate | Self::SubscriptionPatch(_) | Self::PairingBulk(_) | Self::Assign(_) | Self::Notify => room_object(body).map(serde_json::Value::Object),
             Self::SubscriptionDelete(_) | Self::PairingIssue(_) | Self::PairingRevoke(_) | Self::Unbind(_,_) => Ok(json!({})),
             Self::ManualReading => manual_payload(body),
@@ -721,6 +736,7 @@ impl AdminWrite {
             Err(errors) => return Ok(invalid(errors)),
         };
         match self {
+            Self::Upload(installer) => firmware_store::upload(conn,body,*installer),
             Self::SubscriptionCreate => subscriptions::create(conn,&input),
             Self::SubscriptionPatch(id) => subscriptions::change(conn,id,Some(&input)),
             Self::SubscriptionDelete(id) => subscriptions::change(conn,id,None),
@@ -861,7 +877,7 @@ fn admin_on_copy(state: Snapshot, headers: HeaderMap, body: Bytes, operation: Ad
         return Ok(error(StatusCode::UNAUTHORIZED,"Войдите как администратор"));
     }
     if !verify_origin(&headers) { return Ok(error(StatusCode::FORBIDDEN,"Недопустимый источник запроса")); }
-    let response = if body.len() > 65536 {
+    let response = if body.len() > 65536 && !matches!(operation, AdminWrite::Upload(_)) {
         error(StatusCode::PAYLOAD_TOO_LARGE,"Request body too large")
     } else {
         operation.response(&tx,&body,now)?
@@ -1180,12 +1196,14 @@ pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dy
         .route("/api/max/pairing-codes", any(get_max_pairing_codes))
         .route("/api/notifications/recipients", any(get_notifications_recipients))
         .route("/api/notifications/history", any(get_notifications_history))
-        .route("/api/sensors/installer", any(sensor_installer::installer))
+        .route("/api/sensors/installer", any(sensor_installer::installer).layer(axum::extract::DefaultBodyLimit::max(firmware_http::MAX_KIT+65536)))
         .route("/api/sensors/installer/{id}/factory.bin", any(sensor_installer::installer_image))
         .route("/api/sensors/devices/{id}/records.csv", any(sensor_csv))
         .route("/api/sensors/devices/{id}/records",any(sensor_records))
         .route("/api/sensors/devices/{id}/events",any(sensor_events))
         .route("/api/sensors/firmware",any(sensor_firmware))
+        .route("/api/sensors/firmware/bundled",any(firmware_http::bundle))
+        .route("/api/sensors/firmware/bundled/{version}/{target}",any(firmware_http::download))
         .route("/api/sensors/devices",any(sensor_devices))
         .route("/api/sensors/mqtt",any(sensor_mqtt))
         .route("/api/sensors/enroll",any(sensor_enroll))

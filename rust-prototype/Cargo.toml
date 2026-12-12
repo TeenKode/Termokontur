@@ -1,6 +1,6 @@
 [package]
 name = "termokontur-prototype"
-version = "1.40.0"
+version = "1.41.0"
 edition = "2021"
 publish = false
 
@@ -8,7 +8,8 @@ publish = false
 ring = "0.17"
 openssl = "=0.10.82"
 rumqttc = { version = "=0.25.1", default-features = false, features = ["use-native-tls"] }
-axum = "0.8"
+axum = { version = "0.8", features = ["multipart"] }
+zip = { version = "4.6", default-features = false, features = ["deflate"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync"] }
 tokio-stream = "0.1"
 tz-rs = "=0.7.3"
