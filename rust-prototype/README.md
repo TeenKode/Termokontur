@@ -2,7 +2,7 @@
 
 Baseline: Python 1.5.54, commit 461673ceeed111c96411197ab5b75b9d8e7c4499.
 Experimental branch only; do not deploy via the regular installer or promote to stable.
-Version 1.40.0 on this branch follows the repository versioning rule.
+Version 1.41.0 on this branch follows the repository versioning rule.
 
 ## Run
 
@@ -225,3 +225,9 @@ Run `python migration_inventory.py contract.json` after generating the Python co
 ### MAX administration and report scheduling (1.40.0)
 
 On a writable copy, administrators can create, pause, resume and delete report subscriptions, issue single and bulk pairing codes (JSON or CSV), revoke codes, remove bindings, assign rooms, and queue notifications. A repeated notification request with the same ID and payload returns the existing batch. Assignments optionally queue one message for newly added rooms. These routes only write to the disposable database. They do not contact MAX or start delivery workers.
+
+### Firmware files (1.41.0)
+
+Writable copies accept multipart uploads under the field `file` at POST /api/sensors/installer (ZIP, up to 16 MiB) and POST /api/sensors/firmware (application binary, up to 0x1C0000 bytes). The installer checks manifest integrity, project and chip identifiers, partition layout and blank setup regions. Nothing is extracted to disk or flashed to hardware.
+
+GET /api/sensors/firmware/bundled and its versioned binary routes resolve the matching package from the firmware directory beside the snapshot or the installer table. No network download is initiated.

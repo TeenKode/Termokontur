@@ -31,7 +31,7 @@ def normalize_path(path: str) -> str:
         path = path.rstrip("/")
     parts = []
     for part in path.split("/"):
-        if (part.startswith("{") and part.endswith("}")) or part.startswith(":"):
+        if (part.startswith("{") and "}" in part) or part.startswith(":"):
             parts.append("{}")
         elif part.startswith("<") and part.endswith(">"):
             parts.append("{}")
@@ -113,7 +113,7 @@ def _handler_methods(handler: str, functions: dict[str, str], seen: set[str] | N
 
 
 def rust_routes(root: Path) -> list[dict[str, Any]]:
-    source_paths = [root / "src" / "main.rs", root / "src" / "offline_http.rs", root / "src" / "sensor_installer.rs"]
+    source_paths = [root / "src" / "main.rs", root / "src" / "offline_http.rs", root / "src" / "sensor_installer.rs", root / "src" / "firmware_http.rs"]
     sources = [path.read_text(encoding="utf-8") for path in source_paths if path.exists()]
     functions = _functions(sources)
     routes: list[dict[str, Any]] = []

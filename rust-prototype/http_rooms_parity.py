@@ -1113,6 +1113,8 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
                             assert datetime.fromisoformat(obj["reading"].pop("observed_at")).utcoffset().total_seconds() == 0
                     assert (actual.status_code,a) == (expected.status_code,e), (data,actual.status_code,a,expected.status_code,e)
                 print("Protected HA ingest and external ID parity passed")
+                import firmware_parity
+                firmware_parity.compare(python,rust,admin,viewer,revoked,source,destination)
         finally:
             server.terminate()
             server.wait(timeout=10)
