@@ -12,6 +12,9 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde_json::json;
 use std::{collections::HashMap, error::Error, path::{Path, PathBuf}, sync::Arc, time::{Duration, SystemTime, UNIX_EPOCH}};
 
+#[path = "sensor_installer.rs"]
+mod sensor_installer;
+
 #[derive(Clone)]
 struct Snapshot {
     path: PathBuf,
@@ -45,6 +48,9 @@ enum Operation {
     ExportRooms,
     ExportReadings,
     SensorRecords(String),
+    SensorCsv(String),
+    Installer,
+    InstallerImage(String),
     SensorEvents(String),
     SensorFirmware,
     SensorMqtt,
@@ -107,6 +113,13 @@ fn csv_response(body: String, filename: &'static str) -> Response {
     ([(header::CONTENT_TYPE,"text/csv; charset=utf-8"),(header::CONTENT_DISPOSITION,filename)],body).into_response()
 }
 
+
+async fn sensor_csv(
+    State(state): State<Snapshot>, method: Method, headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    protected(state, method, headers, None, Operation::SensorCsv(id)).await
+}
 
 async fn sensor_records(State(state):State<Snapshot>,method:Method,headers:HeaderMap,axum::extract::Path(id):axum::extract::Path<String>,query:QueryResult)->Response {
     protected(state,method,headers,Some(query),Operation::SensorRecords(id)).await
@@ -240,6 +253,23 @@ async fn protected(state: Snapshot, method: Method, headers: HeaderMap, query: O
                     Some(rows)=>Ok(Json(json!(rows)).into_response()),
                     None=>Ok(error(StatusCode::NOT_FOUND,"Датчик не найден")),
                 }
+            }
+            Operation::Installer => sensor_installer::latest(&conn),
+            Operation::InstallerImage(id) => sensor_installer::image(&conn, &id),
+            Operation::SensorCsv(device) => {
+                let filename: String = device.chars().map(|ch| match ch {
+                    'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' | '.' => ch,
+                    _ => '_',
+                }).collect();
+                let Some(body) = super::sensor_read::export_records(conn, device)
+                    .map_err(|_| "Unable to export sensor history")? else {
+                    return Ok(error(StatusCode::NOT_FOUND, "Датчик не найден"));
+                };
+                let disposition = format!("attachment; filename=\"{filename}.csv\"");
+                Ok(([
+                    (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+                    (header::CONTENT_DISPOSITION, disposition.as_str()),
+                ], body).into_response())
             }
             Operation::SensorEvents(device)=>{
                 match super::sensor_read::events(&conn,&device).map_err(|_|"Unable to read sensor events")? {
@@ -941,6 +971,9 @@ pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dy
     } else { path };
     let state = Snapshot { path: path.canonicalize()?, secret: Arc::from(secret), writable };
     let api = Router::new().route("/api/rooms", any(rooms))
+        .route("/api/sensors/installer", any(sensor_installer::installer))
+        .route("/api/sensors/installer/{id}/factory.bin", any(sensor_installer::installer_image))
+        .route("/api/sensors/devices/{id}/records.csv", any(sensor_csv))
         .route("/api/sensors/devices/{id}/records",any(sensor_records))
         .route("/api/sensors/devices/{id}/events",any(sensor_events))
         .route("/api/sensors/firmware",any(sensor_firmware))

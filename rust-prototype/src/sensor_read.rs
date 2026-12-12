@@ -1,5 +1,8 @@
 //! Administrative sensor history and firmware metadata; never return firmware blobs or credentials.
+use axum::body::{Body,Bytes};
 use rusqlite::{types::ValueRef, Connection, OptionalExtension, Params};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
 use serde_json::{json,Map,Value};
 use std::error::Error;
 
@@ -32,6 +35,81 @@ fn exists(conn: &Connection,device: &str)->rusqlite::Result<bool> {
 pub fn records(conn:&Connection,device:&str,limit:i64,before:Option<i64>)->Result<Option<Vec<Value>>,Box<dyn Error>> {
     if !exists(conn,device)? {return Ok(None);}
     Ok(Some(rows(conn,"SELECT * FROM sensor_records WHERE device_id=?1 AND (?2 IS NULL OR seq<?2) ORDER BY seq DESC LIMIT ?3",rusqlite::params![device,before,limit])?))
+}
+
+// Sensor history uses the Python default CSV dialect (comma rather than the
+// semicolon-separated reports), retaining nullable fields and raw record text.
+fn csv_field(out:&mut String,field:&str) {
+    if field.contains([',','"','\r','\n']) {
+        out.push('"');
+        for ch in field.chars() {
+            if ch=='"' {out.push('"');}
+            out.push(ch);
+        }
+        out.push('"');
+    } else {
+        out.push_str(field);
+    }
+}
+
+fn csv_real(value:f64)->String {
+    // SQLite REAL maps to Python float even when its fractional part is zero.
+    // Debug formatting also keeps .0 and uses the shortest round-trip digits.
+    let raw=format!("{value:?}");
+    if let Some((mantissa,exponent))=raw.split_once('e') {
+        if let Ok(exp)=exponent.parse::<i32>() {
+            return format!("{mantissa}e{exp:+03}");
+        }
+    }
+    raw
+}
+
+type CsvChunk=Result<Bytes,std::io::Error>;
+const CSV_HEADER:&str="\u{feff}seq,measured_at,received_at,time_quality,temperature,humidity,battery_mv,error\r\n";
+
+fn stream_records(conn:&Connection,device:&str,sender:&mpsc::Sender<CsvChunk>)->Result<(),Box<dyn Error>> {
+    if sender.blocking_send(Ok(Bytes::from_static(CSV_HEADER.as_bytes()))).is_err() {return Ok(());}
+    // Keep a single SQLite cursor alive for the entire download, so concurrent
+    // inserts cannot change the result midway through a slow export.
+    let mut output=String::new();
+    let mut count=0;
+    let mut statement=conn.prepare("SELECT seq,measured_at,received_at,time_quality,temperature,humidity,battery_mv,error
+        FROM sensor_records WHERE device_id=? ORDER BY seq DESC")?;
+    let mut records=statement.query([device])?;
+    while let Some(row)=records.next()? {
+        if sender.is_closed() {return Ok(());}
+        for index in 0..8 {
+            if index>0 {output.push(',');}
+            match row.get_ref(index)? {
+                ValueRef::Null=>{},
+                ValueRef::Integer(value)=>csv_field(&mut output,&value.to_string()),
+                ValueRef::Real(value)=>csv_field(&mut output,&csv_real(value)),
+                ValueRef::Text(value)=>csv_field(&mut output,std::str::from_utf8(value)?),
+                ValueRef::Blob(_)=>return Err("Unexpected binary column in sensor CSV".into()),
+            }
+        }
+        output.push_str("\r\n");
+        count+=1;
+        if count==500 {
+            if sender.blocking_send(Ok(Bytes::from(std::mem::take(&mut output)))).is_err() {return Ok(());}
+            count=0;
+        }
+    }
+    if !output.is_empty() {
+        let _=sender.blocking_send(Ok(Bytes::from(output)));
+    }
+    Ok(())
+}
+
+pub fn export_records(conn:Connection,device:String)->Result<Option<Body>,Box<dyn Error>> {
+    if !exists(&conn,&device)? {return Ok(None);}
+    let (sender,receiver)=mpsc::channel::<CsvChunk>(2);
+    tokio::task::spawn_blocking(move || {
+        if let Err(error)=stream_records(&conn,&device,&sender) {
+            let _=sender.blocking_send(Err(std::io::Error::other(error.to_string())));
+        }
+    });
+    Ok(Some(Body::from_stream(ReceiverStream::new(receiver))))
 }
 
 pub fn events(conn:&Connection,device:&str)->Result<Option<Vec<Value>>,Box<dyn Error>> {
@@ -137,4 +215,55 @@ pub fn boot_debug(conn:&Connection,device:&str,now:i64)->Result<(u16,Value),Box<
     data["preserve_schedule"]=json!(number(&data,"preserve_schedule")?!=0);
     data["status"]=json!(status);
     Ok((200,data))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn example_database()->Connection {
+        let conn=Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE sensor_devices(id TEXT);
+            INSERT INTO sensor_devices VALUES ('one'),('two'),('empty');
+            CREATE TABLE sensor_records(device_id TEXT,seq INTEGER,measured_at INTEGER,
+                received_at INTEGER,time_quality TEXT,temperature REAL,humidity REAL,
+                battery_mv INTEGER,error TEXT);
+            INSERT INTO sensor_records VALUES('one',1,100,200,'synced',20,50.5,3000,'');
+            INSERT INTO sensor_records VALUES('two',3,100,201,'synced',21,51,3001,'');
+            INSERT INTO sensor_records VALUES('one',2,NULL,202,'unknown',NULL,0.00001,3002,'bad, error');").unwrap();
+        conn.execute("UPDATE sensor_records SET error=? WHERE seq=2",["bad, \"error\"\nnew"]).unwrap();
+        conn
+    }
+
+    #[tokio::test]
+    async fn csv_matches_sensor_history_dialect_and_device_scope() {
+        let header=CSV_HEADER;
+        let body=export_records(example_database(),"one".into()).unwrap().unwrap();
+        let bytes=axum::body::to_bytes(body,usize::MAX).await.unwrap();
+        assert_eq!(std::str::from_utf8(&bytes).unwrap(),format!("{header}2,,202,unknown,,1e-05,3002,\"bad, \"\"error\"\"\nnew\"\r\n1,100,200,synced,20.0,50.5,3000,\r\n"));
+        let body=export_records(example_database(),"empty".into()).unwrap().unwrap();
+        let bytes=axum::body::to_bytes(body,usize::MAX).await.unwrap();
+        assert_eq!(std::str::from_utf8(&bytes).unwrap(),header);
+        assert!(export_records(example_database(),"missing".into()).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn csv_stream_exports_multiple_batches_and_propagates_read_failures() {
+        let conn=example_database();
+        conn.execute_batch("WITH RECURSIVE seq(n) AS (VALUES(3) UNION ALL SELECT n+1 FROM seq WHERE n<1001)
+            INSERT INTO sensor_records SELECT 'one',n,100,200,'synced',20,50.5,3000,'' FROM seq").unwrap();
+        let body=export_records(conn,"one".into()).unwrap().unwrap();
+        let bytes=axum::body::to_bytes(body,usize::MAX).await.unwrap();
+        let csv=std::str::from_utf8(&bytes).unwrap();
+        assert_eq!(csv.split("\r\n").filter(|line|!line.is_empty()).count(),1002);
+        assert!(csv.starts_with(&format!("{CSV_HEADER}1001,")));
+        assert!(csv.ends_with("1,100,200,synced,20.0,50.5,3000,\r\n"));
+
+        let conn=example_database();
+        conn.execute("DROP TABLE sensor_records",[]).unwrap();
+        let body=export_records(conn,"one".into()).unwrap().unwrap();
+        assert!(axum::body::to_bytes(body,usize::MAX).await.is_err());
+    }
+
 }
