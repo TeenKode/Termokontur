@@ -231,3 +231,7 @@ On a writable copy, administrators can create, pause, resume and delete report s
 Writable copies accept multipart uploads under the field `file` at POST /api/sensors/installer (ZIP, up to 16 MiB) and POST /api/sensors/firmware (application binary, up to 0x1C0000 bytes). The installer checks manifest integrity, project and chip identifiers, partition layout and blank setup regions. Nothing is extracted to disk or flashed to hardware.
 
 GET /api/sensors/firmware/bundled and its versioned binary routes resolve the matching package from the firmware directory beside the snapshot or the installer table. No network download is initiated.
+
+### Authentication, building accounts and settings (1.42.0)
+
+Writable copies expose session login and logout (`POST /api/login`, `POST /api/logout`), administrator password rotation (`POST /api/settings/password`), building account management (`PUT/DELETE /api/building-accounts/{username}`), application settings (`GET/PUT/PATCH /api/settings`), and ingest-key rotation (`POST /api/settings/ingest-key`). These routes operate only on the disposable snapshot database.

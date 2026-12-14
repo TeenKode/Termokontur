@@ -28,13 +28,21 @@ fn with_zone<T>(key: &str, apply: impl FnOnce(&TimeZone) -> TimeResult<T>) -> Ti
             let zone = if key == "UTC" {
                 TimeZone::utc()
             } else {
-                let data = std::fs::read(Path::new("/usr/share/zoneinfo").join(key))?;
+                let root = std::env::var_os("TZDIR")
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("/usr/share/zoneinfo"));
+                let data = std::fs::read(root.join(key))?;
                 TimeZone::from_tz_data(&data)?
             };
             *entry = Some((key.into(), zone));
         }
         apply(&entry.as_ref().expect("zone cached").1)
     })
+}
+
+pub(super) fn is_valid_zone(key: &str) -> bool {
+    with_zone(key, |_| Ok(())).is_ok()
 }
 
 pub(super) fn local_zone(conn: &Connection) -> rusqlite::Result<String> {

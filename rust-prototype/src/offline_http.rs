@@ -36,6 +36,10 @@ mod dashboard_history;
 mod local_time;
 use local_time::{local_zone,local_day,day_bounds};
 
+#[path = "auth_http.rs"]
+mod auth_http;
+#[path = "settings_http.rs"]
+mod settings_http;
 #[path = "firmware_http.rs"]
 mod firmware_http;
 #[path = "firmware_store.rs"]
@@ -50,6 +54,7 @@ struct Snapshot {
     path: PathBuf,
     secret: Arc<str>,
     writable: bool,
+    failed_logins: Arc<std::sync::Mutex<HashMap<String, Vec<std::time::Instant>>>>,
 }
 
 fn cookie(headers: &HeaderMap) -> Option<String> {
@@ -669,6 +674,12 @@ enum AdminWrite {
     SensorOnboard,
     SensorSetup,
     Calendar,
+    ChangePassword,
+    SaveBuildingAccount(String),
+    DeleteBuildingAccount(String),
+    PutSettings,
+    PatchSettings,
+    RotateIngestKey,
 }
 
 impl AdminWrite {
@@ -701,14 +712,22 @@ impl AdminWrite {
             Self::SensorOnboard => "/api/sensors/onboard",
             Self::SensorSetup => "/api/sensors/defaults",
             Self::Calendar => "/api/school-calendar",
+            Self::ChangePassword => "/api/settings/password",
+            Self::SaveBuildingAccount(_) | Self::DeleteBuildingAccount(_) => "/api/building-accounts/{username}",
+            Self::PutSettings | Self::PatchSettings => "/api/settings",
+            Self::RotateIngestKey => "/api/settings/ingest-key",
         }
     }
 
     fn method(&self) -> &'static str {
         match self {
-            Self::SubscriptionDelete(_) | Self::PairingRevoke(_) | Self::Unbind(_,_) => "DELETE",
-            Self::Assign(_) => "PUT",
-            Self::SubscriptionPatch(_) | Self::PatchRoom(_) | Self::SensorPatch(_) => "PATCH", Self::SensorConfig(_) | Self::DebugQueue(_) | Self::SensorOta(_,_) | Self::SensorMqttConfig | Self::SensorSetup | Self::Calendar => "PUT", Self::DebugCancel(_,_) => "DELETE", _ => "POST" }
+            Self::SubscriptionDelete(_) | Self::PairingRevoke(_) | Self::Unbind(_,_) | Self::DeleteBuildingAccount(_) => "DELETE",
+            Self::Assign(_) | Self::SaveBuildingAccount(_) => "PUT",
+            Self::SubscriptionPatch(_) | Self::PatchRoom(_) | Self::SensorPatch(_) | Self::PatchSettings => "PATCH",
+            Self::SensorConfig(_) | Self::DebugQueue(_) | Self::SensorOta(_,_) | Self::SensorMqttConfig | Self::SensorSetup | Self::Calendar | Self::PutSettings => "PUT",
+            Self::DebugCancel(_,_) => "DELETE",
+            _ => "POST"
+        }
     }
 
     fn target(&self) -> String {
@@ -716,7 +735,10 @@ impl AdminWrite {
             Self::SubscriptionPatch(id) | Self::SubscriptionDelete(id) => format!("subscription_id={id}").chars().take(200).collect(),
             Self::Assign(user) => format!("user_id={user}").chars().take(200).collect(),
             Self::Unbind(id,user) => format!("room_id={id}, user_id={user}").chars().take(200).collect(),
-            Self::PairingIssue(id) | Self::PairingRevoke(id) | Self::PatchRoom(id)=>format!("room_id={id}").chars().take(200).collect(), Self::SensorConfig(id)|Self::SensorPatch(id)|Self::DebugQueue(id)|Self::DebugCancel(id,_)|Self::SensorRekey(id)|Self::SensorOta(id,_)=>format!("device={id}").chars().take(200).collect(), _=>String::new() }
+            Self::PairingIssue(id) | Self::PairingRevoke(id) | Self::PatchRoom(id)=>format!("room_id={id}").chars().take(200).collect(), Self::SensorConfig(id)|Self::SensorPatch(id)|Self::DebugQueue(id)|Self::DebugCancel(id,_)|Self::SensorRekey(id)|Self::SensorOta(id,_)=>format!("device={id}").chars().take(200).collect(),
+            Self::SaveBuildingAccount(username) | Self::DeleteBuildingAccount(username) => format!("username={username}").chars().take(200).collect(),
+            _=>String::new()
+        }
     }
 
     fn response(&self, conn: &Connection, body: &[u8], now: i64) -> Result<Response, Box<dyn Error>> {
@@ -728,8 +750,8 @@ impl AdminWrite {
             Self::CreateRoom => room_create_payload(body),
             Self::PatchRoom(_) => patch_payload(body),
             Self::BulkRooms => bulk_payload(body),
-            Self::SensorConfig(_) | Self::SensorPatch(_) | Self::DebugQueue(_) | Self::SensorCreate | Self::SensorMqttConfig | Self::ClaimApprove(_) | Self::FactoryPrepare | Self::Calendar | Self::SensorSetup | Self::SensorOnboard => room_object(body).map(serde_json::Value::Object),
-            Self::DebugCancel(_,_) | Self::SensorRekey(_) | Self::SensorOta(_,_) | Self::ClaimReject(_) => Ok(json!({})),
+            Self::SensorConfig(_) | Self::SensorPatch(_) | Self::DebugQueue(_) | Self::SensorCreate | Self::SensorMqttConfig | Self::ClaimApprove(_) | Self::FactoryPrepare | Self::Calendar | Self::SensorSetup | Self::SensorOnboard | Self::ChangePassword | Self::SaveBuildingAccount(_) | Self::PutSettings | Self::PatchSettings => room_object(body).map(serde_json::Value::Object),
+            Self::DebugCancel(_,_) | Self::SensorRekey(_) | Self::SensorOta(_,_) | Self::ClaimReject(_) | Self::DeleteBuildingAccount(_) | Self::RotateIngestKey => Ok(json!({})),
         };
         let input = match input {
             Ok(value) => value,
@@ -822,6 +844,12 @@ impl AdminWrite {
                 Ok((StatusCode::from_u16(status)?,Json(body)).into_response())
             }
             Self::Calendar => calendar_write::save(conn,&input,now).map_err(|err|err as Box<dyn Error>),
+            Self::ChangePassword => auth_http::change_password(conn,&input).map_err(|err|err as Box<dyn Error>),
+            Self::SaveBuildingAccount(username) => auth_http::save_building_account(conn,username,&input).map_err(|err|err as Box<dyn Error>),
+            Self::DeleteBuildingAccount(username) => auth_http::delete_building_account(conn,username).map_err(|err|err as Box<dyn Error>),
+            Self::PutSettings => settings_http::put(conn,&input).map_err(|err|err as Box<dyn Error>),
+            Self::PatchSettings => settings_http::patch(conn,&input).map_err(|err|err as Box<dyn Error>),
+            Self::RotateIngestKey => settings_http::rotate_ingest_key(conn).map_err(|err|err as Box<dyn Error>),
             Self::SensorSetup => {
                 let (status,body)=super::sensor_setup::save(conn,input.as_object().ok_or("invalid setup input")?)?;
                 let mut response=(StatusCode::from_u16(status)?,Json(body)).into_response();
@@ -1165,6 +1193,64 @@ async fn factory_prepare(State(state):State<Snapshot>,method:Method,headers:Head
     admin_write(state,headers,body,AdminWrite::FactoryPrepare).await
 }
 
+async fn login(
+    State(state): State<Snapshot>,
+    method: Method,
+    headers: HeaderMap,
+    connect: Option<axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    body: Bytes,
+) -> Response {
+    if !state.writable { return error(StatusCode::NOT_FOUND, "Not Found"); }
+    if method != Method::POST { return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")], Json(json!({"detail": "Method Not Allowed"}))).into_response(); }
+    let ip = connect.map(|c| c.0.0.ip().to_string()).unwrap_or_else(|| "unknown".into());
+    auth_http::login(state, headers, ip, body).await
+}
+
+async fn logout(State(state): State<Snapshot>, method: Method, headers: HeaderMap) -> Response {
+    if !state.writable { return error(StatusCode::NOT_FOUND, "Not Found"); }
+    if method != Method::POST { return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")], Json(json!({"detail": "Method Not Allowed"}))).into_response(); }
+    auth_http::logout(state, headers).await
+}
+
+async fn change_password(State(state): State<Snapshot>, method: Method, headers: HeaderMap, body: Bytes) -> Response {
+    if !state.writable { return error(StatusCode::NOT_FOUND, "Not Found"); }
+    if method != Method::POST { return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")], Json(json!({"detail": "Method Not Allowed"}))).into_response(); }
+    admin_write(state, headers, body, AdminWrite::ChangePassword).await
+}
+
+async fn building_account(
+    State(state): State<Snapshot>,
+    method: Method,
+    headers: HeaderMap,
+    axum::extract::Path(username): axum::extract::Path<String>,
+    body: Bytes,
+) -> Response {
+    if !state.writable { return error(StatusCode::NOT_FOUND, "Not Found"); }
+    if method == Method::PUT {
+        return admin_write(state, headers, body, AdminWrite::SaveBuildingAccount(username)).await;
+    }
+    if method == Method::DELETE {
+        return admin_write(state, headers, Bytes::new(), AdminWrite::DeleteBuildingAccount(username)).await;
+    }
+    (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "PUT, DELETE")], Json(json!({"detail": "Method Not Allowed"}))).into_response()
+}
+
+async fn settings_route(State(state): State<Snapshot>, method: Method, headers: HeaderMap, body: Bytes) -> Response {
+    if state.writable && method == Method::PUT {
+        return admin_write(state, headers, body, AdminWrite::PutSettings).await;
+    }
+    if state.writable && method == Method::PATCH {
+        return admin_write(state, headers, body, AdminWrite::PatchSettings).await;
+    }
+    protected(state, method, headers, None, Operation::Admin(settings_http::get)).await
+}
+
+async fn ingest_key(State(state): State<Snapshot>, method: Method, headers: HeaderMap) -> Response {
+    if !state.writable { return error(StatusCode::NOT_FOUND, "Not Found"); }
+    if method != Method::POST { return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")], Json(json!({"detail": "Method Not Allowed"}))).into_response(); }
+    admin_write(state, headers, Bytes::new(), AdminWrite::RotateIngestKey).await
+}
+
 pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let secret = std::env::var("TERMOKONTUR_SECRET")?;
     if secret.chars().count() < 32 || secret.starts_with("REPLACE_WITH_") {
@@ -1176,8 +1262,14 @@ pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dy
         super::offline_write::copy_snapshot(path,target)?;
         target
     } else { path };
-    let state = Snapshot { path: path.canonicalize()?, secret: Arc::from(secret), writable };
+    let state = Snapshot { path: path.canonicalize()?, secret: Arc::from(secret), writable, failed_logins: Arc::default() };
     let api = Router::new().route("/api/rooms", any(rooms))
+        .route("/api/login", any(login))
+        .route("/api/logout", any(logout))
+        .route("/api/settings/password", any(change_password))
+        .route("/api/building-accounts/{username}", any(building_account))
+        .route("/api/settings", any(settings_route))
+        .route("/api/settings/ingest-key", any(ingest_key))
         .route("/api/reports/subscriptions/{id}", any(subscription))
         .route("/api/max/pairing-codes.csv", any(pairing_csv))
         .route("/api/rooms/{id}/pairing", any(room_pairing))
@@ -1235,7 +1327,12 @@ pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dy
         .layer(middleware::from_fn(super::security_headers));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:18092").await?;
     eprintln!("Experimental {} snapshot server on 127.0.0.1:18092", if writable {"writable copy"} else {"read-only"});
-    axum::serve(listener, super::app().merge(api))
+    axum::serve(
+        listener,
+        super::app()
+            .merge(api)
+            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
         .with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; })
         .await?;
     Ok(())

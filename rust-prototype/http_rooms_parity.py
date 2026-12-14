@@ -50,7 +50,7 @@ def admin_read_parity(rust, python, admin, viewer, revoked):
 
 
 def main():
-    binary = Path("target/release/termokontur-prototype").resolve()
+    binary = Path("target/release/termokontur-prototype" + (".exe" if os.name == "nt" else "")).resolve()
     with tempfile.TemporaryDirectory(prefix="tk-http-parity-") as tmp:
         source = Path(tmp) / "source.sqlite3"
         backup = Path(tmp) / "backup.sqlite3"
@@ -1115,6 +1115,8 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
                 print("Protected HA ingest and external ID parity passed")
                 import firmware_parity
                 firmware_parity.compare(python,rust,admin,viewer,revoked,source,destination)
+                import auth_settings_parity
+                auth_settings_parity.compare(python, rust, admin, viewer, revoked, source, destination)
         finally:
             server.terminate()
             server.wait(timeout=10)
