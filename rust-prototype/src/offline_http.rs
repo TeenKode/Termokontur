@@ -60,6 +60,12 @@ mod updates_http;
 mod tls_http;
 #[path = "sensor_bootstrap.rs"]
 mod sensor_bootstrap;
+#[path = "report_exports.rs"]
+mod report_exports;
+#[path = "max_http.rs"]
+mod max_http;
+#[path = "net_ops.rs"]
+mod net_ops;
 
 #[derive(Clone)]
 struct Snapshot {
@@ -116,6 +122,8 @@ enum Operation {
     SensorDevices,
     SensorBootDebug(String),
     Reports,
+    ReportsXlsx,
+    ReportsPdf,
     BackupsList,
     BackupsDownload(String),
     UpdateStatus,
@@ -350,7 +358,7 @@ async fn protected(state: Snapshot, method: Method, headers: HeaderMap, query: O
             if authenticated { session["timezone"] = json!(local_zone(&conn)?); }
             return Ok(Json(session).into_response());
         }
-        let scoped = matches!(operation, Operation::Dashboard | Operation::History | Operation::Daily | Operation::Reports);
+        let scoped = matches!(operation, Operation::Dashboard | Operation::History | Operation::Daily | Operation::Reports | Operation::ReportsXlsx | Operation::ReportsPdf);
         let building = session.get("building");
         if !authenticated || building.is_some() && (!scoped || building.and_then(|v| v.as_str()).is_none_or(str::is_empty)) {
             return Ok(error(StatusCode::UNAUTHORIZED, if scoped {"Войдите в панель"} else {"Войдите как администратор"}));
@@ -503,6 +511,8 @@ async fn protected(state: Snapshot, method: Method, headers: HeaderMap, query: O
                 }
             }
             Operation::Reports => reports_http::get(&conn, scope, now, &query),
+            Operation::ReportsXlsx => report_exports::export_xlsx(&conn, scope, now, &query),
+            Operation::ReportsPdf => report_exports::export_pdf(&conn, scope, now, &query),
             Operation::BackupsList => {
                 let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
                 backups_http::list(Path::new(&path_str))
@@ -1565,12 +1575,171 @@ async fn sensor_bootstrap_route(State(state): State<Snapshot>, method: Method) -
         .unwrap_or_else(|| error(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"))
 }
 
+async fn async_admin_guard(state: &Snapshot, headers: &HeaderMap, mutating: bool) -> Result<(), Response> {
+    let Some(token) = cookie(headers) else {
+        return Err(error(StatusCode::UNAUTHORIZED, "Войдите как администратор"));
+    };
+    let path = state.path.clone();
+    let secret = state.secret.clone();
+    let ok = tokio::task::spawn_blocking(move || -> Result<bool, Box<dyn Error + Send + Sync>> {
+        let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(Duration::from_secs(15))?;
+        conn.pragma_update(None, "query_only", true)?;
+        conn.execute_batch("BEGIN")?;
+        let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+        let session = super::auth::session(&conn, &secret, &token, now)?;
+        Ok(session.get("authenticated").and_then(serde_json::Value::as_bool) == Some(true)
+            && session.get("building").is_none())
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or(false);
+    if !ok {
+        return Err(error(StatusCode::UNAUTHORIZED, "Войдите как администратор"));
+    }
+    if mutating && !verify_origin(headers) {
+        return Err(error(StatusCode::FORBIDDEN, "Недопустимый источник запроса"));
+    }
+    Ok(())
+}
+
+async fn record_audit_async(state: &Snapshot, method: &'static str, route: &'static str, target: String, status: u16) {
+    let path = state.path.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let Ok(mut conn) = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE) else { return; };
+        let _ = conn.busy_timeout(Duration::from_secs(15));
+        if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+            let _ = tx.execute(
+                "INSERT INTO admin_audit(recorded_at,method,route,target,status) VALUES(strftime('%Y-%m-%dT%H:%M:%S+00:00','now'),?,?,?,?)",
+                rusqlite::params![method, route, target, i64::from(status)],
+            );
+            let _ = tx.execute("DELETE FROM admin_audit WHERE id <= (SELECT MAX(id)-20000 FROM admin_audit)", []);
+            let _ = tx.commit();
+        };
+    }).await;
+}
+
+async fn reports_export_xlsx(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult) -> Response {
+    if method != Method::GET {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")], Json(json!({"detail":"Method Not Allowed"}))).into_response();
+    }
+    protected(state, method, headers, Some(query), Operation::ReportsXlsx).await
+}
+
+async fn reports_export_pdf(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult) -> Response {
+    if method != Method::GET {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")], Json(json!({"detail":"Method Not Allowed"}))).into_response();
+    }
+    protected(state, method, headers, Some(query), Operation::ReportsPdf).await
+}
+
+async fn max_diagnostics(State(state): State<Snapshot>, method: Method, headers: HeaderMap) -> Response {
+    if method != Method::GET {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")], Json(json!({"detail":"Method Not Allowed"}))).into_response();
+    }
+    if let Err(resp) = async_admin_guard(&state, &headers, false).await { return resp; }
+    max_http::diagnostics(state).await.unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"))
+}
+
+async fn max_refresh_user(State(state): State<Snapshot>, method: Method, headers: HeaderMap, axum::extract::Path(user_id): axum::extract::Path<String>) -> Response {
+    if !state.writable { return error(StatusCode::NOT_FOUND, "Not Found"); }
+    if method != Method::POST {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")], Json(json!({"detail":"Method Not Allowed"}))).into_response();
+    }
+    if let Err(resp) = async_admin_guard(&state, &headers, true).await { return resp; }
+    let target = format!("user_id={user_id}").chars().take(200).collect();
+    let resp = max_http::refresh_user(state.clone(), user_id).await.unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"));
+    record_audit_async(&state, "POST", "/api/max/users/{user_id}/refresh", target, resp.status().as_u16()).await;
+    resp
+}
+
+async fn settings_max_token(State(state): State<Snapshot>, method: Method, headers: HeaderMap, body: Bytes) -> Response {
+    if !state.writable { return error(StatusCode::NOT_FOUND, "Not Found"); }
+    if method != Method::PUT {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "PUT")], Json(json!({"detail":"Method Not Allowed"}))).into_response();
+    }
+    if let Err(resp) = async_admin_guard(&state, &headers, true).await { return resp; }
+    let input = match room_object(&body) { Ok(m) => serde_json::Value::Object(m), Err(e) => {
+        let resp = invalid(e);
+        record_audit_async(&state, "PUT", "/api/settings/max-token", String::new(), resp.status().as_u16()).await;
+        return resp;
+    }};
+    let resp = max_http::set_max_token(state.clone(), input).await.unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"));
+    record_audit_async(&state, "PUT", "/api/settings/max-token", String::new(), resp.status().as_u16()).await;
+    resp
+}
+
+async fn settings_max_webhook(State(state): State<Snapshot>, method: Method, headers: HeaderMap, body: Bytes) -> Response {
+    if !state.writable { return error(StatusCode::NOT_FOUND, "Not Found"); }
+    if method != Method::POST {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")], Json(json!({"detail":"Method Not Allowed"}))).into_response();
+    }
+    if let Err(resp) = async_admin_guard(&state, &headers, true).await { return resp; }
+    let input = match room_object(&body) { Ok(m) => serde_json::Value::Object(m), Err(e) => {
+        let resp = invalid(e);
+        record_audit_async(&state, "POST", "/api/settings/max-webhook", String::new(), resp.status().as_u16()).await;
+        return resp;
+    }};
+    let resp = max_http::set_max_webhook(state.clone(), input).await.unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"));
+    record_audit_async(&state, "POST", "/api/settings/max-webhook", String::new(), resp.status().as_u16()).await;
+    resp
+}
+
+async fn settings_max_polling(State(state): State<Snapshot>, method: Method, headers: HeaderMap) -> Response {
+    if !state.writable { return error(StatusCode::NOT_FOUND, "Not Found"); }
+    if method != Method::POST {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")], Json(json!({"detail":"Method Not Allowed"}))).into_response();
+    }
+    if let Err(resp) = async_admin_guard(&state, &headers, true).await { return resp; }
+    let resp = max_http::set_max_polling(state.clone()).await.unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"));
+    record_audit_async(&state, "POST", "/api/settings/max-polling", String::new(), resp.status().as_u16()).await;
+    resp
+}
+
+async fn max_webhook_route(State(state): State<Snapshot>, method: Method, headers: HeaderMap, body: Bytes) -> Response {
+    if !state.writable { return error(StatusCode::NOT_FOUND, "Not Found"); }
+    if method != Method::POST {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")], Json(json!({"detail":"Method Not Allowed"}))).into_response();
+    }
+    max_http::webhook(state, headers, body).await
+}
+
+async fn update_check_route(State(state): State<Snapshot>, method: Method, headers: HeaderMap) -> Response {
+    if method != Method::GET {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")], Json(json!({"detail":"Method Not Allowed"}))).into_response();
+    }
+    if let Err(resp) = async_admin_guard(&state, &headers, false).await { return resp; }
+    net_ops::update_check(state.path).await.unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"))
+}
+
+async fn firmware_retry_route(State(state): State<Snapshot>, method: Method, headers: HeaderMap) -> Response {
+    if !state.writable { return error(StatusCode::NOT_FOUND, "Not Found"); }
+    if method != Method::POST {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")], Json(json!({"detail":"Method Not Allowed"}))).into_response();
+    }
+    if let Err(resp) = async_admin_guard(&state, &headers, true).await { return resp; }
+    let resp = net_ops::firmware_retry(state.path.clone()).await.unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"));
+    record_audit_async(&state, "POST", "/api/sensors/firmware/bundled/retry", String::new(), resp.status().as_u16()).await;
+    resp
+}
+
 fn build_router(state: Snapshot) -> Router {
     let api = Router::new()
         .route("/", any(index_html))
         .route("/static/{*path}", any(static_asset))
         .route("/sensors/firmware-debug", any(firmware_debug))
         .route("/api/reports", any(reports))
+        .route("/api/reports/export.xlsx", any(reports_export_xlsx))
+        .route("/api/reports/export.pdf", any(reports_export_pdf))
+        .route("/api/max/diagnostics", any(max_diagnostics))
+        .route("/api/max/users/{user_id}/refresh", any(max_refresh_user))
+        .route("/api/settings/max-token", any(settings_max_token))
+        .route("/api/settings/max-webhook", any(settings_max_webhook))
+        .route("/api/settings/max-polling", any(settings_max_polling))
+        .route("/api/max/webhook", any(max_webhook_route))
+        .route("/api/update/check", any(update_check_route))
+        .route("/api/sensors/firmware/bundled/retry", any(firmware_retry_route))
         .route("/api/backups", any(backups_route))
         .route("/api/backups/{name}", any(backup_item))
         .route("/api/backups/import", any(backup_import).layer(axum::extract::DefaultBodyLimit::max(1073741824)))

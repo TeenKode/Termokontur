@@ -1119,6 +1119,8 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
                 wave143_parity.compare(python, rust, admin, viewer, revoked, source, destination)
                 import wave144_parity
                 wave144_parity.compare(python, rust, admin, viewer, revoked, source, destination)
+                import wave145_parity
+                wave145_parity.compare(python, rust, admin, viewer, revoked, source, destination)
                 import auth_settings_parity
                 auth_settings_parity.compare(python, rust, admin, viewer, revoked, source, destination)
         finally:

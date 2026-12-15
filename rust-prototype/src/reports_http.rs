@@ -307,12 +307,12 @@ fn aggregate(rows: &[&RoomDailyRecord]) -> Value {
     })
 }
 
-pub(super) fn get(
+pub(super) fn build_report(
     conn: &Connection,
     scope: &str,
     now: i64,
     query: &HashMap<String, String>,
-) -> Result<Response, Box<dyn Error + Send + Sync>> {
+) -> Result<Result<Value, Response>, Box<dyn Error + Send + Sync>> {
     let mut errors = Vec::new();
     let start = match query.get("start") {
         Some(v) => v.as_str(),
@@ -333,27 +333,27 @@ pub(super) fn get(
         errors.push(json!({"type":"string_too_long","loc":["query","building"],"msg":"String should have at most 100 characters","input":requested,"ctx":{"max_length":100}}));
     }
     if !errors.is_empty() {
-        return Ok(invalid(errors));
+        return Ok(Err(invalid(errors)));
     }
     if !scope.is_empty() && !requested.is_empty() && requested != scope {
-        return Ok(error(StatusCode::FORBIDDEN, "Отчёт доступен только по вашему корпусу"));
+        return Ok(Err(error(StatusCode::FORBIDDEN, "Отчёт доступен только по вашему корпусу")));
     }
     let building = if scope.is_empty() { requested } else { scope };
 
     if !valid_iso_date(conn, start) || !valid_iso_date(conn, end) {
-        return Ok(error(
+        return Ok(Err(error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Укажите даты начала и окончания в формате ГГГГ-ММ-ДД",
-        ));
+        )));
     }
     let zone = local_zone(conn)?;
     let today = local_day(&zone, now)?;
     let span = days_between(conn, start, end)?;
     if span < 0 || span as usize >= MAX_DAYS || end > today.as_str() {
-        return Ok(error(
+        return Ok(Err(error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Выберите период до сегодняшнего дня, не более 366 дней",
-        ));
+        )));
     }
 
     let day_count = (span + 1) as usize;
@@ -953,29 +953,37 @@ pub(super) fn get(
     }
 
     let generated_at = utc_iso(conn, now)?;
-    Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({
-            "from": start,
-            "to": end,
-            "timezone": zone,
-            "building": building,
-            "generated_at": generated_at,
-            "days": day_count,
-            "rooms_count": room_stats.len(),
-            "summary": sums,
-            "daily": daily_rows,
-            "building_summary": building_summary,
-            "building_daily": building_daily,
-            "rooms": room_stats,
-            "room_daily": room_daily_json,
-            "staff": staff,
-            "missing": missing,
-            "staff_history_since": history_since,
-            "note": note,
-        })),
-    )
-        .into_response())
+    Ok(Ok(json!({
+        "from": start,
+        "to": end,
+        "timezone": zone,
+        "building": building,
+        "generated_at": generated_at,
+        "days": day_count,
+        "rooms_count": room_stats.len(),
+        "summary": sums,
+        "daily": daily_rows,
+        "building_summary": building_summary,
+        "building_daily": building_daily,
+        "rooms": room_stats,
+        "room_daily": room_daily_json,
+        "staff": staff,
+        "missing": missing,
+        "staff_history_since": history_since,
+        "note": note,
+    })))
+}
+
+pub(super) fn get(
+    conn: &Connection,
+    scope: &str,
+    now: i64,
+    query: &HashMap<String, String>,
+) -> Result<Response, Box<dyn Error + Send + Sync>> {
+    match build_report(conn, scope, now, query)? {
+        Ok(val) => Ok(([(header::CACHE_CONTROL, "no-store")], Json(val)).into_response()),
+        Err(resp) => Ok(resp),
+    }
 }
 
 #[cfg(test)]

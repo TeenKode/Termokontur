@@ -243,3 +243,7 @@ Offline HTTP prototype now supports static UI asset serving (`GET /`, `GET /stat
 ### TLS management, sensor bootstrap and live SQLite initialization (1.44.0)
 
 Added TLS certificate and sensor CA management (`GET /api/tls/status`, `POST/DELETE /api/tls/certificate`, `POST /api/tls/apply`, `GET/POST/DELETE /api/tls/sensor-ca`), public sensor bootstrap (`GET/POST /api/sensors/bootstrap`), and standalone live SQLite initialization/migrations V1..V13 (`--serve-live DB_PATH`).
+
+### 100% HTTP API coverage (1.45.0)
+
+Added XLSX/PDF report exports (`GET /api/reports/export.xlsx`, `GET /api/reports/export.pdf`), MAX diagnostics/user refresh/token/webhook/polling settings and inbound webhook (`GET /api/max/diagnostics`, `POST /api/max/users/{user_id}/refresh`, `PUT /api/settings/max-token`, `POST /api/settings/max-webhook`, `POST /api/settings/max-polling`, `POST /api/max/webhook`), GitHub update checks (`GET /api/update/check`), and bundled firmware download retry (`POST /api/sensors/firmware/bundled/retry`).

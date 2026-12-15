@@ -28,7 +28,7 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-fn sha256(bytes: &[u8]) -> String {
+pub(super) fn sha256(bytes: &[u8]) -> String {
     hex(digest(&SHA256, bytes).as_ref())
 }
 

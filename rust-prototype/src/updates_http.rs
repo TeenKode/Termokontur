@@ -21,7 +21,7 @@ const UPDATE_PHASES: &[&str] = &[
     "failed",
 ];
 
-fn installed_revision(db_path: &Path) -> Option<String> {
+pub(super) fn installed_revision(db_path: &Path) -> Option<String> {
     let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
     let path = parent.join("installed-revision");
     let content = fs::read_to_string(path).ok()?;
@@ -33,7 +33,7 @@ fn installed_revision(db_path: &Path) -> Option<String> {
     }
 }
 
-fn supported(db_path: &Path) -> bool {
+pub(super) fn supported(db_path: &Path) -> bool {
     let systemd_path = std::env::var("TERMOKONTUR_SYSTEMD_UPDATE_PATH")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/etc/systemd/system/termokontur-update.path"));
