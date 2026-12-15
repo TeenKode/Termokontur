@@ -39,6 +39,7 @@ inline bool decode_ds18b20(const uint8_t *b, Record &r) {
 }
 inline bool ds18b20(Record &r, const CancelCheck *check = nullptr) {
   if (cancelled(check)) return false;
+  struct ReleaseWire { ~ReleaseWire() { release_wire_pin(); } } release;
   line_init();
   if (!ow_reset()) return false;
   ow_byte(0x33); // READ ROM: only one externally powered DS18B20 is supported.

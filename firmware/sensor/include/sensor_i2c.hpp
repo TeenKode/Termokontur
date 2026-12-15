@@ -27,6 +27,9 @@ inline bool recover_i2c(bool pullup = false, const CancelCheck *check = nullptr)
     gpio_set_direction(pin, GPIO_MODE_INPUT_OUTPUT_OD);
     gpio_set_pull_mode(pin, pullup ? GPIO_PULLUP_ONLY : GPIO_FLOATING);
   }
+  // Long cables and weak external pull-ups need time to charge after the
+  // mux switch; sampling immediately can report a false stuck bus.
+  esp_rom_delay_us(50);
   auto high = [check](gpio_num_t pin) {
     for (int i = 0; i < 100; ++i) {
       if (cancelled(check)) return false;
@@ -39,20 +42,34 @@ inline bool recover_i2c(bool pullup = false, const CancelCheck *check = nullptr)
          gpio_get_level(sda), gpio_get_level(scl), int(pullup));
   if (!high(scl)) return false;
   if (cancelled(check)) return false;
-  if (gpio_get_level(sda)) return true; // An idle bus needs no recovery pulses.
-  for (int i = 0; i < 9 && !gpio_get_level(sda); ++i) {
+  // A slow rising edge on a long SDA line must not be mistaken for a slave
+  // holding SDA low. Give it ~200 us before starting recovery pulses.
+  auto settle_sda = [check, sda]() {
+    for (int i = 0; i < 20; ++i) {
+      if (cancelled(check)) return false;
+      if (gpio_get_level(sda)) return true;
+      esp_rom_delay_us(10);
+    }
+    return false;
+  };
+  if (gpio_get_level(sda) || settle_sda()) return true; // Idle bus needs no pulses.
+  if (cancelled(check)) return false;
+  // ~20 kHz (25 us half-period): slow enough for weak pull-ups and long
+  // lines, 16 clocks release a stuck 16-bit frame and its ACK reliably.
+  for (int i = 0; i < 16 && !gpio_get_level(sda); ++i) {
     if (cancelled(check)) return false;
-    gpio_set_level(scl, 0); esp_rom_delay_us(5);
+    gpio_set_level(scl, 0); esp_rom_delay_us(25);
     gpio_set_level(scl, 1);
     if (!high(scl)) return false;
-    esp_rom_delay_us(5);
+    esp_rom_delay_us(25);
   }
   if (cancelled(check)) return false;
-  gpio_set_level(scl, 0); gpio_set_level(sda, 0); esp_rom_delay_us(5);
+  // Generate a proper STOP (SDA goes high while SCL stays high).
+  gpio_set_level(scl, 0); gpio_set_level(sda, 0); esp_rom_delay_us(25);
   gpio_set_level(scl, 1);
   if (!high(scl)) { gpio_set_level(sda, 1); return false; }
-  esp_rom_delay_us(5); gpio_set_level(sda, 1); esp_rom_delay_us(5);
-  return gpio_get_level(sda) != 0;
+  esp_rom_delay_us(25); gpio_set_level(sda, 1); esp_rom_delay_us(25);
+  return high(sda);
 }
 inline bool is_i2c(const char *type) {
   if (!type) return false;
@@ -65,16 +82,28 @@ struct I2C {
   bool active() const { return !cancelled(check); }
   bool wait(unsigned ms) const { return wait_sensor_ms(ms, check); }
 
+  // ESP32-C3 / ESP-IDF 5.3.1 stores the timeout as a 5-bit exponent:
+  // 2^tout core-clock cycles (I2C_TIME_OUT_REG_V == 0x1F). The ESP32-style
+  // 0xFFFFF would be rejected with ESP_ERR_INVALID_ARG on this target.
+#ifdef I2C_LL_MAX_TIMEOUT
+  static constexpr int stretch_timeout = I2C_LL_MAX_TIMEOUT < 23 ? I2C_LL_MAX_TIMEOUT : 23;
+#else
+  static constexpr int stretch_timeout = 23; // 2^23 cycles @ 80 MHz ~= 105 ms.
+#endif
+
   // ESP-IDF 5.3.1's esp_driver_i2c can spin on BUS_BUSY before applying
   // its timeout. The legacy hardware driver resets the FSM and bounds
   // the RTOS wait in i2c_master_cmd_begin(). This bus has a single owner.
-  explicit I2C(uint32_t hz = 100000, bool pullup = false, const CancelCheck *cancel = nullptr)
+  // skip_recovery is used by the retry loop, which has just recovered the
+  // bus explicitly and must not repeat the same GPIO sequence.
+  explicit I2C(uint32_t hz = 100000, bool pullup = false, const CancelCheck *cancel = nullptr,
+               bool skip_recovery = false)
       : check(cancel) {
     if (!active()) return;
     // Sample the physical bus with GPIO inputs enabled, before the legacy
     // peripheral claims the pins. gpio_get_level is not a reliable idle
     // check when the GPIO input path is disabled by a peripheral mux.
-    if (!recover_i2c(pullup, check)) {
+    if (!skip_recovery && !recover_i2c(pullup, check)) {
       last_status = ESP_ERR_TIMEOUT;
       puts("I2C: pre-init bus recovery failed");
       return;
@@ -91,6 +120,16 @@ struct I2C {
     if (last_status == ESP_OK)
       last_status = i2c_driver_install(I2C_NUM_0, I2C_MODE_MASTER, 0, 0, 0);
     ready = last_status == ESP_OK;
+    if (ready) {
+      // Glitch filter (~7 APB clocks) suppresses spikes picked up by long
+      // sensor leads. A rejection here only reduces margin, never the bus.
+      const auto filter_status = i2c_filter_enable(I2C_NUM_0, 7);
+      if (filter_status != ESP_OK)
+        printf("I2C: filter_enable(7) warning: %d\n", int(filter_status));
+      const auto timeout_status = i2c_set_timeout(I2C_NUM_0, stretch_timeout);
+      if (timeout_status != ESP_OK)
+        printf("I2C: set_timeout(%d) warning: %d\n", stretch_timeout, int(timeout_status));
+    }
   }
   I2C(const I2C &) = delete;
   I2C &operator=(const I2C &) = delete;

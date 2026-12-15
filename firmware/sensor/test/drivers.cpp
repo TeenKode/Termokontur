@@ -1,4 +1,5 @@
 #include "sensor_drivers.hpp"
+#include <algorithm>
 #include <cassert>
 #include <iostream>
 
@@ -125,7 +126,11 @@ int main() {
   assert(read_sensor_retry("sht4x", retry, [] { return false; }, &attempts));
   assert(retry.error == 0 && attempts == 2);
   assert(mock::speeds.front() == 100000 && mock::speeds.back() == 50000);
-  assert(!mock::pullups.front() && mock::pullups.back());
+  assert((mock::pullups == std::vector<bool>{true, true})); // Internal pull-ups from attempt 1.
+  assert(std::all_of(mock::filters.begin(), mock::filters.end(),
+                     [](int f) { return f == 7; }));
+  assert(std::all_of(mock::set_timeouts.begin(), mock::set_timeouts.end(),
+                     [](int t) { return t == I2C::stretch_timeout; }));
   assert(mock::writes[mock::writes.size()-2] == std::vector<uint8_t>({0x94}));
   assert(mock::live_bus == 0);
   mock::stuck_pin = GPIO_NUM_7; assert(!recover_i2c(true));
@@ -136,6 +141,9 @@ int main() {
   mock::clear();
   assert(read_sensor_retry("sht4x", retry, [] { return false; }, &attempts));
   assert(retry.error == 2 && attempts == 3);
+  assert((mock::speeds == std::vector<uint32_t>{100000, 50000, 25000}));
+  assert(mock::pullups.size() == 3 &&
+         std::all_of(mock::pullups.begin(), mock::pullups.end(), [](bool p) { return p; }));
   assert(!read_sensor_retry("sht4x", retry, [] { return true; }, &attempts));
   assert(attempts == 0);
   mock::clear();
@@ -216,5 +224,140 @@ int main() {
   assert(s12(0xfff) == -1 && s12(0x800) == -2048 && s12(0x7ff) == 2047);
   assert(sizeof(Record) == 56 && sizeof(Slot) == 64);
   assert(NO_HUMIDITY < -100000); // Distinct from a valid zero-percent sample.
+
+  // Hardened bus: ESP32-C3 uses a 5-bit exponent, not the ESP32 0xFFFFF value.
+  // A rejected filter/timeout only reduces margin and must keep the bus ready.
+  {
+    mock::clear();
+    mock::samples[0x44] = {0xbe,0xef,0x92,0xbe,0xef,0x92};
+    Record sample{};
+    assert(read_sensor("sht4x", sample));
+    assert((mock::filters == std::vector<int>{7}));
+    assert((mock::set_timeouts == std::vector<int>{I2C::stretch_timeout}));
+    assert(mock::set_timeouts.front() == 23);
+    mock::fail_filter_enable = ESP_ERR_INVALID_ARG;
+    mock::fail_set_timeout = ESP_ERR_INVALID_ARG;
+    assert(read_sensor("sht4x", sample) && sample.error == 0 && mock::live_bus == 0);
+  }
+  // Stuck SDA is released by slow clock pulses; stuck SCL cannot be recovered.
+  {
+    mock::clear();
+    mock::stuck_pin = GPIO_NUM_6;
+    mock::sda_release_after_scl_pulses = 3;
+    assert(recover_i2c(true));
+    assert(mock::stuck_pin == -1);
+    mock::clear();
+    mock::stuck_pin = GPIO_NUM_7;
+    assert(!recover_i2c(true));
+    for (const auto pin : {GPIO_NUM_6, GPIO_NUM_7})
+      assert(std::find(mock::gpio_resets.begin(), mock::gpio_resets.end(), pin) !=
+             mock::gpio_resets.end());
+  }
+  // One NACK on the data read is absorbed by wait(10) plus one extra read.
+  {
+    mock::clear();
+    mock::samples[0x44] = {0xbe,0xef,0x92,0xbe,0xef,0x92};
+    mock::nack_reads = 1;
+    Record sample{};
+    assert(read_sensor("sht4x", sample) && sample.error == 0 && mock::reads == 2);
+  }
+  // A CRC frame error must also trigger recovery before the next constructor.
+  {
+    mock::clear();
+    mock::samples[0x44] = {0xbe,0xef,0x00,0xbe,0xef,0x92};
+    Record sample{}; unsigned n = 0;
+    assert(!read_sensor_retry("sht4x", sample,
+                              [&] { return mock::gpio_resets.size() >= 8; }, &n));
+    assert(n == 1 && mock::set_timeouts.size() == 1); // Recovery before bus 2, not in it.
+  }
+  // NACK on soft-reset does not abort the retry attempt.
+  {
+    mock::clear();
+    mock::samples[0x44] = {0xbe,0xef,0x92,0xbe,0xef,0x92};
+    mock::nack_reads = 2;
+    mock::nack_write_once = {0x94};
+    Record sample{}; unsigned n = 0;
+    assert(read_sensor_retry("sht4x", sample, [] { return false; }, &n));
+    assert(n == 2 && sample.error == 0);
+    assert(std::find(mock::writes.begin(), mock::writes.end(),
+                     std::vector<uint8_t>({0x94})) != mock::writes.end());
+  }
+  // AHT20: 0xBA reset on retry, and stuck rail frames are rejected.
+  {
+    mock::clear();
+    std::vector<uint8_t> aht = {0x08,0x80,0,0x08,0,0};
+    aht.push_back(crc8(aht.data(), aht.size()));
+    mock::samples[0x38] = aht;
+    mock::fail_reads = 1;
+    Record sample{}; unsigned n = 0;
+    assert(read_sensor_retry("aht20", sample, [] { return false; }, &n));
+    assert(n == 2 && sample.error == 0);
+    assert(!mock::writes.empty() && mock::writes.front() == std::vector<uint8_t>({0xba}));
+    for (auto stuck : {std::vector<uint8_t>{0x08,0,0,0,0,0},
+                       std::vector<uint8_t>{0x08,0xff,0xff,0xff,0xff,0xff}}) {
+      mock::clear();
+      stuck.push_back(crc8(stuck.data(), stuck.size()));
+      mock::samples[0x38] = stuck;
+      Record bad{};
+      assert(!read_sensor("aht20", bad) && bad.error == 2);
+    }
+  }
+  // Bosch: IIR filter explicitly disabled; timeout short-circuits the scan.
+  {
+    mock::clear();
+    mock::registers[{0x77,0xd0}] = {0x58};
+    mock::registers[{0x77,0xf3}] = {0};
+    mock::registers[{0x77,0x88}] = cal;
+    mock::registers[{0x77,0xfa}] = {0x7e,0xed,0x00};
+    Record sample{};
+    assert(read_sensor("bmp280", sample) && sample.error == 0);
+    assert(std::find(mock::writes.begin(), mock::writes.end(),
+                     std::vector<uint8_t>({0xf5,0x00})) != mock::writes.end());
+    mock::clear();
+    mock::registers[{0x77,0xd0}] = {0x60};
+    mock::registers[{0x77,0xf3}] = {0};
+    mock::registers[{0x77,0x88}] = cal;
+    mock::registers[{0x77,0xe1}] = {0x6a,0x01,0,0x14,0x25,0x03,0x1e};
+    mock::registers[{0x77,0xf7}] = {0x80,0,0,0x7e,0xed,0,0x7e,0x01};
+    assert(read_sensor("bme280", sample) && sample.error == 0);
+    assert(std::find(mock::writes.begin(), mock::writes.end(),
+                     std::vector<uint8_t>({0xf5,0x00})) != mock::writes.end());
+    mock::clear();
+    mock::registers[{0x77,0xd0}] = {0x60};
+    mock::reg_timeouts = 1;
+    assert(!read_sensor("bme280", sample));
+    assert((mock::reg_reads == std::vector<int>{0x76 * 256 + 0xd0}));
+    mock::clear();
+    mock::registers[{0x77,0xd0}] = {0x60};
+    mock::registers[{0x77,0xf3}] = {0};
+    mock::registers[{0x77,0x88}] = cal;
+    mock::registers[{0x77,0xe1}] = {0x6a,0x01,0,0x14,0x25,0x03,0x1e};
+    mock::registers[{0x77,0xf7}] = std::vector<uint8_t>(8, 0);
+    assert(!read_sensor("bme280", sample) && sample.error == 2);
+    mock::registers[{0x77,0xf7}] = std::vector<uint8_t>(8, 0xff);
+    assert(!read_sensor("bme280", sample) && sample.error == 2);
+    mock::clear();
+    mock::registers[{0x77,0xd0}] = {0x58};
+    mock::registers[{0x77,0xf3}] = {0};
+    mock::registers[{0x77,0x88}] = cal;
+    mock::registers[{0x77,0xfa}] = {0,0,0};
+    assert(!read_sensor("bmp280", sample) && sample.error == 2);
+  }
+  // GPIO5 is always reset to floating after DHT / 1-Wire, even on failure.
+  {
+    mock::clear();
+    mock::stuck_pin = GPIO_NUM_5;
+    mock::pin_pull_mode[GPIO_NUM_5] = GPIO_PULLUP_ONLY;
+    Record wire{};
+    assert(!read_sensor("dht11", wire));
+    assert(mock::pin_pull_mode[GPIO_NUM_5] == GPIO_FLOATING);
+    assert(std::count(mock::gpio_resets.begin(), mock::gpio_resets.end(), GPIO_NUM_5) >= 1);
+    mock::clear();
+    mock::stuck_pin = GPIO_NUM_5;
+    mock::pin_pull_mode[GPIO_NUM_5] = GPIO_PULLUP_ONLY;
+    assert(!read_sensor("ds18b20", wire));
+    assert(mock::pin_pull_mode[GPIO_NUM_5] == GPIO_FLOATING);
+    assert(std::count(mock::gpio_resets.begin(), mock::gpio_resets.end(), GPIO_NUM_5) >= 1);
+  }
   std::cout << "sensor protocol vectors, CRC, missing devices, BME and BMP280 compensation passed\n";
 }

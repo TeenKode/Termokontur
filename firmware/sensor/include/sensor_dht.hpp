@@ -10,6 +10,7 @@ inline bool decode_dht(const uint8_t *b, bool dht22, Record &r) {
 }
 inline bool dht(bool dht22, Record &r, const CancelCheck *check = nullptr) {
   if (cancelled(check)) return false;
+  struct ReleaseWire { ~ReleaseWire() { release_wire_pin(); } } release;
   line_init();
   if (!wait_sensor_ms(2000, check)) return false;
   gpio_set_level(DATA_PIN, 0);

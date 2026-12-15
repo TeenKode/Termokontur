@@ -6,6 +6,13 @@
 
 namespace sensor {
 constexpr gpio_num_t DATA_PIN = GPIO_NUM_5;
+inline void release_wire_pin() {
+  // GPIO5 doubles as the 1-Wire/DHT data line. Never leave it driven low
+  // (or internally pulled) after an aborted read: that leaks current in
+  // deep sleep and can hold the line against the external pull-up.
+  gpio_reset_pin(DATA_PIN);
+  gpio_set_pull_mode(DATA_PIN, GPIO_FLOATING);
+}
 inline void line_init() {
   gpio_set_level(DATA_PIN, 1);
   gpio_set_direction(DATA_PIN, GPIO_MODE_INPUT_OUTPUT_OD);
