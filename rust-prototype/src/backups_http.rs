@@ -84,7 +84,7 @@ fn copy_conn_to_file(src: &Connection, dest: &Path) -> Result<(), Box<dyn Error 
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
     options.open(dest)?;

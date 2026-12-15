@@ -147,7 +147,7 @@ fn _write_private(path: &Path, content: &[u8]) -> Result<(), Box<dyn Error + Sen
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
     let mut file = options.open(path)?;

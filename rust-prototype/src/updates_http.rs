@@ -274,7 +274,7 @@ pub(super) fn request_update(db_path: &Path) -> Result<Response, Box<dyn Error +
     opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
 
