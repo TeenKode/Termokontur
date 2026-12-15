@@ -109,9 +109,8 @@ pub(super) async fn update_check(db_path: PathBuf) -> Result<Response, Box<dyn E
         if is_supported {
             let parent = db_path_clone.parent().unwrap_or_else(|| Path::new("."));
             let status_path = parent.join("update-status.json");
-            if let Ok(content) = fs::read_to_string(&status_path) {
-                let slice = &content[..content.len().min(12000)];
-                if let Ok(event) = serde_json::from_str::<Value>(slice) {
+            if let Some(slice) = updates_http::read_status_prefix(&status_path, 12000) {
+                if let Ok(event) = serde_json::from_str::<Value>(&slice) {
                     if let Some(obj) = event.as_object() {
                         if let Some(state_val) = obj.get("state").and_then(Value::as_str) {
                             if matches!(state_val, "success" | "failed" | "installing" | "queued") {
@@ -295,77 +294,193 @@ pub(super) async fn update_check(db_path: PathBuf) -> Result<Response, Box<dyn E
     Ok(Json(Value::Object(result_obj)).into_response())
 }
 
-pub(crate) async fn firmware_retry(db_path: PathBuf) -> Result<Response, Box<dyn Error + Send + Sync>> {
+struct TempCheckout(PathBuf);
+
+impl Drop for TempCheckout {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fetch_git_bundle(bundle_tag: &str) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
+    let hex = crate::auth::random_hex(6).map_err(|e| e.to_string())?;
+    let checkout = std::env::temp_dir().join(format!(
+        "termokontur-firmware-{}-{hex}",
+        std::process::id()
+    ));
+    let _guard = TempCheckout(checkout.clone());
+    let clone_out = std::process::Command::new("git")
+        .args([
+            "clone",
+            "--quiet",
+            "--no-checkout",
+            "--depth=1",
+            "--single-branch",
+            "--no-tags",
+            "--branch",
+            bundle_tag,
+            &format!("{REPOSITORY}.git"),
+        ])
+        .arg(&checkout)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()?;
+    if !clone_out.status.success() {
+        return Err("git clone firmware bundle failed".into());
+    }
+    let show_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&checkout)
+        .args(["show", &format!("HEAD:{RELEASE_FILE}")])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()?;
+    if !show_out.status.success() {
+        return Err("git show firmware bundle failed".into());
+    }
+    if show_out.stdout.len() > 16 * 1024 * 1024 + 65536 {
+        return Err("Архив прошивок превышает допустимый размер".into());
+    }
+    Ok(show_out.stdout)
+}
+
+fn validate_release_candidate(
+    bytes: &[u8],
+    expected_version: &str,
+    expected_commit: Option<&str>,
+) -> Result<firmware_kit::FactoryImage, String> {
+    if bytes.len() > 16 * 1024 * 1024 + 65536 {
+        return Err("Архив прошивок превышает допустимый размер".into());
+    }
+    let bundle = firmware_kit::read_kit(bytes)?;
+    if bundle.version != expected_version {
+        return Err("Версия архива прошивок не совпадает с версией панели".into());
+    }
+    if let Some(rev) = expected_commit {
+        if bundle.source_commit != rev {
+            return Err("Комплект прошивки собран для другой ревизии панели".into());
+        }
+    }
+    Ok(bundle)
+}
+
+async fn download_firmware_release(
+    expected_commit: Option<&str>,
+) -> Result<(Vec<u8>, firmware_kit::FactoryImage), String> {
+    if let Some(rev) = expected_commit {
+        if !sha_valid(rev) {
+            return Err("В запросе указана некорректная ревизия панели".into());
+        }
+    }
     let version = env!("CARGO_PKG_VERSION");
-    let release_file = RELEASE_FILE;
-    let repository = REPOSITORY;
-    let release_url = format!("{repository}/releases/download/firmware-v{version}/{release_file}");
+    let release_url = format!("{REPOSITORY}/releases/download/firmware-v{version}/{RELEASE_FILE}");
     let bundle_tag = format!("firmware-bundle-v{version}");
-    let bundle_url = format!("https://raw.githubusercontent.com/TeenKode/Termokontur/refs/tags/{bundle_tag}/{release_file}");
+    let bundle_url = format!(
+        "https://raw.githubusercontent.com/TeenKode/Termokontur/refs/tags/{bundle_tag}/{RELEASE_FILE}"
+    );
 
     let client = Client::builder()
         .timeout(Duration::from_secs(18))
         .redirect(reqwest::redirect::Policy::default())
-        .build()?;
+        .build()
+        .map_err(|e| e.to_string())?;
 
-    async fn download_url(client: &Client, url: &str) -> Result<Bytes, Box<dyn Error + Send + Sync>> {
-        let resp = client.get(url).send().await?;
+    async fn download_url(client: &Client, url: &str) -> Result<Vec<u8>, String> {
+        let resp = client.get(url).send().await.map_err(|e| e.to_string())?;
         if !resp.status().is_success() {
-            return Err(format!("HTTP status {}", resp.status()).into());
+            return Err(format!("HTTP {}", resp.status().as_u16()));
         }
-        let bytes = resp.bytes().await?;
+        let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
         if bytes.len() > 16 * 1024 * 1024 + 65536 {
             return Err("Архив прошивок превышает допустимый размер".into());
         }
-        Ok(bytes)
+        Ok(bytes.to_vec())
     }
 
-    let mut data = None;
-    for url in &[&release_url, &bundle_url] {
-        if let Ok(bytes) = download_url(&client, url).await {
-            if let Ok(bundle) = firmware_kit::read_kit(&bytes) {
-                if bundle.version == version {
-                    data = Some(bytes);
-                    break;
-                }
+    for (_source_name, url) in [("GitHub Release", &release_url), ("GitHub raw tag", &bundle_url)] {
+        if let Ok(raw) = download_url(&client, url).await {
+            if let Ok(bundle) = validate_release_candidate(&raw, version, expected_commit) {
+                return Ok((raw, bundle));
             }
         }
     }
 
-    let bytes = match data {
-        Some(b) => b,
-        None => {
-            return Ok((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"detail": "Готовый комплект прошивки не получен ни из одного источника."})),
-            ).into_response());
+    let tag_for_git = bundle_tag.clone();
+    if let Ok(Ok(raw)) = tokio::task::spawn_blocking(move || fetch_git_bundle(&tag_for_git)).await {
+        if let Ok(bundle) = validate_release_candidate(&raw, version, expected_commit) {
+            return Ok((raw, bundle));
         }
-    };
+    }
 
-    let db_path_clone = db_path.clone();
-    let bytes_clone = bytes.clone();
-    let store_result = tokio::task::spawn_blocking(move || {
-        let parent = db_path_clone.parent().unwrap_or_else(|| Path::new("."));
+    Err("Готовый комплект прошивки не получен ни из одного источника.".into())
+}
+
+async fn store_firmware_release(
+    db_path: PathBuf,
+    bytes: Vec<u8>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let version = env!("CARGO_PKG_VERSION");
+    tokio::task::spawn_blocking(move || -> Result<(), Box<dyn Error + Send + Sync>> {
+        let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
         let firmware_dir = parent.join("firmware");
         fs::create_dir_all(&firmware_dir)?;
         let target_path = firmware_dir.join(format!("{version}.zip"));
-        let temp_path = firmware_dir.join(format!("{version}.tmp.{}", std::process::id()));
-        {
-            let mut file = fs::File::create(&temp_path)?;
-            file.write_all(&bytes_clone)?;
+        let hex = crate::auth::random_hex(6).map_err(|e| e.to_string())?;
+        let temp_path = firmware_dir.join(format!(".{version}.tmp.{}.{hex}", std::process::id()));
+        let write_res = (|| -> Result<(), Box<dyn Error + Send + Sync>> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp_path, &target_path)?;
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = fs::remove_file(&temp_path);
         }
-        fs::rename(&temp_path, &target_path)?;
-        Ok::<(), Box<dyn Error + Send + Sync>>(())
-    }).await;
+        write_res
+    })
+    .await?
+}
 
-    if let Err(e) = store_result {
+pub(crate) async fn fetch_firmware_cli(
+    db_path: PathBuf,
+    revision: &str,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let (bytes, _) = download_firmware_release(Some(revision))
+        .await
+        .map_err(|msg| -> Box<dyn Error + Send + Sync> { msg.into() })?;
+    store_firmware_release(db_path, bytes).await
+}
+
+pub(crate) async fn firmware_retry(db_path: PathBuf) -> Result<Response, Box<dyn Error + Send + Sync>> {
+    let (bytes, bundle) = match download_firmware_release(None).await {
+        Ok(res) => res,
+        Err(detail) => {
+            return Ok((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"detail": detail})),
+            )
+                .into_response());
+        }
+    };
+
+    if let Err(e) = store_firmware_release(db_path, bytes).await {
         return Ok((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"detail": e.to_string()})),
-        ).into_response());
+        )
+            .into_response());
     }
 
-    let bundle = firmware_kit::read_kit(&bytes).map_err(|s| Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, s)) as Box<dyn Error + Send + Sync>)?;
     let esp32_sha256 = firmware_kit::sha256(&bundle.image[firmware_kit::APP_OFFSET..]);
     let resp_json = json!({
         "version": bundle.version,
@@ -398,5 +513,33 @@ mod tests {
     fn test_read_source_version() {
         let text = "__version__ = \"1.45.1\"\n";
         assert_eq!(read_source_version(text).unwrap(), "1.45.1");
+    }
+
+    #[test]
+    fn test_cyrillic_update_status_over_12kb_does_not_panic() {
+        let dir = std::env::temp_dir().join(format!(
+            "tk_net_ops_utf8_{}_{}",
+            std::process::id(),
+            crate::auth::random_hex(4).unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let status_path = dir.join("update-status.json");
+
+        // Odd ASCII prefix + 2-byte Cyrillic 'Я' ensures byte offset 12000 is NOT a char boundary
+        let prefix = r#"{"state":"failed","phase":"failed","message":""#;
+        assert_eq!(prefix.len() % 2, 0);
+        let prefix_odd = format!(" {prefix}");
+        assert_eq!(prefix_odd.len() % 2, 1);
+        let big = format!("{prefix_odd}{}\"}}", "Я".repeat(7500));
+        assert!(big.len() > 15000);
+        assert!(!big.is_char_boundary(12000));
+        fs::write(&status_path, &big).unwrap();
+
+        let slice = updates_http::read_status_prefix(&status_path, 12000).unwrap();
+        assert_eq!(slice.len(), 11999);
+        // Truncated JSON fails to parse cleanly instead of panicking on UTF-8 slice
+        assert!(serde_json::from_str::<Value>(&slice).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

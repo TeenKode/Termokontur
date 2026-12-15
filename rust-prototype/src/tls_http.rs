@@ -26,7 +26,7 @@ fn storage_dir(db_path: &Path) -> PathBuf {
     db_path.parent().unwrap_or_else(|| Path::new(".")).join("tls")
 }
 
-fn current_pair(conn: &Connection) -> (String, String, String) {
+pub(crate) fn current_pair(conn: &Connection) -> (String, String, String) {
     let mut cert = String::new();
     let mut key = String::new();
     let mut password = String::new();
@@ -59,7 +59,29 @@ fn current_pair(conn: &Connection) -> (String, String, String) {
     )
 }
 
-fn check_pair(cert_path: &str, key_path: &str, password: &str) -> String {
+fn load_private_key(
+    key_bytes: &[u8],
+    password: &str,
+) -> Result<PKey<openssl::pkey::Private>, openssl::error::ErrorStack> {
+    let is_encrypted_pem = key_bytes.windows(9).any(|w| w == b"ENCRYPTED");
+    if password.is_empty() {
+        if is_encrypted_pem {
+            PKey::private_key_from_pem_passphrase(key_bytes, b"")
+        } else {
+            PKey::private_key_from_pem(key_bytes)
+                .or_else(|_| PKey::private_key_from_der(key_bytes))
+        }
+    } else if is_encrypted_pem {
+        PKey::private_key_from_pem_passphrase(key_bytes, password.as_bytes())
+    } else {
+        PKey::private_key_from_pem_passphrase(key_bytes, password.as_bytes())
+            .or_else(|_| PKey::private_key_from_pkcs8_passphrase(key_bytes, password.as_bytes()))
+            .or_else(|_| PKey::private_key_from_pem(key_bytes))
+            .or_else(|_| PKey::private_key_from_der(key_bytes))
+    }
+}
+
+pub(crate) fn check_pair(cert_path: &str, key_path: &str, password: &str) -> String {
     if cert_path.is_empty() && key_path.is_empty() {
         return String::new();
     }
@@ -86,14 +108,7 @@ fn check_pair(cert_path: &str, key_path: &str, password: &str) -> String {
         Err(_) => return "Сертификат или ключ недоступен. Загрузите файлы заново.".to_string(),
     };
 
-    let pkey = if password.is_empty() {
-        PKey::private_key_from_pem(&key_bytes)
-            .or_else(|_| PKey::private_key_from_der(&key_bytes))
-    } else {
-        PKey::private_key_from_pem_passphrase(&key_bytes, password.as_bytes())
-    };
-
-    let pkey = match pkey {
+    let pkey = match load_private_key(&key_bytes, password) {
         Ok(k) => k,
         Err(_) => return "Не удалось проверить сертификат. Проверьте ключ, формат файлов и пароль.".to_string(),
     };
@@ -119,8 +134,42 @@ fn check_pair(cert_path: &str, key_path: &str, password: &str) -> String {
     String::new()
 }
 
+pub(crate) fn build_ssl_acceptor(
+    cert: &str,
+    key: &str,
+    password: &str,
+) -> Result<openssl::ssl::SslAcceptor, Box<dyn Error + Send + Sync>> {
+    if cert.is_empty() || key.is_empty() {
+        return Err("Загрузите сертификат и его закрытый ключ.".into());
+    }
+    let err = check_pair(cert, key, password);
+    if !err.is_empty() {
+        return Err(err.into());
+    }
+    let cert_bytes = fs::read(cert)?;
+    let key_bytes = fs::read(key)?;
+    let pkey = load_private_key(&key_bytes, password)?;
+    let mut builder =
+        openssl::ssl::SslAcceptor::mozilla_intermediate_v5(openssl::ssl::SslMethod::tls())?;
+    if cert_bytes
+        .windows(b"-----BEGIN CERTIFICATE-----".len())
+        .any(|w| w == b"-----BEGIN CERTIFICATE-----")
+    {
+        builder.set_certificate_chain_file(cert)?;
+    } else {
+        let x509 = X509::from_der(&cert_bytes)?;
+        builder.set_certificate(&x509)?;
+    }
+    builder.set_private_key(&pkey)?;
+    builder.check_private_key()?;
+    Ok(builder.build())
+}
+
 fn _pem_cert(raw: &[u8]) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
-    if raw.windows(25).any(|w| w == b"-----BEGIN CERTIFICATE-----") {
+    if raw
+        .windows(b"-----BEGIN CERTIFICATE-----".len())
+        .any(|w| w == b"-----BEGIN CERTIFICATE-----")
+    {
         let _ = X509::from_pem(raw)?;
         Ok(raw.to_vec())
     } else {
@@ -254,31 +303,43 @@ fn details(path: &str) -> Option<serde_json::Value> {
     }))
 }
 
-fn state_dict(conn: &Connection, db_path: &Path) -> serde_json::Value {
-    let (cert, key, password) = current_pair(conn);
-    let configured = !cert.is_empty() && !key.is_empty();
-    let error = check_pair(&cert, &key, &password);
-    let source = if _owned_version(db_path, &cert).is_some() {
+fn state_dict(
+    conn: &Connection,
+    db_path: &Path,
+    tls_runtime: Option<&super::TlsRuntime>,
+) -> serde_json::Value {
+    let pair = current_pair(conn);
+    let configured = !pair.0.is_empty() && !pair.1.is_empty();
+    let error = check_pair(&pair.0, &pair.1, &pair.2);
+    let source = if _owned_version(db_path, &pair.0).is_some() {
         "upload"
-    } else if !cert.is_empty() {
+    } else if !pair.0.is_empty() {
         "environment"
     } else {
         ""
     };
+    let (managed, active, restart_pending) = match tls_runtime {
+        Some(rt) => (true, !rt.running_pair.0.is_empty(), rt.running_pair != pair),
+        None => (false, false, false),
+    };
 
     json!({
         "configured": configured,
-        "active": false,
-        "managed": false,
-        "restart_pending": false,
+        "active": active,
+        "managed": managed,
+        "restart_pending": restart_pending,
         "error": error,
         "source": source,
-        "details": details(&cert),
+        "details": details(&pair.0),
     })
 }
 
-pub(super) fn status(conn: &Connection, db_path: &Path) -> Result<Response, Box<dyn Error + Send + Sync>> {
-    Ok(Json(state_dict(conn, db_path)).into_response())
+pub(super) fn status(
+    conn: &Connection,
+    db_path: &Path,
+    tls_runtime: Option<&super::TlsRuntime>,
+) -> Result<Response, Box<dyn Error + Send + Sync>> {
+    Ok(Json(state_dict(conn, db_path, tls_runtime)).into_response())
 }
 
 pub(super) fn upload_certificate(
@@ -287,6 +348,7 @@ pub(super) fn upload_certificate(
     cert_bytes: Option<&[u8]>,
     key_bytes: Option<&[u8]>,
     password: &str,
+    tls_runtime: Option<&super::TlsRuntime>,
 ) -> Result<Response, Box<dyn Error + Send + Sync>> {
     if cert_bytes.is_none() && key_bytes.is_none() {
         return Err("Выберите хотя бы один файл.".into());
@@ -389,7 +451,7 @@ pub(super) fn upload_certificate(
 
         _remove_owned(db_path, &old_cert, &old_key);
 
-        status(conn, db_path)
+        status(conn, db_path, tls_runtime)
     })();
 
     if stage.exists() {
@@ -398,21 +460,51 @@ pub(super) fn upload_certificate(
     res
 }
 
-pub(super) fn delete_certificate(conn: &Connection, db_path: &Path) -> Result<Response, Box<dyn Error + Send + Sync>> {
+pub(super) fn delete_certificate(
+    conn: &Connection,
+    db_path: &Path,
+    tls_runtime: Option<&super::TlsRuntime>,
+) -> Result<Response, Box<dyn Error + Send + Sync>> {
     let (old_cert, old_key, _) = current_pair(conn);
     for name in KEYS {
         conn.execute("DELETE FROM settings WHERE key = ?", [name])?;
     }
     _remove_owned(db_path, &old_cert, &old_key);
-    status(conn, db_path)
+    status(conn, db_path, tls_runtime)
 }
 
-pub(super) fn apply(_conn: &Connection, _db_path: &Path) -> Result<Response, Box<dyn Error + Send + Sync>> {
-    Ok((
-        StatusCode::CONFLICT,
-        Json(json!({"detail": "Запустите панель через python -m termokontur.server."})),
-    )
-        .into_response())
+pub(super) fn apply(
+    conn: &Connection,
+    _db_path: &Path,
+    tls_runtime: Option<&super::TlsRuntime>,
+) -> Result<Response, Box<dyn Error + Send + Sync>> {
+    let Some(rt) = tls_runtime else {
+        return Ok((
+            StatusCode::CONFLICT,
+            Json(json!({"detail": "Запустите панель через python -m termokontur.server."})),
+        )
+            .into_response());
+    };
+    let pair = current_pair(conn);
+    let configured = !pair.0.is_empty() && !pair.1.is_empty();
+    let error = check_pair(&pair.0, &pair.1, &pair.2);
+    if !error.is_empty() {
+        return Ok((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"detail": error})),
+        )
+            .into_response());
+    }
+    let restart_pending = rt.running_pair != pair;
+    if !restart_pending {
+        return Ok(Json(json!({"ok": true, "restarting": false})).into_response());
+    }
+    let tx = rt.restart_tx.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let _ = tx.send(true);
+    });
+    Ok(Json(json!({"ok": true, "restarting": true, "https": configured})).into_response())
 }
 
 fn _panel_sensor_ca(conn: &Connection) -> String {
@@ -428,7 +520,10 @@ fn _ca_certificates(raw: &[u8]) -> Result<Vec<X509>, Box<dyn Error + Send + Sync
     if raw.is_empty() || raw.len() > MAX_UPLOAD || raw.windows(11).any(|w| w == b"PRIVATE KEY") {
         return Err("Загрузите только публичные сертификаты УЦ, без закрытого ключа.".into());
     }
-    let certs = if raw.windows(25).any(|w| w == b"-----BEGIN CERTIFICATE-----") {
+    let certs = if raw
+        .windows(b"-----BEGIN CERTIFICATE-----".len())
+        .any(|w| w == b"-----BEGIN CERTIFICATE-----")
+    {
         X509::stack_from_pem(raw)?
     } else {
         vec![X509::from_der(raw)?]
@@ -586,10 +681,191 @@ pub(super) fn sensor_ca_delete(conn: &Connection, db_path: &Path) -> Result<Resp
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::to_bytes;
+    use openssl::{
+        asn1::Asn1Time,
+        bn::BigNum,
+        hash::MessageDigest,
+        pkey::PKey,
+        rsa::Rsa,
+        symm::Cipher,
+        x509::{X509Builder, X509NameBuilder},
+    };
+    use serde_json::Value;
+
+    fn generate_cert_and_encrypted_key(password: &str) -> (Vec<u8>, Vec<u8>) {
+        let rsa = Rsa::generate(2048).unwrap();
+        let pkey = PKey::from_rsa(rsa).unwrap();
+
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "termokontur.local").unwrap();
+        let name = name.build();
+
+        let mut builder = X509Builder::new().unwrap();
+        builder.set_version(2).unwrap();
+        let serial = BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap();
+        builder.set_serial_number(&serial).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(&pkey).unwrap();
+        let not_before = Asn1Time::days_from_now(0).unwrap();
+        let not_after = Asn1Time::days_from_now(30).unwrap();
+        builder.set_not_before(&not_before).unwrap();
+        builder.set_not_after(&not_after).unwrap();
+        builder.sign(&pkey, MessageDigest::sha256()).unwrap();
+
+        let cert_pem = builder.build().to_pem().unwrap();
+        let key_pem = if password.is_empty() {
+            pkey.private_key_to_pem_pkcs8().unwrap()
+        } else {
+            pkey.private_key_to_pem_pkcs8_passphrase(Cipher::aes_256_cbc(), password.as_bytes())
+                .unwrap()
+        };
+        (cert_pem, key_pem)
+    }
 
     #[test]
     fn test_storage_dir() {
         let p = Path::new("test.db");
         assert_eq!(storage_dir(p), Path::new("tls"));
+    }
+
+    #[test]
+    fn build_ssl_acceptor_supports_encrypted_key_and_rejects_bad_password() {
+        let dir = std::env::temp_dir().join(format!(
+            "tk_tls_acceptor_test_{}_{}",
+            std::process::id(),
+            crate::auth::random_hex(4).unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        let (cert_pem, enc_key_pem) = generate_cert_and_encrypted_key("secret-pass-42");
+        fs::write(&cert_path, &cert_pem).unwrap();
+        fs::write(&key_path, &enc_key_pem).unwrap();
+
+        let cert_str = cert_path.to_str().unwrap();
+        let key_str = key_path.to_str().unwrap();
+
+        assert_eq!(check_pair(cert_str, key_str, "secret-pass-42"), "");
+        assert!(build_ssl_acceptor(cert_str, key_str, "secret-pass-42").is_ok());
+
+        // Wrong password and empty password must fail immediately without hanging
+        assert!(!check_pair(cert_str, key_str, "wrong-pass").is_empty());
+        assert!(build_ssl_acceptor(cert_str, key_str, "wrong-pass").is_err());
+        assert!(!check_pair(cert_str, key_str, "").is_empty());
+        assert!(build_ssl_acceptor(cert_str, key_str, "").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn state_dict_and_apply_in_unmanaged_and_managed_modes() {
+        let dir = std::env::temp_dir().join(format!(
+            "tk_tls_state_test_{}_{}",
+            std::process::id(),
+            crate::auth::random_hex(4).unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("termokontur.sqlite3");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+            [],
+        )
+        .unwrap();
+
+        // 1. Unmanaged mode: managed=false, active=false, restart_pending=false, apply -> 409
+        let unmanaged = state_dict(&conn, &db_path, None);
+        assert_eq!(unmanaged["managed"], false);
+        assert_eq!(unmanaged["active"], false);
+        assert_eq!(unmanaged["restart_pending"], false);
+
+        let resp = apply(&conn, &db_path, None).unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(
+            body["detail"],
+            "Запустите панель через python -m termokontur.server."
+        );
+
+        // 2. Managed mode with no TLS configured and running HTTP ("", "", "")
+        let (restart_tx, mut restart_rx) = tokio::sync::watch::channel(false);
+        let rt_http = super::super::TlsRuntime {
+            running_pair: (String::new(), String::new(), String::new()),
+            restart_tx: restart_tx.clone(),
+        };
+        let st = state_dict(&conn, &db_path, Some(&rt_http));
+        assert_eq!(st["managed"], true);
+        assert_eq!(st["active"], false);
+        assert_eq!(st["configured"], false);
+        assert_eq!(st["restart_pending"], false);
+
+        let resp = apply(&conn, &db_path, Some(&rt_http)).unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body, json!({"ok": true, "restarting": false}));
+
+        // 3. Upload valid encrypted certificate pair -> restart_pending=true, apply -> restarting=true
+        let (cert_pem, key_pem) = generate_cert_and_encrypted_key("tls-key-pw");
+        let upload_resp = upload_certificate(
+            &conn,
+            &db_path,
+            Some(&cert_pem),
+            Some(&key_pem),
+            "tls-key-pw",
+            Some(&rt_http),
+        )
+        .unwrap();
+        assert_eq!(upload_resp.status(), StatusCode::OK);
+        let uploaded_state: Value =
+            serde_json::from_slice(&to_bytes(upload_resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(uploaded_state["managed"], true);
+        assert_eq!(uploaded_state["configured"], true);
+        assert_eq!(uploaded_state["active"], false);
+        assert_eq!(uploaded_state["restart_pending"], true);
+        assert_eq!(uploaded_state["error"], "");
+
+        let apply_resp = apply(&conn, &db_path, Some(&rt_http)).unwrap();
+        assert_eq!(apply_resp.status(), StatusCode::OK);
+        let apply_body: Value =
+            serde_json::from_slice(&to_bytes(apply_resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(
+            apply_body,
+            json!({"ok": true, "restarting": true, "https": true})
+        );
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), restart_rx.changed())
+            .await
+            .expect("restart signal should arrive")
+            .unwrap();
+        assert!(*restart_rx.borrow());
+
+        // 4. Managed mode where running_pair matches current_pair -> active=true, restart_pending=false
+        let active_pair = current_pair(&conn);
+        let (tx2, _rx2) = tokio::sync::watch::channel(false);
+        let rt_https = super::super::TlsRuntime {
+            running_pair: active_pair,
+            restart_tx: tx2,
+        };
+        let st_active = state_dict(&conn, &db_path, Some(&rt_https));
+        assert_eq!(st_active["managed"], true);
+        assert_eq!(st_active["active"], true);
+        assert_eq!(st_active["restart_pending"], false);
+
+        // 5. Broken certificate path in managed mode -> apply returns 422
+        conn.execute(
+            "UPDATE settings SET value='/nonexistent/cert.pem' WHERE key='tls_cert_path'",
+            [],
+        )
+        .unwrap();
+        let bad_resp = apply(&conn, &db_path, Some(&rt_https)).unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        drop(conn);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

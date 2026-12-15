@@ -3,7 +3,7 @@ use crate::offline_http::{local_time, net_ops, reports_http, updates_http};
 use crate::{sensor_mqtt, write_gate};
 use ring::digest::{digest, SHA256};
 use rusqlite::{params, Connection, OpenFlags};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::{
     error::Error,
     fs,
@@ -284,14 +284,17 @@ pub fn queue_due_reports(db_path: &Path) -> Result<usize, Box<dyn Error + Send +
         if claim == 0 {
             continue;
         }
-        let payload = json!({"source": "report", "subscription_id": sid, "period_key": period_key}).to_string();
         conn.execute(
-            "INSERT OR IGNORE INTO max_inbox(event_id, bot_scope, update_type, payload, state, created_at, updated_at) VALUES(?, ?, 'internal_notice', ?, 'done', ?, ?)",
-            params![event_id, bot_scope, payload, stamp, stamp],
+            "INSERT OR IGNORE INTO max_inbox(event_id, state, updated_at, bot_scope) VALUES(?1, 'complete', ?2, ?3)",
+            params![event_id, stamp, bot_scope],
         )?;
         conn.execute(
-            "INSERT OR IGNORE INTO max_outbox(event_id, user_id, text, attempts, next_retry_at, created_at) VALUES(?, ?, ?, 0, ?, ?)",
-            params![event_id, user_id, msg, stamp, stamp],
+            "INSERT OR IGNORE INTO max_outbox(event_id, user_id, text, attempts, next_retry_at) VALUES(?1, ?2, ?3, 0, ?4)",
+            params![event_id, user_id, msg, stamp],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO max_outbox_ui(event_id, delivery_mode, notify) VALUES(?1, 'notice', 1)",
+            params![event_id],
         )?;
         queued += 1;
     }

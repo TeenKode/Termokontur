@@ -160,8 +160,11 @@ pub(super) fn inspect(path: &Path) -> Result<(), String> {
 }
 
 fn publish_backup(db_path: &Path, dest: &Path, validate: bool) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let parent = dest.parent().ok_or("Invalid path")?;
-    let tmp_name = format!("tmp-{}.sqlite3", crate::auth::random_hex(6)?);
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp_name = format!(".backup-{}.sqlite3", crate::auth::random_hex(6)?);
     let tmp_path = parent.join(tmp_name);
     let _ = fs::remove_file(&tmp_path);
     copy_database(db_path, &tmp_path)?;
@@ -171,7 +174,38 @@ fn publish_backup(db_path: &Path, dest: &Path, validate: bool) -> Result<(), Box
             return Err(e.into());
         }
     }
-    fs::rename(&tmp_path, dest)?;
+    if let Err(e) = fs::rename(&tmp_path, dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+pub(crate) fn create_update_backup(
+    db_path: &Path,
+    target_path: &Path,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let parent = target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(parent)?;
+    if !parent.is_dir() {
+        return Err("Родительский путь резервной копии не является каталогом".into());
+    }
+    #[cfg(unix)]
+    if fs::symlink_metadata(target_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("Целевой путь резервной копии не должен быть символической ссылкой".into());
+    }
+    let _guard = crate::write_gate::exclusive(db_path, true)?;
+    publish_backup(db_path, target_path, false)?;
     Ok(())
 }
 
@@ -430,5 +464,45 @@ mod tests {
         assert!(is_valid_backup_name("termokontur-pre-restore-20261215T120000Z-123456abcdef.sqlite3"));
         assert!(is_valid_backup_name("pre-update-20261215T120000Z-0123456789abcdef0123456789abcdef01234567.sqlite3"));
         assert!(!is_valid_backup_name("termokontur-bad-20261215T120000Z-123456abcdef.sqlite3"));
+    }
+
+    #[test]
+    fn create_update_backup_requires_paused_gate_and_sets_mode_and_delete_journal() {
+        let dir = std::env::temp_dir().join(format!(
+            "tk_update_backup_test_{}_{}",
+            std::process::id(),
+            crate::auth::random_hex(4).unwrap()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("termokontur.sqlite3");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)", []).unwrap();
+            conn.execute("INSERT INTO t(v) VALUES('ok')", []).unwrap();
+        }
+
+        let target = dir.join("nested_backups").join("pre-update-test.sqlite3");
+        // Must fail when update is NOT paused
+        assert!(create_update_backup(&db_path, &target).is_err());
+
+        crate::write_gate::pause_for_update(&db_path).unwrap();
+        create_update_backup(&db_path, &target).unwrap();
+        assert!(target.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let bconn = Connection::open(&target).unwrap();
+        let val: String = bconn.query_row("SELECT v FROM t WHERE id=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(val, "ok");
+        let jmode: String = bconn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        assert_eq!(jmode.to_lowercase(), "delete");
+        drop(bconn);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

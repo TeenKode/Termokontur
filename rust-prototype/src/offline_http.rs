@@ -45,19 +45,19 @@ mod firmware_http;
 #[path = "firmware_store.rs"]
 mod firmware_store;
 #[path = "firmware_kit.rs"]
-mod firmware_kit;
+pub(crate) mod firmware_kit;
 #[path = "sensor_installer.rs"]
 mod sensor_installer;
 #[path = "reports_http.rs"]
 pub(crate) mod reports_http;
 #[path = "backups_http.rs"]
-mod backups_http;
+pub(crate) mod backups_http;
 #[path = "static_ui.rs"]
 mod static_ui;
 #[path = "updates_http.rs"]
 pub(crate) mod updates_http;
 #[path = "tls_http.rs"]
-mod tls_http;
+pub(crate) mod tls_http;
 #[path = "sensor_bootstrap.rs"]
 mod sensor_bootstrap;
 #[path = "report_exports.rs"]
@@ -68,11 +68,21 @@ mod max_http;
 pub(crate) mod net_ops;
 
 #[derive(Clone)]
+pub(crate) struct TlsRuntime {
+    pub running_pair: (String, String, String),
+    pub restart_tx: tokio::sync::watch::Sender<bool>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct IsHttps(pub bool);
+
+#[derive(Clone)]
 struct Snapshot {
     path: PathBuf,
     secret: Arc<str>,
     writable: bool,
     failed_logins: Arc<std::sync::Mutex<HashMap<String, Vec<std::time::Instant>>>>,
+    pub(crate) tls_runtime: Option<Arc<TlsRuntime>>,
 }
 
 fn cookie(headers: &HeaderMap) -> Option<String> {
@@ -527,7 +537,7 @@ async fn protected(state: Snapshot, method: Method, headers: HeaderMap, query: O
             }
             Operation::TlsStatus => {
                 let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
-                tls_http::status(&conn, Path::new(&path_str))
+                tls_http::status(&conn, Path::new(&path_str), state.tls_runtime.as_deref())
             }
             Operation::TlsSensorCa => {
                 let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
@@ -725,7 +735,7 @@ enum AdminWrite {
     SensorOnboard,
     SensorSetup,
     Calendar,
-    ChangePassword,
+    ChangePassword(bool),
     SaveBuildingAccount(String),
     DeleteBuildingAccount(String),
     PutSettings,
@@ -774,7 +784,7 @@ impl AdminWrite {
             Self::SensorOnboard => "/api/sensors/onboard",
             Self::SensorSetup => "/api/sensors/defaults",
             Self::Calendar => "/api/school-calendar",
-            Self::ChangePassword => "/api/settings/password",
+            Self::ChangePassword(_) => "/api/settings/password",
             Self::SaveBuildingAccount(_) | Self::DeleteBuildingAccount(_) => "/api/building-accounts/{username}",
             Self::PutSettings | Self::PatchSettings => "/api/settings",
             Self::RotateIngestKey => "/api/settings/ingest-key",
@@ -813,7 +823,7 @@ impl AdminWrite {
         }
     }
 
-    fn response(&self, conn: &Connection, body: &[u8], now: i64) -> Result<Response, Box<dyn Error>> {
+    fn response(&self, conn: &Connection, body: &[u8], now: i64, tls_runtime: Option<&TlsRuntime>) -> Result<Response, Box<dyn Error>> {
         let input = match self {
             Self::Upload(_) => Ok(json!(null)),
             Self::SubscriptionCreate | Self::SubscriptionPatch(_) | Self::PairingBulk(_) | Self::Assign(_) | Self::Notify => room_object(body).map(serde_json::Value::Object),
@@ -822,7 +832,7 @@ impl AdminWrite {
             Self::CreateRoom => room_create_payload(body),
             Self::PatchRoom(_) => patch_payload(body),
             Self::BulkRooms => bulk_payload(body),
-            Self::SensorConfig(_) | Self::SensorPatch(_) | Self::DebugQueue(_) | Self::SensorCreate | Self::SensorMqttConfig | Self::ClaimApprove(_) | Self::FactoryPrepare | Self::Calendar | Self::SensorSetup | Self::SensorOnboard | Self::ChangePassword | Self::SaveBuildingAccount(_) | Self::PutSettings | Self::PatchSettings => room_object(body).map(serde_json::Value::Object),
+            Self::SensorConfig(_) | Self::SensorPatch(_) | Self::DebugQueue(_) | Self::SensorCreate | Self::SensorMqttConfig | Self::ClaimApprove(_) | Self::FactoryPrepare | Self::Calendar | Self::SensorSetup | Self::SensorOnboard | Self::ChangePassword(_) | Self::SaveBuildingAccount(_) | Self::PutSettings | Self::PatchSettings => room_object(body).map(serde_json::Value::Object),
             Self::DebugCancel(_,_) | Self::SensorRekey(_) | Self::SensorOta(_,_) | Self::ClaimReject(_) | Self::DeleteBuildingAccount(_) | Self::RotateIngestKey | Self::BackupCreate | Self::BackupDelete(_) | Self::BackupImport | Self::UpdateRequest | Self::TlsCertUpload(_, _, _) | Self::TlsCertDelete | Self::TlsApply | Self::TlsSensorCaUpload(_) | Self::TlsSensorCaDelete => Ok(json!({})),
             Self::BackupRestore | Self::MaintenancePrune => room_object(body).map(serde_json::Value::Object),
         };
@@ -917,7 +927,7 @@ impl AdminWrite {
                 Ok((StatusCode::from_u16(status)?,Json(body)).into_response())
             }
             Self::Calendar => calendar_write::save(conn,&input,now).map_err(|err|err as Box<dyn Error>),
-            Self::ChangePassword => auth_http::change_password(conn,&input).map_err(|err|err as Box<dyn Error>),
+            Self::ChangePassword(is_https) => auth_http::change_password(conn,&input,*is_https).map_err(|err|err as Box<dyn Error>),
             Self::SaveBuildingAccount(username) => auth_http::save_building_account(conn,username,&input).map_err(|err|err as Box<dyn Error>),
             Self::DeleteBuildingAccount(username) => auth_http::delete_building_account(conn,username).map_err(|err|err as Box<dyn Error>),
             Self::PutSettings => settings_http::put(conn,&input).map_err(|err|err as Box<dyn Error>),
@@ -976,18 +986,18 @@ impl AdminWrite {
             }
             Self::TlsCertUpload(cert, key, password) => {
                 let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
-                match tls_http::upload_certificate(conn, Path::new(&path_str), cert.as_deref(), key.as_deref(), password) {
+                match tls_http::upload_certificate(conn, Path::new(&path_str), cert.as_deref(), key.as_deref(), password, tls_runtime) {
                     Ok(resp) => Ok(resp),
                     Err(e) => Ok(error(StatusCode::UNPROCESSABLE_ENTITY, &e.to_string())),
                 }
             }
             Self::TlsCertDelete => {
                 let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
-                tls_http::delete_certificate(conn, Path::new(&path_str)).map_err(|e| e.to_string().into())
+                tls_http::delete_certificate(conn, Path::new(&path_str), tls_runtime).map_err(|e| e.to_string().into())
             }
             Self::TlsApply => {
                 let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
-                tls_http::apply(conn, Path::new(&path_str)).map_err(|e| e.to_string().into())
+                tls_http::apply(conn, Path::new(&path_str), tls_runtime).map_err(|e| e.to_string().into())
             }
             Self::TlsSensorCaUpload(files) => {
                 let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
@@ -1032,7 +1042,7 @@ fn admin_on_copy(state: Snapshot, headers: HeaderMap, body: Bytes, operation: Ad
         tx.rollback()?;
         backups_http::create(&state.path).map_err(|e| e as Box<dyn Error>)?
     } else {
-        let response = operation.response(&tx,&body,now)?;
+        let response = operation.response(&tx,&body,now,state.tls_runtime.as_deref())?;
         if response.status().is_success() { tx.commit()?; } else { tx.rollback()?; }
         response
     };
@@ -1323,24 +1333,39 @@ async fn login(
     method: Method,
     headers: HeaderMap,
     connect: Option<axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    https: Option<axum::extract::Extension<IsHttps>>,
     body: Bytes,
 ) -> Response {
     if !state.writable { return error(StatusCode::NOT_FOUND, "Not Found"); }
     if method != Method::POST { return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")], Json(json!({"detail": "Method Not Allowed"}))).into_response(); }
     let ip = connect.map(|c| c.0.0.ip().to_string()).unwrap_or_else(|| "unknown".into());
-    auth_http::login(state, headers, ip, body).await
+    let is_https = https.is_some_and(|h| h.0 .0);
+    auth_http::login(state, headers, ip, is_https, body).await
 }
 
-async fn logout(State(state): State<Snapshot>, method: Method, headers: HeaderMap) -> Response {
+async fn logout(
+    State(state): State<Snapshot>,
+    method: Method,
+    headers: HeaderMap,
+    https: Option<axum::extract::Extension<IsHttps>>,
+) -> Response {
     if !state.writable { return error(StatusCode::NOT_FOUND, "Not Found"); }
     if method != Method::POST { return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")], Json(json!({"detail": "Method Not Allowed"}))).into_response(); }
-    auth_http::logout(state, headers).await
+    let is_https = https.is_some_and(|h| h.0 .0);
+    auth_http::logout(state, headers, is_https).await
 }
 
-async fn change_password(State(state): State<Snapshot>, method: Method, headers: HeaderMap, body: Bytes) -> Response {
+async fn change_password(
+    State(state): State<Snapshot>,
+    method: Method,
+    headers: HeaderMap,
+    https: Option<axum::extract::Extension<IsHttps>>,
+    body: Bytes,
+) -> Response {
     if !state.writable { return error(StatusCode::NOT_FOUND, "Not Found"); }
     if method != Method::POST { return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")], Json(json!({"detail": "Method Not Allowed"}))).into_response(); }
-    admin_write(state, headers, body, AdminWrite::ChangePassword).await
+    let is_https = https.is_some_and(|h| h.0 .0);
+    admin_write(state, headers, body, AdminWrite::ChangePassword(is_https)).await
 }
 
 async fn building_account(
@@ -1380,14 +1405,18 @@ async fn index_html(method: Method) -> Response {
     if method != Method::GET {
         return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")], Json(json!({"detail":"Method Not Allowed"}))).into_response();
     }
-    static_ui::index_html()
+    tokio::task::spawn_blocking(static_ui::index_html)
+        .await
+        .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"))
 }
 
 async fn static_asset(method: Method, axum::extract::Path(path): axum::extract::Path<String>) -> Response {
     if method != Method::GET {
         return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")], Json(json!({"detail":"Method Not Allowed"}))).into_response();
     }
-    static_ui::static_asset(&path)
+    tokio::task::spawn_blocking(move || static_ui::static_asset(&path))
+        .await
+        .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"))
 }
 
 async fn firmware_debug(State(state): State<Snapshot>, method: Method, headers: HeaderMap) -> Response {
@@ -1828,7 +1857,7 @@ pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dy
         super::offline_write::copy_snapshot(path,target)?;
         target
     } else { path };
-    let state = Snapshot { path: path.canonicalize()?, secret: Arc::from(secret), writable, failed_logins: Arc::default() };
+    let state = Snapshot { path: path.canonicalize()?, secret: Arc::from(secret), writable, failed_logins: Arc::default(), tls_runtime: None };
     let router = build_router(state);
     let listener = loop {
         match tokio::net::TcpListener::bind("127.0.0.1:18092").await {
@@ -1849,12 +1878,17 @@ pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dy
     Ok(())
 }
 
-pub(crate) fn build_live_router(path: PathBuf, secret: &str) -> Router {
+pub(crate) fn build_live_router(
+    path: PathBuf,
+    secret: &str,
+    tls_runtime: Option<Arc<TlsRuntime>>,
+) -> Router {
     let state = Snapshot {
         path: path.clone(),
         secret: Arc::from(secret),
         writable: true,
         failed_logins: Arc::default(),
+        tls_runtime,
     };
     let gate_db = Arc::new(path);
     build_router(state).layer(middleware::from_fn(move |req: axum::extract::Request, next: middleware::Next| {
@@ -1866,24 +1900,36 @@ pub(crate) fn build_live_router(path: PathBuf, secret: &str) -> Router {
             );
             let restoring = req.method() == Method::POST && req.uri().path() == "/api/backups/restore";
             if mutating && !restoring {
-                match crate::write_gate::activity(&db) {
-                    Ok(_guard) => next.run(req).await,
-                    Err(busy) => (
+                let db_bg = db.clone();
+                match tokio::task::spawn_blocking(move || crate::write_gate::activity(&db_bg)).await {
+                    Ok(Ok(guard)) => {
+                        let resp = next.run(req).await;
+                        drop(guard);
+                        resp
+                    }
+                    Ok(Err(busy)) => (
                         StatusCode::SERVICE_UNAVAILABLE,
                         [(header::RETRY_AFTER, "5")],
                         Json(json!({"detail": busy.0})),
                     )
                         .into_response(),
+                    Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
                 }
             } else if restoring {
-                match crate::write_gate::exclusive(&db, false) {
-                    Ok(_guard) => next.run(req).await,
-                    Err(busy) => (
+                let db_bg = db.clone();
+                match tokio::task::spawn_blocking(move || crate::write_gate::exclusive(&db_bg, false)).await {
+                    Ok(Ok(guard)) => {
+                        let resp = next.run(req).await;
+                        drop(guard);
+                        resp
+                    }
+                    Ok(Err(busy)) => (
                         StatusCode::SERVICE_UNAVAILABLE,
                         [(header::RETRY_AFTER, "5")],
                         Json(json!({"detail": busy.0})),
                     )
                         .into_response(),
+                    Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
                 }
             } else {
                 next.run(req).await

@@ -215,6 +215,13 @@ fn reading_options(options: &[std::ffi::OsString]) -> Result<(Option<i64>, i64),
     Ok((room_id, limit.unwrap_or(200)))
 }
 
+fn default_db_path() -> std::path::PathBuf {
+    std::env::var_os("TERMOKONTUR_DB")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/data/termokontur.sqlite3"))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -230,18 +237,63 @@ async fn main() -> Result<(), Box<dyn Error>> {
             std::process::exit(live_server::healthcheck().await);
         }
         [flag] if flag == "--serve-live" => {
-            let db = std::env::var("TERMOKONTUR_DB").unwrap_or_else(|_| "/data/termokontur.sqlite3".to_owned());
-            live_server::serve(Path::new(&db)).await?;
+            let db = default_db_path();
+            live_server::serve(&db).await?;
         }
         [flag, path] if flag == "--serve-live" => {
             live_server::serve(Path::new(path)).await?;
         }
         [flag] if flag == "--run-bot" => {
-            let db = std::env::var("TERMOKONTUR_DB").unwrap_or_else(|_| "/data/termokontur.sqlite3".to_owned());
-            max_bot::run(std::path::PathBuf::from(db)).await?;
+            max_bot::run(default_db_path()).await?;
         }
         [flag, path] if flag == "--run-bot" => {
             max_bot::run(std::path::PathBuf::from(path)).await?;
+        }
+        [flag, rev] if flag == "--fetch-firmware" => {
+            let Some(rev_str) = rev.to_str() else {
+                eprintln!("Revision is not valid UTF-8");
+                std::process::exit(1);
+            };
+            if let Err(err) = offline_http::net_ops::fetch_firmware_cli(default_db_path(), rev_str).await {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+        [flag, rev, path] if flag == "--fetch-firmware" => {
+            let Some(rev_str) = rev.to_str() else {
+                eprintln!("Revision is not valid UTF-8");
+                std::process::exit(1);
+            };
+            if let Err(err) = offline_http::net_ops::fetch_firmware_cli(std::path::PathBuf::from(path), rev_str).await {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+        [flag] if flag == "--pause-for-update" => {
+            let db = default_db_path();
+            if let Err(err) = write_gate::pause_for_update(&db) {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+        [flag, path] if flag == "--pause-for-update" => {
+            if let Err(err) = write_gate::pause_for_update(Path::new(path)) {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+        [flag, target] if flag == "--create-update-backup" => {
+            let db = default_db_path();
+            if let Err(err) = offline_http::backups_http::create_update_backup(&db, Path::new(target)) {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+        [flag, target, path] if flag == "--create-update-backup" => {
+            if let Err(err) = offline_http::backups_http::create_update_backup(Path::new(path), Path::new(target)) {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
         }
         [flag, path] if flag == "--serve-offline" => {
             offline_http::serve(Path::new(path), None).await?;

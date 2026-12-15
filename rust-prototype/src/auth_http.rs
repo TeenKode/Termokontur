@@ -4,7 +4,25 @@ use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use std::time::Instant;
 
-pub(super) async fn login(state: Snapshot, headers: HeaderMap, ip: String, body: Bytes) -> Response {
+fn cookie_secure(is_https: bool) -> bool {
+    is_https || std::env::var("TERMOKONTUR_SECURE_COOKIE").ok().as_deref() == Some("1")
+}
+
+fn clear_session_cookie(is_https: bool) -> &'static str {
+    if cookie_secure(is_https) {
+        "tk_session=; HttpOnly; Max-Age=0; Path=/; SameSite=Strict; Secure"
+    } else {
+        "tk_session=; HttpOnly; Max-Age=0; Path=/; SameSite=Strict"
+    }
+}
+
+pub(super) async fn login(
+    state: Snapshot,
+    headers: HeaderMap,
+    ip: String,
+    is_https: bool,
+    body: Bytes,
+) -> Response {
     if !verify_origin(&headers) {
         return error(StatusCode::FORBIDDEN, "Недопустимый источник запроса");
     }
@@ -95,7 +113,7 @@ pub(super) async fn login(state: Snapshot, headers: HeaderMap, ip: String, body:
             .unwrap_or_else(|e| e.into_inner())
             .remove(&ip_bg);
 
-        let secure = std::env::var("TERMOKONTUR_SECURE_COOKIE").ok().as_deref() == Some("1");
+        let secure = cookie_secure(is_https);
         let set_cookie = if secure {
             format!("tk_session={cookie_val}; HttpOnly; Max-Age=28800; Path=/; SameSite=Strict; Secure")
         } else {
@@ -116,7 +134,7 @@ pub(super) async fn login(state: Snapshot, headers: HeaderMap, ip: String, body:
     }
 }
 
-pub(super) async fn logout(state: Snapshot, headers: HeaderMap) -> Response {
+pub(super) async fn logout(state: Snapshot, headers: HeaderMap, is_https: bool) -> Response {
     let Some(token) = cookie(&headers) else {
         return error(StatusCode::UNAUTHORIZED, "Войдите в панель");
     };
@@ -136,10 +154,7 @@ pub(super) async fn logout(state: Snapshot, headers: HeaderMap) -> Response {
         crate::auth::revoke_cookie(&tx, &token, now)?;
         tx.commit()?;
         Ok((
-            [(
-                header::SET_COOKIE,
-                "tk_session=; Max-Age=0; Path=/; SameSite=Strict",
-            )],
+            [(header::SET_COOKIE, clear_session_cookie(is_https))],
             Json(json!({"ok": true})),
         )
             .into_response())
@@ -155,6 +170,7 @@ pub(super) async fn logout(state: Snapshot, headers: HeaderMap) -> Response {
 pub(super) fn change_password(
     conn: &Connection,
     input: &Value,
+    is_https: bool,
 ) -> Result<Response, Box<dyn Error + Send + Sync>> {
     let Some(current_password) = input.get("current_password").and_then(Value::as_str) else {
         return Ok(error(StatusCode::UNPROCESSABLE_ENTITY, "Укажите текущий пароль"));
@@ -187,10 +203,7 @@ pub(super) fn change_password(
         params![salt, password_hash],
     )?;
     Ok((
-        [(
-            header::SET_COOKIE,
-            "tk_session=; Max-Age=0; Path=/; SameSite=Strict",
-        )],
+        [(header::SET_COOKIE, clear_session_cookie(is_https))],
         Json(json!({"ok": true, "relogin_required": true})),
     )
         .into_response())
@@ -408,6 +421,7 @@ mod tests {
             secret: Arc::from(TEST_SECRET),
             writable: true,
             failed_logins: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            tls_runtime: None,
         }
     }
 
@@ -454,6 +468,7 @@ mod tests {
             state.clone(),
             bad_origin,
             "127.0.0.1".into(),
+            false,
             Bytes::from_static(br#"{"password":"admin-pass-123"}"#),
         )
         .await;
@@ -464,6 +479,7 @@ mod tests {
             state.clone(),
             HeaderMap::new(),
             "127.0.0.1".into(),
+            false,
             Bytes::from(vec![b'a'; 65537]),
         )
         .await;
@@ -474,6 +490,7 @@ mod tests {
             state.clone(),
             HeaderMap::new(),
             "127.0.0.1".into(),
+            false,
             Bytes::from_static(br#"{"password":"admin-pass-123"}"#),
         )
         .await;
@@ -488,6 +505,7 @@ mod tests {
             state.clone(),
             HeaderMap::new(),
             "127.0.0.2".into(),
+            false,
             Bytes::from_static(br#"{"username":" VIEWER1 ","password":"viewer-pass-123"}"#),
         )
         .await;
@@ -498,7 +516,7 @@ mod tests {
         assert_eq!(data["building"], "Корпус А");
 
         // Logout without cookie -> 401
-        let resp = logout(state.clone(), HeaderMap::new()).await;
+        let resp = logout(state.clone(), HeaderMap::new(), false).await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
         // Logout with bad origin -> 403
@@ -509,7 +527,7 @@ mod tests {
         );
         headers.insert(header::HOST, "localhost".parse().unwrap());
         headers.insert(header::ORIGIN, "http://evil.example".parse().unwrap());
-        let resp = logout(state.clone(), headers).await;
+        let resp = logout(state.clone(), headers, false).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
         // Logout valid building session -> 200 and revokes cookie
@@ -518,7 +536,7 @@ mod tests {
             header::COOKIE,
             format!("tk_session={building_cookie}").parse().unwrap(),
         );
-        let resp = logout(state.clone(), headers).await;
+        let resp = logout(state.clone(), headers, false).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(resp
             .headers()
@@ -556,6 +574,7 @@ mod tests {
                 state.clone(),
                 HeaderMap::new(),
                 "10.0.0.1".into(),
+                false,
                 Bytes::from_static(br#"{"password":"wrong-password"}"#),
             )
             .await;
@@ -566,6 +585,7 @@ mod tests {
             state.clone(),
             HeaderMap::new(),
             "10.0.0.1".into(),
+            false,
             Bytes::from_static(br#"{"password":"admin-pass-123"}"#),
         )
         .await;
@@ -576,6 +596,7 @@ mod tests {
             state.clone(),
             HeaderMap::new(),
             "10.0.0.2".into(),
+            false,
             Bytes::from_static(br#"{"password":"admin-pass-123"}"#),
         )
         .await;
@@ -597,6 +618,7 @@ mod tests {
         let resp = change_password(
             &conn,
             &json!({"current_password": "admin-pass-123", "new_password": "short"}),
+            false,
         )
         .unwrap();
         assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
@@ -604,6 +626,7 @@ mod tests {
         let resp = change_password(
             &conn,
             &json!({"current_password": "admin-pass-123", "new_password": "admin-pass-123"}),
+            false,
         )
         .unwrap();
         assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
@@ -611,6 +634,7 @@ mod tests {
         let resp = change_password(
             &conn,
             &json!({"current_password": "wrong-password", "new_password": "new-pass-456"}),
+            false,
         )
         .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
@@ -618,6 +642,7 @@ mod tests {
         let resp = change_password(
             &conn,
             &json!({"current_password": "admin-pass-123", "new_password": "new-pass-456"}),
+            false,
         )
         .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -697,5 +722,51 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let resp = delete_building_account(&conn, "viewer_1").unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn https_sets_and_clears_secure_httponly_cookie() {
+        let (tmp, _conn) = setup_db();
+        let state = make_snapshot(&tmp.path);
+
+        let resp = login(
+            state.clone(),
+            HeaderMap::new(),
+            "127.0.0.1".into(),
+            true,
+            Bytes::from_static(br#"{"password":"admin-pass-123"}"#),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let raw_cookie = resp.headers()[header::SET_COOKIE].to_str().unwrap().to_owned();
+        assert!(raw_cookie.contains("HttpOnly"));
+        assert!(raw_cookie.contains("SameSite=Strict"));
+        assert!(raw_cookie.contains("; Secure"));
+        let token = extract_cookie(resp.headers());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            format!("tk_session={token}").parse().unwrap(),
+        );
+        let logout_resp = logout(state.clone(), headers, true).await;
+        assert_eq!(logout_resp.status(), StatusCode::OK);
+        assert_eq!(
+            logout_resp.headers()[header::SET_COOKIE].to_str().unwrap(),
+            "tk_session=; HttpOnly; Max-Age=0; Path=/; SameSite=Strict; Secure"
+        );
+
+        let conn = Connection::open(&tmp.path).unwrap();
+        let pw_resp = change_password(
+            &conn,
+            &json!({"current_password": "admin-pass-123", "new_password": "new-secure-pass-456"}),
+            true,
+        )
+        .unwrap();
+        assert_eq!(pw_resp.status(), StatusCode::OK);
+        assert_eq!(
+            pw_resp.headers()[header::SET_COOKIE].to_str().unwrap(),
+            "tk_session=; HttpOnly; Max-Age=0; Path=/; SameSite=Strict; Secure"
+        );
     }
 }

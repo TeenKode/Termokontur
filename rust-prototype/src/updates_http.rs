@@ -21,6 +21,22 @@ const UPDATE_PHASES: &[&str] = &[
     "failed",
 ];
 
+pub(crate) fn truncate_utf8(content: &str, max_bytes: usize) -> &str {
+    if content.len() <= max_bytes {
+        return content;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !content.is_char_boundary(end) {
+        end -= 1;
+    }
+    &content[..end]
+}
+
+pub(crate) fn read_status_prefix(path: &Path, max_bytes: usize) -> Option<String> {
+    let content = fs::read_to_string(path).ok()?;
+    Some(truncate_utf8(&content, max_bytes).to_owned())
+}
+
 pub(super) fn installed_revision(db_path: &Path) -> Option<String> {
     let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
     let path = parent.join("installed-revision");
@@ -127,9 +143,8 @@ pub(super) fn status(db_path: &Path) -> Result<Response, Box<dyn Error + Send + 
     let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
     let status_path = parent.join("update-status.json");
 
-    if let Ok(content) = fs::read_to_string(&status_path) {
-        let slice = &content[..content.len().min(12000)];
-        if let Ok(event) = serde_json::from_str::<Value>(slice) {
+    if let Some(slice) = read_status_prefix(&status_path, 12000) {
+        if let Ok(event) = serde_json::from_str::<Value>(&slice) {
             if let Some(obj) = event.as_object() {
                 if let Some(state_val) = obj.get("state").and_then(Value::as_str) {
                     if matches!(state_val, "success" | "failed" | "installing" | "queued") {
@@ -257,8 +272,8 @@ pub(super) fn request_update(db_path: &Path) -> Result<Response, Box<dyn Error +
     }
 
     let status_path = parent.join("update-status.json");
-    if let Ok(content) = fs::read_to_string(&status_path) {
-        if let Ok(event) = serde_json::from_str::<Value>(&content[..content.len().min(12000)]) {
+    if let Some(slice) = read_status_prefix(&status_path, 12000) {
+        if let Ok(event) = serde_json::from_str::<Value>(&slice) {
             if let Some(state_val) = event.get("state").and_then(Value::as_str) {
                 if state_val == "installing" {
                     return Ok(error(StatusCode::CONFLICT, "Обновление уже запущено"));
@@ -310,6 +325,32 @@ mod tests {
         let _ = fs::create_dir_all(&tmp);
         let db_path = tmp.join("termokontur.sqlite3");
         assert!(!supported(&db_path));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn truncate_and_read_cyrillic_update_status_over_12kb_without_panic() {
+        let tmp = std::env::temp_dir().join(format!(
+            "termokontur_utf8_status_{}",
+            crate::auth::random_hex(4).unwrap()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let status_path = tmp.join("update-status.json");
+
+        // Construct >12 KB Cyrillic JSON so byte index 12000 falls inside a 2-byte UTF-8 char
+        let prefix = r#"{"state":"installing","phase":"downloading","message":""#;
+        assert_eq!(prefix.len() % 2, 1); // odd ASCII length -> index 12000 lands mid-char in 2-byte Cyrillic!
+        let cyrillic = "Ж".repeat(7000); // 14000 bytes
+        let payload = format!("{prefix}{cyrillic}\"}}");
+        assert!(payload.len() > 14000);
+        assert!(!payload.is_char_boundary(12000));
+
+        fs::write(&status_path, &payload).unwrap();
+
+        let truncated = read_status_prefix(&status_path, 12000).unwrap();
+        assert!(truncated.len() <= 12000);
+        assert_eq!(truncated.len(), 11999);
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

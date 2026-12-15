@@ -273,7 +273,7 @@ pub fn interpret(conn: &Connection, user_id: &str, command: &str, event_id: &str
     HELP_TEXT.to_owned()
 }
 
-fn process_update(conn: &Connection, update: &Value) -> Option<(String, String)> {
+pub(crate) fn process_update(conn: &Connection, update: &Value) -> Option<(String, String)> {
     let kind = update.get("update_type").and_then(Value::as_str)?;
     if kind == "bot_started" {
         let user = update.get("user")?;
@@ -337,6 +337,10 @@ fn process_update(conn: &Connection, update: &Value) -> Option<(String, String)>
 }
 
 async fn drain_outbox(client: &reqwest::Client, db_path: &Path, token: &str) {
+    drain_outbox_with_api(client, API, db_path, token).await;
+}
+
+async fn drain_outbox_with_api(client: &reqwest::Client, api_base: &str, db_path: &Path, token: &str) {
     let pending: Vec<(String, String, String, i64)> = {
         let Ok(conn) = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
             return;
@@ -346,7 +350,7 @@ async fn drain_outbox(client: &reqwest::Client, db_path: &Path, token: &str) {
             "SELECT event_id, user_id, text, attempts FROM max_outbox
              WHERE delivered_at IS NULL AND next_retry_at <= ?1
              AND NOT EXISTS (SELECT 1 FROM max_delivery_failures f WHERE f.event_id=max_outbox.event_id)
-             ORDER BY created_at LIMIT 20",
+             ORDER BY next_retry_at, rowid LIMIT 20",
         ) else {
             return;
         };
@@ -360,7 +364,7 @@ async fn drain_outbox(client: &reqwest::Client, db_path: &Path, token: &str) {
 
     for (event_id, user_id, text, attempts) in pending {
         let resp = client
-            .post(format!("{API}/messages"))
+            .post(format!("{api_base}/messages"))
             .header("Authorization", token)
             .query(&[("user_id", user_id.as_str())])
             .json(&json!({"text": text}))
@@ -373,6 +377,7 @@ async fn drain_outbox(client: &reqwest::Client, db_path: &Path, token: &str) {
         let Ok(conn) = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE) else {
             continue;
         };
+        let _ = conn.busy_timeout(Duration::from_secs(15));
         let now = utc_now_iso();
         match resp {
             Ok(r) if r.status().is_success() => {
@@ -382,10 +387,14 @@ async fn drain_outbox(client: &reqwest::Client, db_path: &Path, token: &str) {
                 );
             }
             Ok(r) if r.status().is_client_error() && r.status() != reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                let reason = format!("HTTP {}", r.status().as_u16());
+                let status_code = i64::from(r.status().as_u16());
                 let _ = conn.execute(
-                    "INSERT OR IGNORE INTO max_delivery_failures(event_id, failed_at, error) VALUES(?1, ?2, ?3)",
-                    params![event_id, now, reason],
+                    "UPDATE max_outbox SET attempts=attempts+1 WHERE event_id=?1 AND delivered_at IS NULL",
+                    params![event_id],
+                );
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO max_delivery_failures(event_id, status_code, failed_at) VALUES(?1, ?2, ?3)",
+                    params![event_id, status_code, now],
                 );
             }
             _ => {
@@ -412,12 +421,40 @@ pub async fn run(db_path: PathBuf) -> Result<(), Box<dyn Error>> {
         .connect_timeout(Duration::from_secs(12))
         .build()?;
 
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let signal_task = tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut sigterm) => {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = sigterm.recv() => {}
+                    }
+                }
+                Err(_) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        let _ = stop_tx.send(true);
+    });
+
     let mut backoff = Duration::from_secs(2);
     let mut seen_events: HashSet<String> = HashSet::new();
 
     loop {
+        if *stop_rx.borrow() {
+            break;
+        }
+
         let (token, mode, marker) = {
             let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            let _ = conn.busy_timeout(Duration::from_secs(15));
             let token = get_setting(&conn, "max_token").unwrap_or_default();
             let mode = get_setting(&conn, "max_mode").unwrap_or_else(|| "polling".to_owned());
             let marker = get_state(&conn, "max_marker");
@@ -426,14 +463,23 @@ pub async fn run(db_path: PathBuf) -> Result<(), Box<dyn Error>> {
         };
 
         if token.is_empty() {
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(10)) => {}
+                _ = stop_rx.changed() => break,
+            }
             continue;
         }
 
-        drain_outbox(&client, &db_path, &token).await;
+        tokio::select! {
+            () = drain_outbox(&client, &db_path, &token) => {}
+            _ = stop_rx.changed() => break,
+        }
 
         if mode != "polling" {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                _ = stop_rx.changed() => break,
+            }
             continue;
         }
 
@@ -445,10 +491,20 @@ pub async fn run(db_path: PathBuf) -> Result<(), Box<dyn Error>> {
             req = req.query(&[("marker", m)]);
         }
 
-        match req.send().await {
+        let send_res = tokio::select! {
+            res = req.send() => res,
+            _ = stop_rx.changed() => break,
+        };
+
+        match send_res {
             Ok(resp) if resp.status().is_success() => {
-                if let Ok(body) = resp.json::<Value>().await {
+                let body_res = tokio::select! {
+                    res = resp.json::<Value>() => res,
+                    _ = stop_rx.changed() => break,
+                };
+                if let Ok(body) = body_res {
                     let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+                    let _ = conn.busy_timeout(Duration::from_secs(15));
                     set_state(&conn, "max_poll_last_success_at", &utc_now_iso());
                     set_state(&conn, "max_poll_last_error", "");
                     if let Some(next_marker) = body.get("marker").and_then(|v| {
@@ -460,6 +516,9 @@ pub async fn run(db_path: PathBuf) -> Result<(), Box<dyn Error>> {
                     drop(conn);
 
                     for upd in updates {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
                         let key = upd.to_string();
                         if !seen_events.insert(key) {
                             continue;
@@ -474,6 +533,7 @@ pub async fn run(db_path: PathBuf) -> Result<(), Box<dyn Error>> {
                             let Ok(conn) = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE) else {
                                 continue;
                             };
+                            let _ = conn.busy_timeout(Duration::from_secs(15));
                             process_update(&conn, &upd)
                         };
                         if let Some((uid, text)) = reply {
@@ -496,20 +556,31 @@ pub async fn run(db_path: PathBuf) -> Result<(), Box<dyn Error>> {
                     _ => "api_error",
                 };
                 if let Ok(conn) = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE) {
+                    let _ = conn.busy_timeout(Duration::from_secs(15));
                     set_state(&conn, "max_poll_last_error", code);
                 }
-                tokio::time::sleep(backoff).await;
+                tokio::select! {
+                    () = tokio::time::sleep(backoff) => {}
+                    _ = stop_rx.changed() => break,
+                }
                 backoff = (backoff * 2).min(Duration::from_secs(60));
             }
             Err(_) => {
                 if let Ok(conn) = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE) {
+                    let _ = conn.busy_timeout(Duration::from_secs(15));
                     set_state(&conn, "max_poll_last_error", "connection");
                 }
-                tokio::time::sleep(backoff).await;
+                tokio::select! {
+                    () = tokio::time::sleep(backoff) => {}
+                    _ = stop_rx.changed() => break,
+                }
                 backoff = (backoff * 2).min(Duration::from_secs(60));
             }
         }
     }
+
+    signal_task.abort();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -545,6 +616,127 @@ mod tests {
         assert!(interpret(&conn, "42", "/rooms", "e7").contains("Нет привязанных кабинетов"));
 
         drop(conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn drain_outbox_records_4xx_permanent_failure_and_skips_retry() {
+        use axum::{http::StatusCode, routing::post, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "tk_bot_outbox_4xx_{}_{}",
+            std::process::id(),
+            crate::auth::random_hex(4).unwrap()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("termokontur.sqlite3");
+        db_init::initialize(&db).unwrap();
+
+        let now = "2026-01-01T00:00:00+00:00";
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute(
+                "INSERT INTO max_inbox(event_id, state, updated_at, bot_scope)
+                 VALUES('evt-403', 'complete', ?1, 'bot1'),
+                        ('evt-429', 'complete', ?1, 'bot1')",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO max_outbox(event_id, user_id, text, attempts, next_retry_at)
+                 VALUES('evt-403', 'user-forbidden', 'hello', 0, ?1),
+                        ('evt-429', 'user-ratelimit', 'hello', 0, ?1)",
+                params![now],
+            )
+            .unwrap();
+        }
+
+        let hits_403 = Arc::new(AtomicUsize::new(0));
+        let hits_429 = Arc::new(AtomicUsize::new(0));
+        let h403 = hits_403.clone();
+        let h429 = hits_429.clone();
+
+        let app = Router::new().route(
+            "/messages",
+            post(move |axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| {
+                let h403 = h403.clone();
+                let h429 = h429.clone();
+                async move {
+                    if q.get("user_id").map(String::as_str) == Some("user-forbidden") {
+                        h403.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::FORBIDDEN
+                    } else {
+                        h429.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::TOO_MANY_REQUESTS
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let api_base = format!("http://{addr}");
+
+        drain_outbox_with_api(&client, &api_base, &db, "test-token").await;
+        assert_eq!(hits_403.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_429.load(Ordering::SeqCst), 1);
+
+        {
+            let conn = Connection::open(&db).unwrap();
+            let (status_code, failed_at): (i64, String) = conn
+                .query_row(
+                    "SELECT status_code, failed_at FROM max_delivery_failures WHERE event_id='evt-403'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(status_code, 403);
+            assert!(!failed_at.is_empty());
+
+            let (attempts_403, delivered_403): (i64, Option<String>) = conn
+                .query_row(
+                    "SELECT attempts, delivered_at FROM max_outbox WHERE event_id='evt-403'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(attempts_403, 1);
+            assert!(delivered_403.is_none());
+
+            // 429 must NOT be marked as permanent failure
+            let count_429: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM max_delivery_failures WHERE event_id='evt-429'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count_429, 0);
+            let attempts_429: i64 = conn
+                .query_row(
+                    "SELECT attempts FROM max_outbox WHERE event_id='evt-429'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(attempts_429, 1);
+        }
+
+        // Second drain must NOT re-select evt-403
+        drain_outbox_with_api(&client, &api_base, &db, "test-token").await;
+        assert_eq!(hits_403.load(Ordering::SeqCst), 1);
+
+        srv.abort();
         let _ = fs::remove_dir_all(&dir);
     }
 }

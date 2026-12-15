@@ -1,6 +1,6 @@
 # Правила изменений и handoff Термоконтура
 
-## 1. Архитектура и текущий статус (`1.46.1`)
+## 1. Архитектура и текущий статус (`1.47.0`)
 
 - **Ветка**: `rust/auth-settings-1.42.0` (отведена от `origin/next/rust`).
 - **Бэкенд и MAX-бот (Rust)**: `rust-prototype/` — 100% HTTP API parity с Python (волны 141–145), инициализация и миграции SQLite V1–V13 (`db_init.rs`), кросс-процессный `write_gate` (`write_gate.rs`), фоновые воркеры (`workers.rs`: обслуживание/ретеншен, расписание отчётов, MQTT-очередь, автозагрузка прошивок), MAX-бот (`max_bot.rs`, `--run-bot`, исправлен SQL outbox), production HTTP/HTTPS-сервер (`live_server.rs`, `--serve-live` на портах `8092`/`443` с `tokio-openssl`, живой перезапуск TLS через `/api/tls/apply`, graceful `SIGTERM`, `--healthcheck`), CLI-флаги обновления (`--fetch-firmware`, `--pause-for-update`, `--create-update-backup`).

@@ -460,6 +460,11 @@ fn find_font_family() -> Option<genpdf::fonts::FontFamily<genpdf::fonts::FontDat
             "LiberationSans-Bold.ttf",
         ),
         (
+            PathBuf::from("/usr/share/fonts/truetype/liberation"),
+            "LiberationSans-Regular.ttf",
+            "LiberationSans-Bold.ttf",
+        ),
+        (
             PathBuf::from("termokontur/static/fonts"),
             "Manrope.ttf",
             "Manrope.ttf",

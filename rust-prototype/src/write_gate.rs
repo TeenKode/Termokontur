@@ -71,11 +71,18 @@ fn acquire_lock(db_path: &Path, suffix: &str, exclusive: bool, timeout: Duration
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
+    #[cfg(unix)]
+    if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(Busy(BUSY_MESSAGE.to_owned()));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
         .open(&path)
         .map_err(|_| Busy(BUSY_MESSAGE.to_owned()))?;
 
@@ -130,6 +137,29 @@ pub fn exclusive(db_path: &Path, paused_update: bool) -> Result<ExclusiveGuard, 
     })
 }
 
+pub fn pause_for_update(db_path: &Path) -> Result<(), Busy> {
+    let _admission = acquire_lock(db_path, "admission.lock", true, Duration::ZERO)?;
+    if is_update_paused(db_path) {
+        return Err(Busy(BUSY_MESSAGE.to_owned()));
+    }
+    let marker = gate_path(db_path, "update-paused");
+    #[cfg(unix)]
+    if fs::symlink_metadata(&marker).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(Busy(BUSY_MESSAGE.to_owned()));
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(&marker)
+        .map(|_| ())
+        .map_err(|_| Busy(BUSY_MESSAGE.to_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,6 +198,68 @@ mod tests {
         fs::write(gate_path(&db, "update-paused"), b"1").unwrap();
         assert!(is_update_paused(&db));
         assert!(activity(&db).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pause_for_update_creates_marker_and_blocks_second_pause() {
+        let dir = std::env::temp_dir().join(format!(
+            "tk_gate_pause_fn_{}_{}",
+            std::process::id(),
+            crate::auth::random_hex(4).unwrap()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("termokontur.sqlite3");
+
+        pause_for_update(&db).unwrap();
+        assert!(is_update_paused(&db));
+        let marker = gate_path(&db, "update-paused");
+        assert!(marker.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&marker).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Second pause_for_update must return Busy
+        assert!(pause_for_update(&db).is_err());
+        // Activity is blocked while paused, exclusive(paused_update=true) is allowed
+        assert!(activity(&db).is_err());
+        let ex = exclusive(&db, true).unwrap();
+        drop(ex);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinks_for_locks_and_pause_marker() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tk_gate_symlink_{}_{}",
+            std::process::id(),
+            crate::auth::random_hex(4).unwrap()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("termokontur.sqlite3");
+        let target = dir.join("victim.txt");
+        fs::write(&target, b"untouched").unwrap();
+
+        let admission_lock = gate_path(&db, "admission.lock");
+        symlink(&target, &admission_lock).unwrap();
+        assert!(activity(&db).is_err());
+        assert!(startup(&db).is_err());
+        assert!(pause_for_update(&db).is_err());
+        fs::remove_file(&admission_lock).unwrap();
+
+        let pause_marker = gate_path(&db, "update-paused");
+        symlink(&target, &pause_marker).unwrap();
+        assert!(pause_for_update(&db).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"untouched");
 
         let _ = fs::remove_dir_all(&dir);
     }

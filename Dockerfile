@@ -2,6 +2,7 @@ FROM rust:1-slim-bookworm AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY rust-prototype ./rust-prototype
+COPY termokontur/schema_v1.sql ./termokontur/schema_v1.sql
 RUN cargo build --manifest-path rust-prototype/Cargo.toml --locked --release
 
 FROM debian:bookworm-slim

@@ -9,14 +9,14 @@ use std::{
 const MAX_FIRMWARE: usize = 0x1c0000;
 const MAX_FACTORY: usize = APP_OFFSET + MAX_FIRMWARE;
 const MAX_MANIFEST: usize = 65_536;
-pub(super) const APP_OFFSET: usize = 0x20000;
+pub(crate) const APP_OFFSET: usize = 0x20000;
 
 #[derive(Debug)]
-pub(super) struct FactoryImage {
-    pub(super) version: String,
-    pub(super) sha256: String,
-    pub(super) source_commit: String,
-    pub(super) image: Vec<u8>,
+pub(crate) struct FactoryImage {
+    pub(crate) version: String,
+    pub(crate) sha256: String,
+    pub(crate) source_commit: String,
+    pub(crate) image: Vec<u8>,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -28,7 +28,7 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-pub(super) fn sha256(bytes: &[u8]) -> String {
+pub(crate) fn sha256(bytes: &[u8]) -> String {
     hex(digest(&SHA256, bytes).as_ref())
 }
 
@@ -89,7 +89,7 @@ fn bounded_entry<R: Read>(reader: R, limit: usize, name: &str) -> Result<Vec<u8>
     Ok(bytes)
 }
 
-pub(super) fn read_kit(data: &[u8]) -> Result<FactoryImage, String> {
+pub(crate) fn read_kit(data: &[u8]) -> Result<FactoryImage, String> {
     let cursor = Cursor::new(data);
     let mut archive = zip::ZipArchive::new(cursor).map_err(|_| archive_error())?;
     // zip indexes entries by name, so its public iterator may already have
