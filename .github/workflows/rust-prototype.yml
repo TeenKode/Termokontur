@@ -5,12 +5,24 @@ on:
       - 'rust-prototype/**'
       - '.github/workflows/rust-prototype.yml'
       - 'termokontur/__init__.py'
+      - 'Dockerfile'
+      - 'compose.yaml'
+      - 'deploy/systemd/**'
+      - 'termokontur/schema_v1.sql'
+      - 'termokontur/static/**'
+      - 'termokontur/firmware-debug.html'
   push:
-    branches: ['next/rust']
+    branches: ['next/rust', 'main']
     paths:
       - 'rust-prototype/**'
       - '.github/workflows/rust-prototype.yml'
       - 'termokontur/__init__.py'
+      - 'Dockerfile'
+      - 'compose.yaml'
+      - 'deploy/systemd/**'
+      - 'termokontur/schema_v1.sql'
+      - 'termokontur/static/**'
+      - 'termokontur/firmware-debug.html'
   workflow_dispatch:
 permissions:
   contents: read
@@ -28,7 +40,7 @@ jobs:
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo build --locked --release
-      - run: python3 -m py_compile benchmark.py health_parity.py rooms_parity.py readings_parity.py auth_parity.py http_rooms_parity.py
+      - run: python3 -m py_compile *.py
       - name: Smoke test HTTP
         run: |
           ./target/release/termokontur-prototype &
@@ -45,6 +57,11 @@ jobs:
         run: |
           PYTHONPATH="$GITHUB_WORKSPACE" python inventory.py > contract.json
           python -c 'import json; d=json.load(open("contract.json")); assert "/api/session" in d["openapi"]["paths"]; assert "rooms" in d["foreign_keys"]; print("API paths:", len(d["openapi"]["paths"]), "SQLite tables:", len(d["foreign_keys"]))'
+      - name: Check migration inventory parity
+        run: |
+          PYTHONPATH="$GITHUB_WORKSPACE" python migration_inventory.py contract.json > migration-inventory.json
+          python -c 'import json; d=json.load(open("migration-inventory.json")); assert d["remaining_endpoints"] == [], d["remaining_endpoints"]; print("Covered paths:", len(d["path_coverage"]["covered"]), "Missing:", len(d["path_coverage"]["missing"]))'
+          rm -f migration-inventory.json
       - uses: actions/upload-artifact@v4
         with:
           name: python-contract
@@ -92,3 +109,29 @@ jobs:
           echo "Binary bytes: $(stat -c %s target/release/termokontur-prototype)"
           python -c 'import os, sqlite3; src=sqlite3.connect(os.environ["TERMOKONTUR_DB"]); dst=sqlite3.connect(os.environ["TERMOKONTUR_DB"]+".backup"); src.backup(dst); dst.close(); src.close()'
           ./target/release/termokontur-prototype --check-db "$TERMOKONTUR_DB.backup"
+      - name: Smoke test live server and healthcheck
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          export TERMOKONTUR_PORT=18095
+          export TERMOKONTUR_SECRET="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+          export TERMOKONTUR_ADMIN_PASSWORD="$(python -c 'import secrets; print(secrets.token_urlsafe(24))')"
+          ./target/release/termokontur-prototype --serve-live "$tmp/live.sqlite3" >"$tmp/live.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -rf "$tmp"' EXIT
+          ok=0
+          for _ in $(seq 1 20); do
+            if ./target/release/termokontur-prototype --healthcheck; then
+              ok=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$ok" -ne 1 ]; then
+            cat "$tmp/live.log"
+            exit 1
+          fi
+      - name: Build Docker image
+        working-directory: .
+        run: docker build -t termokontur-rust .

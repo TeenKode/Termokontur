@@ -15,7 +15,7 @@ from termokontur.web import access
 
 
 def main():
-    binary = Path("target/release/termokontur-prototype" + (".exe" if os.name == "nt" else "")).resolve()
+    binary = Path(os.environ.get("TERMOKONTUR_RUST_BINARY") or ("target/release/termokontur-prototype" + (".exe" if os.name == "nt" else ""))).resolve()
     with tempfile.TemporaryDirectory(prefix="tk-auth-parity-") as tmp:
         source = Path(tmp) / "source.sqlite3"
         backup = Path(tmp) / "backup.sqlite3"

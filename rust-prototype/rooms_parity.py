@@ -15,7 +15,7 @@ def rust(binary, path, *options):
 
 
 def main():
-    binary = Path("target/release/termokontur-prototype" + (".exe" if os.name == "nt" else "")).resolve()
+    binary = Path(os.environ.get("TERMOKONTUR_RUST_BINARY") or ("target/release/termokontur-prototype" + (".exe" if os.name == "nt" else ""))).resolve()
     with tempfile.TemporaryDirectory(prefix='tk-rooms-parity-') as temp:
         source = Path(temp) / 'source.sqlite3'
         backup = Path(temp) / 'backup.sqlite3'
