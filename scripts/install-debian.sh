@@ -6,9 +6,11 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_DIR="/opt/termokontur"
 CONFIG_DIR="/etc/termokontur"
 CONFIG_FILE="${CONFIG_DIR}/termokontur.env"
-echo "[1/6] Installing Python system packages..."
+echo "[1/6] Installing system packages..."
 apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-venv python3-pip ca-certificates git curl tzdata passwd util-linux fonts-dejavu-core
+DEBIAN_FRONTEND=noninteractive apt-get install -y \
+  ca-certificates git curl tzdata passwd util-linux fonts-dejavu-core \
+  pkg-config libssl-dev libssl3 build-essential python3
 echo "[2/6] Creating restricted service account..."
 if ! id termokontur >/dev/null 2>&1; then
   useradd --system --home-dir "${APP_DIR}" --shell /usr/sbin/nologin termokontur
@@ -16,14 +18,37 @@ fi
 install -d -o termokontur -g termokontur -m 0750 "${APP_DIR}" /var/lib/termokontur
 install -d -o root -g root -m 0700 "${CONFIG_DIR}"
 echo "[3/6] Copying application..."
-cp -a "${ROOT_DIR}/termokontur" "${APP_DIR}/"
-cp "${ROOT_DIR}/requirements.txt" "${APP_DIR}/requirements.txt"
-chown -R termokontur:termokontur "${APP_DIR}"
-echo "[4/6] Installing isolated Python dependencies..."
-python3 -m venv "${APP_DIR}/.venv"
-"${APP_DIR}/.venv/bin/python" -m pip install --no-cache-dir -r "${APP_DIR}/requirements.txt"
+install -d -m 0755 "${APP_DIR}/termokontur" "${APP_DIR}/bin"
+cp -a "${ROOT_DIR}/termokontur/static" "${APP_DIR}/termokontur/"
+cp "${ROOT_DIR}/termokontur/firmware-debug.html" "${APP_DIR}/termokontur/firmware-debug.html"
+cp "${ROOT_DIR}/termokontur/__init__.py" "${APP_DIR}/termokontur/__init__.py"
+if [ -f "${ROOT_DIR}/termokontur/schema_v1.sql" ]; then
+  cp "${ROOT_DIR}/termokontur/schema_v1.sql" "${APP_DIR}/termokontur/schema_v1.sql"
+fi
+tar -C "${ROOT_DIR}" --exclude='rust-prototype/target' -cf - rust-prototype | tar -C "${APP_DIR}" -xf -
+cp -a "${ROOT_DIR}/deploy" "${APP_DIR}/"
+cp -a "${ROOT_DIR}/scripts" "${APP_DIR}/"
+echo "[4/6] Installing Rust server binary..."
+if [ -n "${TERMOKONTUR_PREBUILT_BIN:-}" ] && [ -x "${TERMOKONTUR_PREBUILT_BIN}" ]; then
+  echo "Using prebuilt server binary: ${TERMOKONTUR_PREBUILT_BIN}"
+  install -o root -g root -m 0755 "${TERMOKONTUR_PREBUILT_BIN}" "${APP_DIR}/bin/termokontur-server"
+else
+  if ! command -v cargo >/dev/null 2>&1 && [ -f "${HOME}/.cargo/env" ]; then
+    # shellcheck disable=SC1091
+    source "${HOME}/.cargo/env"
+  fi
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "Installing Rust toolchain via rustup..."
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+    # shellcheck disable=SC1091
+    source "${HOME}/.cargo/env"
+  fi
+  cargo build --manifest-path "${ROOT_DIR}/rust-prototype/Cargo.toml" --locked --release
+  install -o root -g root -m 0755 "${ROOT_DIR}/rust-prototype/target/release/termokontur-prototype" "${APP_DIR}/bin/termokontur-server"
+fi
 chown -R root:root "${APP_DIR}"
 chmod -R a+rX "${APP_DIR}"
+chmod 0755 "${APP_DIR}/bin/termokontur-server"
 echo "[5/6] Preparing configuration..."
 if [ ! -e "${CONFIG_FILE}" ]; then
   python3 - "${CONFIG_FILE}" <<'PY'

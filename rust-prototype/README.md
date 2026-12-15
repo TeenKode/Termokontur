@@ -249,3 +249,10 @@ Added TLS certificate and sensor CA management (`GET /api/tls/status`, `POST/DEL
 ### 100% HTTP API coverage (1.45.0)
 
 Added XLSX/PDF report exports (`GET /api/reports/export.xlsx`, `GET /api/reports/export.pdf`), MAX diagnostics/user refresh/token/webhook/polling settings and inbound webhook (`GET /api/max/diagnostics`, `POST /api/max/users/{user_id}/refresh`, `PUT /api/settings/max-token`, `POST /api/settings/max-webhook`, `POST /api/settings/max-polling`, `POST /api/max/webhook`), GitHub update checks (`GET /api/update/check`), and bundled firmware download retry (`POST /api/sensors/firmware/bundled/retry`).
+
+### Production live cutover, Debian installer/updater and CLI tools
+
+- Live HTTP/HTTPS server (`--serve-live`) with live TLS certificate reload via `POST /api/tls/apply` and graceful `SIGTERM` shutdown.
+- Standalone MAX Long Polling worker (`--run-bot`) with fixed MAX outbox SQL.
+- Containerized deployment (`Dockerfile` with `termokontur/schema_v1.sql` and `compose.yaml` with `--healthcheck`).
+- Native Debian installer (`scripts/install-debian.sh`) and updater (`scripts/termokontur-apply-update`) switched from Python `.venv` to `/opt/termokontur/bin/termokontur-server`, supporting `TERMOKONTUR_PREBUILT_BIN`, `reuse_rust_binary`, and updater CLI flags (`--fetch-firmware <REV>`, `--pause-for-update`, `--create-update-backup <PATH>`).

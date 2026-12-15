@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Root-owned fixed-action updater for native Debian LXC installations.
 set -Eeuo pipefail
-export GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 PIP_DISABLE_PIP_VERSION_CHECK=1
+export GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
 APP=/opt/termokontur
 DATA=/var/lib/termokontur
 PREV=/opt/termokontur-previous
@@ -81,18 +81,17 @@ check_writable_dir() {
   fi
   rm -f -- "$probe"
 }
-reuse_python_environment() {
-  local current="$APP/.venv" staged="$STAGE/.venv"
-  [[ -d "$current" && ! -L "$current" ]] || return 1
-  cmp -s "$APP/requirements.txt" "$STAGE/requirements.txt" || return 1
-  # Keep a separate environment so staging and rollback do not edit the live one.
-  cp -a --reflink=auto -- "$current" "$staged" || return 1
-  runuser -u termokontur -- "$staged/bin/python" -m pip --no-cache-dir --quiet check || return 1
-  # Check the top-level requirements too. An empty plan means every
-  # requirement is already installed in the copy.
-  runuser -u termokontur -- "$staged/bin/python" -m pip install \
-    --no-index --no-cache-dir --dry-run --quiet --report - -r "$STAGE/requirements.txt" |
-    /usr/bin/python3 -c 'import json, sys; plan = sys.stdin.read(); sys.exit(not plan or json.loads(plan)["install"] != [])'
+reuse_rust_binary() {
+  local current="$APP/bin/termokontur-server"
+  [[ -x "$current" && -d "$APP/rust-prototype" ]] || return 1
+  cmp -s "$APP/rust-prototype/Cargo.toml" "$STAGE/rust-prototype/Cargo.toml" || return 1
+  cmp -s "$APP/rust-prototype/Cargo.lock" "$STAGE/rust-prototype/Cargo.lock" || return 1
+  diff -rq "$APP/rust-prototype/src" "$STAGE/rust-prototype/src" >/dev/null || return 1
+  if [[ -f "$APP/termokontur/schema_v1.sql" || -f "$STAGE/termokontur/schema_v1.sql" ]]; then
+    cmp -s "$APP/termokontur/schema_v1.sql" "$STAGE/termokontur/schema_v1.sql" || return 1
+  fi
+  install -d -o termokontur -g termokontur -m 0755 "$STAGE/bin"
+  install -o termokontur -g termokontur -m 0755 "$current" "$STAGE/bin/termokontur-server"
 }
 restore_db() {
   if [[ -n "$BACKUP_FILE" && -f "$BACKUP_FILE" ]]; then
@@ -230,18 +229,28 @@ if [[ -f "$DATA/installed-revision" ]] && [[ "$(cat "$DATA/installed-revision")"
   exit 0
 fi
 
-# Use the installed comparison code. An older checkout may predate this guard.
+# Compare semantic versions using stdlib Python only.
 if ! downgrade_reason=$(
-  cd "$APP" && runuser -u termokontur -- /usr/bin/python3 - "$STAGE/termokontur/__init__.py" <<'PY'
+  runuser -u termokontur -- /usr/bin/python3 - "$APP/termokontur/__init__.py" "$STAGE/termokontur/__init__.py" <<'PY'
+import re
 import sys
 from pathlib import Path
 
-from termokontur import __version__
-from termokontur.release_version import read_source_version, version_order
+def read_version(path: str) -> str:
+    text = Path(path).read_text(encoding="utf-8")
+    match = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', text, re.MULTILINE)
+    if not match:
+        raise ValueError(f"Missing __version__ in {path}")
+    return match.group(1).strip()
 
-candidate = read_source_version(Path(sys.argv[1]).read_text(encoding="utf-8"))
-if version_order(candidate) < version_order(__version__):
-    print(f"Понижение версии заблокировано. Установлена {__version__}, в stable доступна {candidate}.")
+def version_order(ver: str) -> tuple[int, ...]:
+    core = ver.split("-", 1)[0].split("+", 1)[0]
+    return tuple(int(part) for part in core.split("."))
+
+installed = read_version(sys.argv[1])
+candidate = read_version(sys.argv[2])
+if version_order(candidate) < version_order(installed):
+    print(f"Понижение версии заблокировано. Установлена {installed}, в stable доступна {candidate}.")
 PY
 ); then
   UPDATE_FAILURE_MESSAGE="Не удалось сверить установленную версию с версией в стабильном канале."
@@ -253,17 +262,23 @@ if [[ -n "$downgrade_reason" ]]; then
   exit 1
 fi
 
-record installing "Исходный код получен. Подготавливаем Python…" downloading
-if reuse_python_environment; then
-  record installing "Готовое Python-окружение проверено и скопировано." dependencies
+record installing "Исходный код получен. Подготавливаем Rust-сервер…" downloading
+if [[ -n "${TERMOKONTUR_PREBUILT_BIN:-}" && -x "$TERMOKONTUR_PREBUILT_BIN" ]]; then
+  install -d -o termokontur -g termokontur -m 0755 "$STAGE/bin"
+  install -o termokontur -g termokontur -m 0755 "$TERMOKONTUR_PREBUILT_BIN" "$STAGE/bin/termokontur-server"
+  record installing "Предсобранный Rust-бинарник установлен." dependencies
+elif reuse_rust_binary; then
+  record installing "Готовый Rust-бинарник проверен и скопирован." dependencies
 else
-  rm -rf -- "$STAGE/.venv"
-  record installing "Устанавливаем Python-зависимости с локальным кешем…" dependencies
-  runuser -u termokontur -- /usr/bin/python3 -m venv "$STAGE/.venv"
-  runuser -u termokontur -- "$STAGE/.venv/bin/python" -m pip install \
-    --cache-dir "$DATA/pip-cache" -r "$STAGE/requirements.txt"
+  record installing "Собираем Rust-сервер из исходников…" dependencies
+  if ! command -v cargo >/dev/null 2>&1 && [[ -f "${HOME}/.cargo/env" ]]; then
+    # shellcheck disable=SC1091
+    source "${HOME}/.cargo/env"
+  fi
+  CARGO_TARGET_DIR="$DATA/cargo-target" cargo build --manifest-path "$STAGE/rust-prototype/Cargo.toml" --locked --release
+  install -d -m 0755 "$STAGE/bin"
+  install -o root -g root -m 0755 "$DATA/cargo-target/release/termokontur-prototype" "$STAGE/bin/termokontur-server"
 fi
-runuser -u termokontur -- "$STAGE/.venv/bin/python" -m compileall -q "$STAGE/termokontur"
 bash -n "$STAGE/scripts/install-debian.sh" "$STAGE/scripts/termokontur-apply-update"
 for unit in "${INSTALL_UNITS[@]}"; do
   [[ -f "$STAGE/deploy/systemd/$unit" ]] || { echo "Missing unit: $unit" >&2; exit 1; }
@@ -271,27 +286,13 @@ done
 chown -R root:root "$STAGE"
 chmod -R a+rX "$STAGE"
 chmod 0755 "$STAGE"
+chmod 0755 "$STAGE/bin/termokontur-server"
 
 # Before stopping either writer, download the published bundle for the exact
 # candidate commit and validate the image, version and manifest.
 record installing "Загружаем комплект прошивки и сверяем его с ревизией панели…" firmware
-if ! (
-  cd "$STAGE" || exit 1
-  runuser -u termokontur -- env TERMOKONTUR_DB="$DATA/termokontur.sqlite3" "$STAGE/.venv/bin/python" - "$REVISION" <<'PY'
-import asyncio
-import logging
-import sys
-from termokontur import sensor_firmware
-
-logging.basicConfig()
-logging.getLogger(sensor_firmware.__name__).setLevel(logging.INFO)
-try:
-    data = asyncio.run(sensor_firmware.download_release(sys.argv[1]))
-    sensor_firmware._store_release(data)
-except (sensor_firmware.FirmwareDownloadError, OSError) as exc:
-    raise SystemExit(str(exc)) from None
-PY
-); then
+if ! runuser -u termokontur -- env TERMOKONTUR_DB="$DATA/termokontur.sqlite3" \
+  "$STAGE/bin/termokontur-server" --fetch-firmware "$REVISION"; then
   UPDATE_FAILURE_MESSAGE="Не удалось загрузить или сохранить проверенный комплект прошивки. Действующая версия сохранена. Подробности в журнале termokontur-update.service."
   exit 1
 fi
@@ -299,18 +300,8 @@ record installing "Комплект прошивки проверен. Прио�
 
 # Close admission before stopping the writers. A blocked network request in a
 # service can only be drained reliably after systemd has stopped the service.
-if ! (
-  cd "$STAGE" || exit 1
-  runuser -u termokontur -- env TERMOKONTUR_DB="$DATA/termokontur.sqlite3" /usr/bin/python3 \
-    - <<'PY'
-from termokontur import write_gate
-
-try:
-    write_gate.pause_for_update()
-except (write_gate.Busy, OSError) as exc:
-    raise SystemExit(str(exc)) from None
-PY
-); then
+if ! runuser -u termokontur -- env TERMOKONTUR_DB="$DATA/termokontur.sqlite3" \
+  "$STAGE/bin/termokontur-server" --pause-for-update; then
   UPDATE_FAILURE_MESSAGE="Не удалось приостановить новые записи. Проверьте состояние обслуживания базы."
   exit 1
 fi
@@ -320,22 +311,8 @@ systemctl stop termokontur-max.service
 systemctl stop termokontur.service
 install -o termokontur -g termokontur -m 0700 -d "$BACKUPS"
 backup_target="$BACKUPS/pre-update-$(date -u +%Y%m%dT%H%M%SZ)-$REVISION.sqlite3"
-if ! (
-  cd "$STAGE" || exit 1
-  runuser -u termokontur -- env TERMOKONTUR_DB="$DATA/termokontur.sqlite3" /usr/bin/python3 \
-    - "$backup_target" <<'PY'
-from pathlib import Path
-import sqlite3
-import sys
-
-from termokontur import maintenance, write_gate
-
-try:
-    maintenance.create_update_backup(Path(sys.argv[1]))
-except (write_gate.Busy, sqlite3.Error, OSError) as exc:
-    raise SystemExit(str(exc)) from None
-PY
-); then
+if ! runuser -u termokontur -- env TERMOKONTUR_DB="$DATA/termokontur.sqlite3" \
+  "$STAGE/bin/termokontur-server" --create-update-backup "$backup_target"; then
   UPDATE_FAILURE_MESSAGE="Не удалось подтвердить остановку записи или сохранить резервную копию. Действующая версия сохранена, подробности в журнале termokontur-update.service."
   exit 1
 fi

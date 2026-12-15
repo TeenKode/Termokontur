@@ -19,11 +19,24 @@ start_web() {
   source /etc/termokontur/termokontur.env
   set +a
   export TERMOKONTUR_DB=/var/lib/termokontur/termokontur.sqlite3
-  start-stop-daemon --start --background --make-pidfile --output /tmp/tk-web.log \
-    --pidfile /run/termokontur-test.pid --chuid termokontur \
-    --chdir /opt/termokontur \
-    --exec /opt/termokontur/.venv/bin/python -- \
-    -m uvicorn termokontur.app:app --host 127.0.0.1 --port 8092
+  export TERMOKONTUR_STATIC_DIR=/opt/termokontur/termokontur/static
+  if [[ -f /opt/termokontur/.break-upgrade ]]; then
+    echo "intentional CI upgrade failure" >> /tmp/tk-web.log
+    return 0
+  fi
+  if [[ -x /opt/termokontur/bin/termokontur-server ]]; then
+    start-stop-daemon --start --background --make-pidfile --output /tmp/tk-web.log \
+      --pidfile /run/termokontur-test.pid --chuid termokontur \
+      --chdir /opt/termokontur \
+      --exec /opt/termokontur/bin/termokontur-server -- \
+      --serve-live /var/lib/termokontur/termokontur.sqlite3
+  else
+    start-stop-daemon --start --background --make-pidfile --output /tmp/tk-web.log \
+      --pidfile /run/termokontur-test.pid --chuid termokontur \
+      --chdir /opt/termokontur \
+      --exec /opt/termokontur/.venv/bin/python -- \
+      -m uvicorn termokontur.app:app --host 127.0.0.1 --port 8092
+  fi
 }
 stop_web() {
   start-stop-daemon --stop --oknodo --retry TERM/5/KILL/2 --pidfile /run/termokontur-test.pid >/dev/null 2>&1 || true
@@ -79,22 +92,12 @@ if [[ "${1:-}" == "clone" ]]; then
     fi
   done
   cp -r /src/. "$destination/"
-  # Keep both HTTPS sources deterministic even when this commit's release
-  # is already public. The smoke test controls the Git route separately.
-  cat >> "$destination/termokontur/sensor_firmware.py" <<'PY'
-
-
-async def _download_http_bundle(url):
-    if os.environ.get("TEST_HTTP_BUNDLE") == "1" and url == RELEASE_URL:
-        return Path("/tmp/tk-firmware.zip").read_bytes()
-    raise OSError("simulated firmware HTTP download failure")
-PY
   if [[ "${TEST_DOWNGRADE:-0}" == "1" ]]; then
     printf '__version__ = "0.0.1"\n' > "$destination/termokontur/__init__.py"
   fi
   if [[ "${TEST_BREAK_UPGRADE:-0}" == "1" ]]; then
-    printf '\nraise RuntimeError("intentional CI upgrade failure")\n' >> "$destination/termokontur/app.py"
-    printf '\n# Changed requirements for the rollback test\n' >> "$destination/requirements.txt"
+    touch "$destination/.break-upgrade"
+    printf '\n# Changed Cargo.toml for the rollback test\n' >> "$destination/rust-prototype/Cargo.toml"
   fi
   if [[ "${TEST_BREAK_FINISH:-0}" == 1 ]]; then
     printf '\n# Intentional staged updater difference for rollback\n' >> "$destination/scripts/termokontur-apply-update"
@@ -177,7 +180,7 @@ for broken in TEST_NO_BUNDLE TEST_WRONG_BUNDLE TEST_DOWNGRADE; do
   runuser -u termokontur -- sh -c 'umask 077; printf "%040d\n" 0 > /var/lib/termokontur/installed-revision'
   runuser -u termokontur -- touch /var/lib/termokontur/update-request
   before_pid="$(cat /run/termokontur-test.pid)"
-  if env "$broken=1" PIP_NO_INDEX=1 /usr/local/sbin/termokontur-apply-update; then
+  if env "$broken=1" /usr/local/sbin/termokontur-apply-update; then
     echo "Invalid update accepted: $broken" >&2
     exit 1
   fi
@@ -196,13 +199,13 @@ echo "Begin native updater smoke assertions"
 # Exercise the stage/swap path with the public release ZIP and Git unavailable.
 runuser -u termokontur -- sh -c 'umask 077; printf "%040d\n" 0 > /var/lib/termokontur/installed-revision'
 runuser -u termokontur -- touch /var/lib/termokontur/update-request
-TEST_HTTP_BUNDLE=1 TEST_NO_BUNDLE=1 PIP_NO_INDEX=1 /usr/local/sbin/termokontur-apply-update
+TEST_HTTP_BUNDLE=1 TEST_NO_BUNDLE=1 /usr/local/sbin/termokontur-apply-update
 echo "Updater returned; validating post-update state"
 cat /var/lib/termokontur/update-status.json
 grep -q '"state": "success"' /var/lib/termokontur/update-status.json
 grep -q '"phase": "firmware"' /var/lib/termokontur/update-status.json
 cmp /tmp/tk-firmware.zip "/var/lib/termokontur/firmware/$release_version.zip"
-grep -q 'Готовое Python-окружение проверено и скопировано' /var/lib/termokontur/update-status.json
+grep -Eq 'Готовый Rust-бинарник проверен и скопирован|Предсобранный Rust-бинарник установлен' /var/lib/termokontur/update-status.json
 echo "Checking previous application backup"
 test -d /opt/termokontur-previous
 test -d /var/lib/termokontur/backups
@@ -243,7 +246,7 @@ PY
   fi
   runuser -u termokontur -- sh -c 'umask 077; printf "%040d\n" 0 > /var/lib/termokontur/installed-revision'
   runuser -u termokontur -- touch /var/lib/termokontur/update-request
-  TEST_HTTP_BUNDLE=1 TEST_NO_BUNDLE=1 PIP_NO_INDEX=1 /usr/local/sbin/termokontur-apply-update
+  TEST_HTTP_BUNDLE=1 TEST_NO_BUNDLE=1 /usr/local/sbin/termokontur-apply-update
   wait "$max_worker" || true
   grep -q '"state": "success"' /var/lib/termokontur/update-status.json
   test ! -e /tmp/tk-active-max.pid
@@ -260,7 +263,7 @@ if TEST_BREAK_UPGRADE=1 /usr/local/sbin/termokontur-apply-update; then
   exit 1
 fi
 grep -q '"state": "failed"' /var/lib/termokontur/update-status.json
-grep -q 'Устанавливаем Python-зависимости с локальным кешем' /var/lib/termokontur/update-status.json
+grep -Eq 'Собираем Rust-сервер из исходников|Предсобранный Rust-бинарник установлен' /var/lib/termokontur/update-status.json
 echo "Checking rollback health after process startup"
 recovered=0
 for i in $(seq 1 25); do
@@ -283,7 +286,7 @@ cp /usr/local/sbin/termokontur-apply-update /tmp/updater-before
 runuser -u termokontur -- sh -c 'umask 077; printf "%040d\n" 1 > /var/lib/termokontur/installed-revision'
 cp /var/lib/termokontur/installed-revision /tmp/revision-before
 runuser -u termokontur -- touch /var/lib/termokontur/update-request
-if TEST_BREAK_FINISH=1 PIP_NO_INDEX=1 /usr/local/sbin/termokontur-apply-update; then
+if TEST_BREAK_FINISH=1 /usr/local/sbin/termokontur-apply-update; then
   echo "Final status failure unexpectedly succeeded" >&2
   exit 1
 fi
