@@ -1115,6 +1115,8 @@ def write_http_parity(binary, source, backup, destination, admin, viewer, revoke
                 print("Protected HA ingest and external ID parity passed")
                 import firmware_parity
                 firmware_parity.compare(python,rust,admin,viewer,revoked,source,destination)
+                import wave143_parity
+                wave143_parity.compare(python, rust, admin, viewer, revoked, source, destination)
                 import auth_settings_parity
                 auth_settings_parity.compare(python, rust, admin, viewer, revoked, source, destination)
         finally:

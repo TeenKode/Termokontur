@@ -48,6 +48,14 @@ mod firmware_store;
 mod firmware_kit;
 #[path = "sensor_installer.rs"]
 mod sensor_installer;
+#[path = "reports_http.rs"]
+mod reports_http;
+#[path = "backups_http.rs"]
+mod backups_http;
+#[path = "static_ui.rs"]
+mod static_ui;
+#[path = "updates_http.rs"]
+mod updates_http;
 
 #[derive(Clone)]
 struct Snapshot {
@@ -103,6 +111,11 @@ enum Operation {
     SensorSetup(bool),
     SensorDevices,
     SensorBootDebug(String),
+    Reports,
+    BackupsList,
+    BackupsDownload(String),
+    UpdateStatus,
+    FirmwareDebug,
 }
 
 type QueryResult = Result<Query<HashMap<String, String>>, axum::extract::rejection::QueryRejection>;
@@ -331,7 +344,7 @@ async fn protected(state: Snapshot, method: Method, headers: HeaderMap, query: O
             if authenticated { session["timezone"] = json!(local_zone(&conn)?); }
             return Ok(Json(session).into_response());
         }
-        let scoped = matches!(operation, Operation::Dashboard | Operation::History | Operation::Daily);
+        let scoped = matches!(operation, Operation::Dashboard | Operation::History | Operation::Daily | Operation::Reports);
         let building = session.get("building");
         if !authenticated || building.is_some() && (!scoped || building.and_then(|v| v.as_str()).is_none_or(str::is_empty)) {
             return Ok(error(StatusCode::UNAUTHORIZED, if scoped {"Войдите в панель"} else {"Войдите как администратор"}));
@@ -483,6 +496,20 @@ async fn protected(state: Snapshot, method: Method, headers: HeaderMap, query: O
                     None => Ok(error(StatusCode::NOT_FOUND, "Измерение не найдено")),
                 }
             }
+            Operation::Reports => reports_http::get(&conn, scope, now, &query),
+            Operation::BackupsList => {
+                let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
+                backups_http::list(Path::new(&path_str))
+            }
+            Operation::BackupsDownload(name) => {
+                let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
+                backups_http::download(Path::new(&path_str), &name)
+            }
+            Operation::UpdateStatus => {
+                let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
+                updates_http::status(Path::new(&path_str))
+            }
+            Operation::FirmwareDebug => Ok(static_ui::firmware_debug_html()),
         }
     }).await;
     match result {
@@ -680,6 +707,12 @@ enum AdminWrite {
     PutSettings,
     PatchSettings,
     RotateIngestKey,
+    BackupCreate,
+    BackupDelete(String),
+    BackupImport,
+    BackupRestore,
+    MaintenancePrune,
+    UpdateRequest,
 }
 
 impl AdminWrite {
@@ -716,12 +749,18 @@ impl AdminWrite {
             Self::SaveBuildingAccount(_) | Self::DeleteBuildingAccount(_) => "/api/building-accounts/{username}",
             Self::PutSettings | Self::PatchSettings => "/api/settings",
             Self::RotateIngestKey => "/api/settings/ingest-key",
+            Self::BackupCreate => "/api/backups",
+            Self::BackupDelete(_) => "/api/backups/{name}",
+            Self::BackupImport => "/api/backups/import",
+            Self::BackupRestore => "/api/backups/restore",
+            Self::MaintenancePrune => "/api/maintenance/prune",
+            Self::UpdateRequest => "/api/update/request",
         }
     }
 
     fn method(&self) -> &'static str {
         match self {
-            Self::SubscriptionDelete(_) | Self::PairingRevoke(_) | Self::Unbind(_,_) | Self::DeleteBuildingAccount(_) => "DELETE",
+            Self::SubscriptionDelete(_) | Self::PairingRevoke(_) | Self::Unbind(_,_) | Self::DeleteBuildingAccount(_) | Self::BackupDelete(_) => "DELETE",
             Self::Assign(_) | Self::SaveBuildingAccount(_) => "PUT",
             Self::SubscriptionPatch(_) | Self::PatchRoom(_) | Self::SensorPatch(_) | Self::PatchSettings => "PATCH",
             Self::SensorConfig(_) | Self::DebugQueue(_) | Self::SensorOta(_,_) | Self::SensorMqttConfig | Self::SensorSetup | Self::Calendar | Self::PutSettings => "PUT",
@@ -737,6 +776,7 @@ impl AdminWrite {
             Self::Unbind(id,user) => format!("room_id={id}, user_id={user}").chars().take(200).collect(),
             Self::PairingIssue(id) | Self::PairingRevoke(id) | Self::PatchRoom(id)=>format!("room_id={id}").chars().take(200).collect(), Self::SensorConfig(id)|Self::SensorPatch(id)|Self::DebugQueue(id)|Self::DebugCancel(id,_)|Self::SensorRekey(id)|Self::SensorOta(id,_)=>format!("device={id}").chars().take(200).collect(),
             Self::SaveBuildingAccount(username) | Self::DeleteBuildingAccount(username) => format!("username={username}").chars().take(200).collect(),
+            Self::BackupDelete(name) => format!("name={name}").chars().take(200).collect(),
             _=>String::new()
         }
     }
@@ -751,7 +791,8 @@ impl AdminWrite {
             Self::PatchRoom(_) => patch_payload(body),
             Self::BulkRooms => bulk_payload(body),
             Self::SensorConfig(_) | Self::SensorPatch(_) | Self::DebugQueue(_) | Self::SensorCreate | Self::SensorMqttConfig | Self::ClaimApprove(_) | Self::FactoryPrepare | Self::Calendar | Self::SensorSetup | Self::SensorOnboard | Self::ChangePassword | Self::SaveBuildingAccount(_) | Self::PutSettings | Self::PatchSettings => room_object(body).map(serde_json::Value::Object),
-            Self::DebugCancel(_,_) | Self::SensorRekey(_) | Self::SensorOta(_,_) | Self::ClaimReject(_) | Self::DeleteBuildingAccount(_) | Self::RotateIngestKey => Ok(json!({})),
+            Self::DebugCancel(_,_) | Self::SensorRekey(_) | Self::SensorOta(_,_) | Self::ClaimReject(_) | Self::DeleteBuildingAccount(_) | Self::RotateIngestKey | Self::BackupCreate | Self::BackupDelete(_) | Self::BackupImport | Self::UpdateRequest => Ok(json!({})),
+            Self::BackupRestore | Self::MaintenancePrune => room_object(body).map(serde_json::Value::Object),
         };
         let input = match input {
             Ok(value) => value,
@@ -880,6 +921,27 @@ impl AdminWrite {
                     None => Ok(Json(result).into_response()),
                 }
             }
+            Self::BackupCreate => unreachable!(),
+            Self::BackupDelete(name) => {
+                let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
+                backups_http::remove(Path::new(&path_str), name).map_err(|e| e.to_string().into())
+            }
+            Self::BackupImport => {
+                let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
+                backups_http::import_backup(Path::new(&path_str), body).map_err(|e| e.to_string().into())
+            }
+            Self::BackupRestore => {
+                let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
+                backups_http::restore(Path::new(&path_str), conn, &input).map_err(|e| e.to_string().into())
+            }
+            Self::MaintenancePrune => {
+                let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
+                backups_http::prune(Path::new(&path_str), conn, &input).map_err(|e| e.to_string().into())
+            }
+            Self::UpdateRequest => {
+                let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
+                updates_http::request_update(Path::new(&path_str)).map_err(|e| e.to_string().into())
+            }
         }
     }
 }
@@ -905,12 +967,17 @@ fn admin_on_copy(state: Snapshot, headers: HeaderMap, body: Bytes, operation: Ad
         return Ok(error(StatusCode::UNAUTHORIZED,"Войдите как администратор"));
     }
     if !verify_origin(&headers) { return Ok(error(StatusCode::FORBIDDEN,"Недопустимый источник запроса")); }
-    let response = if body.len() > 65536 && !matches!(operation, AdminWrite::Upload(_)) {
+    let response = if body.len() > 65536 && !matches!(operation, AdminWrite::Upload(_) | AdminWrite::BackupImport) {
+        tx.rollback()?;
         error(StatusCode::PAYLOAD_TOO_LARGE,"Request body too large")
+    } else if matches!(operation, AdminWrite::BackupCreate) {
+        tx.rollback()?;
+        backups_http::create(&state.path).map_err(|e| e as Box<dyn Error>)?
     } else {
-        operation.response(&tx,&body,now)?
+        let response = operation.response(&tx,&body,now)?;
+        if response.status().is_success() { tx.commit()?; } else { tx.rollback()?; }
+        response
     };
-    if response.status().is_success() { tx.commit()?; } else { tx.rollback()?; }
     // Match Python's separate, best-effort operational audit. Never log bodies,
     // cookie values, credentials or arbitrary request headers.
     let audit = (|| -> rusqlite::Result<()> {
@@ -1251,6 +1318,93 @@ async fn ingest_key(State(state): State<Snapshot>, method: Method, headers: Head
     admin_write(state, headers, Bytes::new(), AdminWrite::RotateIngestKey).await
 }
 
+async fn index_html(method: Method) -> Response {
+    if method != Method::GET {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")], Json(json!({"detail":"Method Not Allowed"}))).into_response();
+    }
+    static_ui::index_html()
+}
+
+async fn static_asset(method: Method, axum::extract::Path(path): axum::extract::Path<String>) -> Response {
+    if method != Method::GET {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")], Json(json!({"detail":"Method Not Allowed"}))).into_response();
+    }
+    static_ui::static_asset(&path)
+}
+
+async fn firmware_debug(State(state): State<Snapshot>, method: Method, headers: HeaderMap) -> Response {
+    if method != Method::GET {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")], Json(json!({"detail":"Method Not Allowed"}))).into_response();
+    }
+    protected(state, method, headers, None, Operation::FirmwareDebug).await
+}
+
+async fn reports(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult) -> Response {
+    if method != Method::GET {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")], Json(json!({"detail":"Method Not Allowed"}))).into_response();
+    }
+    protected(state, method, headers, Some(query), Operation::Reports).await
+}
+
+async fn backups_route(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult, body: Bytes) -> Response {
+    if state.writable && method == Method::POST {
+        return admin_write(state, headers, body, AdminWrite::BackupCreate).await;
+    }
+    if method == Method::GET {
+        return protected(state, method, headers, Some(query), Operation::BackupsList).await;
+    }
+    (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET, POST")], Json(json!({"detail":"Method Not Allowed"}))).into_response()
+}
+
+async fn backup_item(State(state): State<Snapshot>, method: Method, headers: HeaderMap, axum::extract::Path(name): axum::extract::Path<String>, query: QueryResult, body: Bytes) -> Response {
+    if state.writable && method == Method::DELETE {
+        return admin_write(state, headers, body, AdminWrite::BackupDelete(name)).await;
+    }
+    if method == Method::GET {
+        return protected(state, method, headers, Some(query), Operation::BackupsDownload(name)).await;
+    }
+    (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET, DELETE")], Json(json!({"detail":"Method Not Allowed"}))).into_response()
+}
+
+async fn backup_import(State(state): State<Snapshot>, method: Method, headers: HeaderMap, body: Bytes) -> Response {
+    if !state.writable { return error(StatusCode::NOT_FOUND, "Not Found"); }
+    if method != Method::POST {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")], Json(json!({"detail":"Method Not Allowed"}))).into_response();
+    }
+    admin_write(state, headers, body, AdminWrite::BackupImport).await
+}
+
+async fn backup_restore(State(state): State<Snapshot>, method: Method, headers: HeaderMap, body: Bytes) -> Response {
+    if !state.writable { return error(StatusCode::NOT_FOUND, "Not Found"); }
+    if method != Method::POST {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")], Json(json!({"detail":"Method Not Allowed"}))).into_response();
+    }
+    admin_write(state, headers, body, AdminWrite::BackupRestore).await
+}
+
+async fn maintenance_prune(State(state): State<Snapshot>, method: Method, headers: HeaderMap, body: Bytes) -> Response {
+    if !state.writable { return error(StatusCode::NOT_FOUND, "Not Found"); }
+    if method != Method::POST {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")], Json(json!({"detail":"Method Not Allowed"}))).into_response();
+    }
+    admin_write(state, headers, body, AdminWrite::MaintenancePrune).await
+}
+
+async fn update_status(State(state): State<Snapshot>, method: Method, headers: HeaderMap, query: QueryResult) -> Response {
+    if method != Method::GET {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")], Json(json!({"detail":"Method Not Allowed"}))).into_response();
+    }
+    protected(state, method, headers, Some(query), Operation::UpdateStatus).await
+}
+
+async fn update_request(State(state): State<Snapshot>, method: Method, headers: HeaderMap, body: Bytes) -> Response {
+    if !state.writable { return error(StatusCode::NOT_FOUND, "Not Found"); }
+    if method != Method::POST {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")], Json(json!({"detail":"Method Not Allowed"}))).into_response();
+    }
+    admin_write(state, headers, body, AdminWrite::UpdateRequest).await
+}
+
 pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let secret = std::env::var("TERMOKONTUR_SECRET")?;
     if secret.chars().count() < 32 || secret.starts_with("REPLACE_WITH_") {
@@ -1263,7 +1417,19 @@ pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dy
         target
     } else { path };
     let state = Snapshot { path: path.canonicalize()?, secret: Arc::from(secret), writable, failed_logins: Arc::default() };
-    let api = Router::new().route("/api/rooms", any(rooms))
+    let api = Router::new()
+        .route("/", any(index_html))
+        .route("/static/{*path}", any(static_asset))
+        .route("/sensors/firmware-debug", any(firmware_debug))
+        .route("/api/reports", any(reports))
+        .route("/api/backups", any(backups_route))
+        .route("/api/backups/{name}", any(backup_item))
+        .route("/api/backups/import", any(backup_import).layer(axum::extract::DefaultBodyLimit::max(1073741824)))
+        .route("/api/backups/restore", any(backup_restore))
+        .route("/api/maintenance/prune", any(maintenance_prune))
+        .route("/api/update/status", any(update_status))
+        .route("/api/update/request", any(update_request))
+        .route("/api/rooms", any(rooms))
         .route("/api/login", any(login))
         .route("/api/logout", any(logout))
         .route("/api/settings/password", any(change_password))
@@ -1325,7 +1491,15 @@ pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dy
         .route("/api/readings/{id}/corrections", any(corrections))
         .with_state(state)
         .layer(middleware::from_fn(super::security_headers));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:18092").await?;
+    let listener = loop {
+        match tokio::net::TcpListener::bind("127.0.0.1:18092").await {
+            Ok(l) => break l,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
     eprintln!("Experimental {} snapshot server on 127.0.0.1:18092", if writable {"writable copy"} else {"read-only"});
     axum::serve(
         listener,

@@ -235,3 +235,7 @@ GET /api/sensors/firmware/bundled and its versioned binary routes resolve the ma
 ### Authentication, building accounts and settings (1.42.0)
 
 Writable copies expose session login and logout (`POST /api/login`, `POST /api/logout`), administrator password rotation (`POST /api/settings/password`), building account management (`PUT/DELETE /api/building-accounts/{username}`), application settings (`GET/PUT/PATCH /api/settings`), and ingest-key rotation (`POST /api/settings/ingest-key`). These routes operate only on the disposable snapshot database.
+
+### Reports, backups, static UI and system updates (1.43.0)
+
+Offline HTTP prototype now supports static UI asset serving (`GET /`, `GET /static/{*path}`), firmware debug UI (`GET /sensors/firmware-debug`), report generation (`GET /api/reports`), backup management (`GET/POST /api/backups`, `GET/DELETE /api/backups/{name}`, `POST /api/backups/import`, `POST /api/backups/restore`), maintenance pruning (`POST /api/maintenance/prune`), and system update status and requests (`GET /api/update/status`, `POST /api/update/request`), with full parity tests.
