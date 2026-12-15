@@ -82,8 +82,9 @@ def main():
                          ("f" * 64, 1, "2099-01-01T00:00:00+00:00"))
             conn.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                          ("school_calendar", '{"weekly":{"Школа":[0,1,2,3,4]},"exceptions":[]}'))
+            batch_stamp = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - 86400))
             conn.execute("INSERT INTO notification_batches(id,created_at,text,recipients,silent,payload_hash) VALUES(?,?,?,?,?,?)",
-                         ("parity-batch", "2026-02-02T00:00:00+00:00", "Synthetic notification", 1, 0, "e" * 64))
+                         ("parity-batch", batch_stamp, "Synthetic notification", 1, 0, "e" * 64))
             conn.execute("INSERT INTO notification_recipients(batch_id,user_id,event_id) VALUES(?,?,?)",
                          ("parity-batch", "10", "parity-event"))
 
