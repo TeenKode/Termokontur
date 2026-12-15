@@ -239,3 +239,7 @@ Writable copies expose session login and logout (`POST /api/login`, `POST /api/l
 ### Reports, backups, static UI and system updates (1.43.0)
 
 Offline HTTP prototype now supports static UI asset serving (`GET /`, `GET /static/{*path}`), firmware debug UI (`GET /sensors/firmware-debug`), report generation (`GET /api/reports`), backup management (`GET/POST /api/backups`, `GET/DELETE /api/backups/{name}`, `POST /api/backups/import`, `POST /api/backups/restore`), maintenance pruning (`POST /api/maintenance/prune`), and system update status and requests (`GET /api/update/status`, `POST /api/update/request`), with full parity tests.
+
+### TLS management, sensor bootstrap and live SQLite initialization (1.44.0)
+
+Added TLS certificate and sensor CA management (`GET /api/tls/status`, `POST/DELETE /api/tls/certificate`, `POST /api/tls/apply`, `GET/POST/DELETE /api/tls/sensor-ca`), public sensor bootstrap (`GET/POST /api/sensors/bootstrap`), and standalone live SQLite initialization/migrations V1..V13 (`--serve-live DB_PATH`).

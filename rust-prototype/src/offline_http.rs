@@ -56,6 +56,10 @@ mod backups_http;
 mod static_ui;
 #[path = "updates_http.rs"]
 mod updates_http;
+#[path = "tls_http.rs"]
+mod tls_http;
+#[path = "sensor_bootstrap.rs"]
+mod sensor_bootstrap;
 
 #[derive(Clone)]
 struct Snapshot {
@@ -116,6 +120,8 @@ enum Operation {
     BackupsDownload(String),
     UpdateStatus,
     FirmwareDebug,
+    TlsStatus,
+    TlsSensorCa,
 }
 
 type QueryResult = Result<Query<HashMap<String, String>>, axum::extract::rejection::QueryRejection>;
@@ -509,6 +515,14 @@ async fn protected(state: Snapshot, method: Method, headers: HeaderMap, query: O
                 let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
                 updates_http::status(Path::new(&path_str))
             }
+            Operation::TlsStatus => {
+                let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
+                tls_http::status(&conn, Path::new(&path_str))
+            }
+            Operation::TlsSensorCa => {
+                let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
+                tls_http::sensor_ca_get(&conn, Path::new(&path_str))
+            }
             Operation::FirmwareDebug => Ok(static_ui::firmware_debug_html()),
         }
     }).await;
@@ -713,6 +727,11 @@ enum AdminWrite {
     BackupRestore,
     MaintenancePrune,
     UpdateRequest,
+    TlsCertUpload(Option<Vec<u8>>, Option<Vec<u8>>, String),
+    TlsCertDelete,
+    TlsApply,
+    TlsSensorCaUpload(Vec<Vec<u8>>),
+    TlsSensorCaDelete,
 }
 
 impl AdminWrite {
@@ -755,12 +774,15 @@ impl AdminWrite {
             Self::BackupRestore => "/api/backups/restore",
             Self::MaintenancePrune => "/api/maintenance/prune",
             Self::UpdateRequest => "/api/update/request",
+            Self::TlsCertUpload(_, _, _) | Self::TlsCertDelete => "/api/tls/certificate",
+            Self::TlsApply => "/api/tls/apply",
+            Self::TlsSensorCaUpload(_) | Self::TlsSensorCaDelete => "/api/tls/sensor-ca",
         }
     }
 
     fn method(&self) -> &'static str {
         match self {
-            Self::SubscriptionDelete(_) | Self::PairingRevoke(_) | Self::Unbind(_,_) | Self::DeleteBuildingAccount(_) | Self::BackupDelete(_) => "DELETE",
+            Self::SubscriptionDelete(_) | Self::PairingRevoke(_) | Self::Unbind(_,_) | Self::DeleteBuildingAccount(_) | Self::BackupDelete(_) | Self::TlsCertDelete | Self::TlsSensorCaDelete => "DELETE",
             Self::Assign(_) | Self::SaveBuildingAccount(_) => "PUT",
             Self::SubscriptionPatch(_) | Self::PatchRoom(_) | Self::SensorPatch(_) | Self::PatchSettings => "PATCH",
             Self::SensorConfig(_) | Self::DebugQueue(_) | Self::SensorOta(_,_) | Self::SensorMqttConfig | Self::SensorSetup | Self::Calendar | Self::PutSettings => "PUT",
@@ -791,7 +813,7 @@ impl AdminWrite {
             Self::PatchRoom(_) => patch_payload(body),
             Self::BulkRooms => bulk_payload(body),
             Self::SensorConfig(_) | Self::SensorPatch(_) | Self::DebugQueue(_) | Self::SensorCreate | Self::SensorMqttConfig | Self::ClaimApprove(_) | Self::FactoryPrepare | Self::Calendar | Self::SensorSetup | Self::SensorOnboard | Self::ChangePassword | Self::SaveBuildingAccount(_) | Self::PutSettings | Self::PatchSettings => room_object(body).map(serde_json::Value::Object),
-            Self::DebugCancel(_,_) | Self::SensorRekey(_) | Self::SensorOta(_,_) | Self::ClaimReject(_) | Self::DeleteBuildingAccount(_) | Self::RotateIngestKey | Self::BackupCreate | Self::BackupDelete(_) | Self::BackupImport | Self::UpdateRequest => Ok(json!({})),
+            Self::DebugCancel(_,_) | Self::SensorRekey(_) | Self::SensorOta(_,_) | Self::ClaimReject(_) | Self::DeleteBuildingAccount(_) | Self::RotateIngestKey | Self::BackupCreate | Self::BackupDelete(_) | Self::BackupImport | Self::UpdateRequest | Self::TlsCertUpload(_, _, _) | Self::TlsCertDelete | Self::TlsApply | Self::TlsSensorCaUpload(_) | Self::TlsSensorCaDelete => Ok(json!({})),
             Self::BackupRestore | Self::MaintenancePrune => room_object(body).map(serde_json::Value::Object),
         };
         let input = match input {
@@ -941,6 +963,32 @@ impl AdminWrite {
             Self::UpdateRequest => {
                 let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
                 updates_http::request_update(Path::new(&path_str)).map_err(|e| e.to_string().into())
+            }
+            Self::TlsCertUpload(cert, key, password) => {
+                let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
+                match tls_http::upload_certificate(conn, Path::new(&path_str), cert.as_deref(), key.as_deref(), password) {
+                    Ok(resp) => Ok(resp),
+                    Err(e) => Ok(error(StatusCode::UNPROCESSABLE_ENTITY, &e.to_string())),
+                }
+            }
+            Self::TlsCertDelete => {
+                let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
+                tls_http::delete_certificate(conn, Path::new(&path_str)).map_err(|e| e.to_string().into())
+            }
+            Self::TlsApply => {
+                let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
+                tls_http::apply(conn, Path::new(&path_str)).map_err(|e| e.to_string().into())
+            }
+            Self::TlsSensorCaUpload(files) => {
+                let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
+                match tls_http::sensor_ca_upload(conn, Path::new(&path_str), files) {
+                    Ok(resp) => Ok(resp),
+                    Err(e) => Ok(error(StatusCode::UNPROCESSABLE_ENTITY, &e.to_string())),
+                }
+            }
+            Self::TlsSensorCaDelete => {
+                let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
+                tls_http::sensor_ca_delete(conn, Path::new(&path_str)).map_err(|e| e.to_string().into())
             }
         }
     }
@@ -1405,18 +1453,119 @@ async fn update_request(State(state): State<Snapshot>, method: Method, headers: 
     admin_write(state, headers, body, AdminWrite::UpdateRequest).await
 }
 
-pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dyn Error>> {
-    let secret = std::env::var("TERMOKONTUR_SECRET")?;
-    if secret.chars().count() < 32 || secret.starts_with("REPLACE_WITH_") {
-        return Err("Set a unique test TERMOKONTUR_SECRET (at least 32 characters)".into());
+async fn tls_status(State(state): State<Snapshot>, method: Method, headers: HeaderMap) -> Response {
+    if method != Method::GET {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")], Json(json!({"detail":"Method Not Allowed"}))).into_response();
     }
-    super::check_db(path)?;
-    let writable = destination.is_some();
-    let path = if let Some(target) = destination {
-        super::offline_write::copy_snapshot(path,target)?;
-        target
-    } else { path };
-    let state = Snapshot { path: path.canonicalize()?, secret: Arc::from(secret), writable, failed_logins: Arc::default() };
+    protected(state, method, headers, None, Operation::TlsStatus).await
+}
+
+async fn tls_apply(State(state): State<Snapshot>, method: Method, headers: HeaderMap, body: Bytes) -> Response {
+    if !state.writable { return error(StatusCode::NOT_FOUND, "Not Found"); }
+    if method != Method::POST {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")], Json(json!({"detail":"Method Not Allowed"}))).into_response();
+    }
+    admin_write(state, headers, body, AdminWrite::TlsApply).await
+}
+
+async fn tls_certificate(
+    State(state): State<Snapshot>,
+    method: Method,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+) -> Response {
+    if !state.writable { return error(StatusCode::NOT_FOUND, "Not Found"); }
+    if method == Method::DELETE {
+        return admin_write(state, headers, Bytes::new(), AdminWrite::TlsCertDelete).await;
+    }
+    if method != Method::POST {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST, DELETE")], Json(json!({"detail":"Method Not Allowed"}))).into_response();
+    }
+    use axum::extract::FromRequest;
+    let Ok(mut multipart) = axum::extract::Multipart::from_request(request, &state).await else {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "Выберите хотя бы один файл.");
+    };
+    let mut cert: Option<Vec<u8>> = None;
+    let mut key: Option<Vec<u8>> = None;
+    let mut password = String::new();
+    while let Ok(Some(field)) = multipart.next_field().await {
+        let name = field.name().unwrap_or("").to_owned();
+        if name == "password" {
+            if let Ok(text) = field.text().await {
+                password = text;
+            }
+        } else if name == "certificate" || name == "key" {
+            let Ok(bytes) = field.bytes().await else {
+                return error(StatusCode::PAYLOAD_TOO_LARGE, "Максимум 256 КБ на файл.");
+            };
+            if bytes.len() > 262_144 {
+                return error(StatusCode::PAYLOAD_TOO_LARGE, "Максимум 256 КБ на файл.");
+            }
+            if !bytes.is_empty() {
+                if name == "certificate" { cert = Some(bytes.to_vec()); } else { key = Some(bytes.to_vec()); }
+            }
+        }
+    }
+    admin_write(state, headers, Bytes::new(), AdminWrite::TlsCertUpload(cert, key, password)).await
+}
+
+async fn tls_sensor_ca(
+    State(state): State<Snapshot>,
+    method: Method,
+    headers: HeaderMap,
+    request: axum::extract::Request,
+) -> Response {
+    if method == Method::GET {
+        return protected(state, method, headers, None, Operation::TlsSensorCa).await;
+    }
+    if !state.writable { return error(StatusCode::NOT_FOUND, "Not Found"); }
+    if method == Method::DELETE {
+        return admin_write(state, headers, Bytes::new(), AdminWrite::TlsSensorCaDelete).await;
+    }
+    if method != Method::POST {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET, POST, DELETE")], Json(json!({"detail":"Method Not Allowed"}))).into_response();
+    }
+    use axum::extract::FromRequest;
+    let Ok(mut multipart) = axum::extract::Multipart::from_request(request, &state).await else {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "Выберите от одного до восьми сертификатов.");
+    };
+    let mut files: Vec<Vec<u8>> = Vec::new();
+    let mut total = 0usize;
+    while let Ok(Some(field)) = multipart.next_field().await {
+        if field.name() == Some("certificates") {
+            let Ok(bytes) = field.bytes().await else {
+                return error(StatusCode::PAYLOAD_TOO_LARGE, "Максимум 256 КБ на все файлы.");
+            };
+            total += bytes.len();
+            if total > 262_144 {
+                return error(StatusCode::PAYLOAD_TOO_LARGE, "Максимум 256 КБ на все файлы.");
+            }
+            if !bytes.is_empty() {
+                files.push(bytes.to_vec());
+            }
+        }
+    }
+    admin_write(state, headers, Bytes::new(), AdminWrite::TlsSensorCaUpload(files)).await
+}
+
+async fn sensor_bootstrap_route(State(state): State<Snapshot>, method: Method) -> Response {
+    if method != Method::GET && method != Method::POST {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET, POST")], Json(json!({"detail":"Method Not Allowed"}))).into_response();
+    }
+    let result = tokio::task::spawn_blocking(move || -> Result<Response, Box<dyn Error + Send + Sync>> {
+        let conn = Connection::open_with_flags(&state.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(Duration::from_secs(15))?;
+        conn.pragma_update(None, "query_only", true)?;
+        conn.execute_batch("BEGIN")?;
+        sensor_bootstrap::bootstrap(&conn)
+    }).await;
+    result
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_else(|| error(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"))
+}
+
+fn build_router(state: Snapshot) -> Router {
     let api = Router::new()
         .route("/", any(index_html))
         .route("/static/{*path}", any(static_asset))
@@ -1429,6 +1578,11 @@ pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dy
         .route("/api/maintenance/prune", any(maintenance_prune))
         .route("/api/update/status", any(update_status))
         .route("/api/update/request", any(update_request))
+        .route("/api/tls/status", any(tls_status))
+        .route("/api/tls/apply", any(tls_apply))
+        .route("/api/tls/certificate", any(tls_certificate).layer(axum::extract::DefaultBodyLimit::max(600 * 1024)))
+        .route("/api/tls/sensor-ca", any(tls_sensor_ca).layer(axum::extract::DefaultBodyLimit::max(400 * 1024)))
+        .route("/api/sensors/bootstrap", any(sensor_bootstrap_route))
         .route("/api/rooms", any(rooms))
         .route("/api/login", any(login))
         .route("/api/logout", any(logout))
@@ -1491,6 +1645,22 @@ pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dy
         .route("/api/readings/{id}/corrections", any(corrections))
         .with_state(state)
         .layer(middleware::from_fn(super::security_headers));
+    super::app().merge(api)
+}
+
+pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dyn Error>> {
+    let secret = std::env::var("TERMOKONTUR_SECRET")?;
+    if secret.chars().count() < 32 || secret.starts_with("REPLACE_WITH_") {
+        return Err("Set a unique test TERMOKONTUR_SECRET (at least 32 characters)".into());
+    }
+    super::check_db(path)?;
+    let writable = destination.is_some();
+    let path = if let Some(target) = destination {
+        super::offline_write::copy_snapshot(path,target)?;
+        target
+    } else { path };
+    let state = Snapshot { path: path.canonicalize()?, secret: Arc::from(secret), writable, failed_logins: Arc::default() };
+    let router = build_router(state);
     let listener = loop {
         match tokio::net::TcpListener::bind("127.0.0.1:18092").await {
             Ok(l) => break l,
@@ -1503,9 +1673,28 @@ pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dy
     eprintln!("Experimental {} snapshot server on 127.0.0.1:18092", if writable {"writable copy"} else {"read-only"});
     axum::serve(
         listener,
-        super::app()
-            .merge(api)
-            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+        .with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; })
+        .await?;
+    Ok(())
+}
+
+pub async fn serve_live(path: &Path) -> Result<(), Box<dyn Error>> {
+    let secret = std::env::var("TERMOKONTUR_SECRET")?;
+    if secret.chars().count() < 32 || secret.starts_with("REPLACE_WITH_") {
+        return Err("Set a unique test TERMOKONTUR_SECRET (at least 32 characters)".into());
+    }
+    let host = std::env::var("TERMOKONTUR_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let port = std::env::var("TERMOKONTUR_PORT").unwrap_or_else(|_| "8092".into());
+    let addr = format!("{host}:{port}");
+    let state = Snapshot { path: path.canonicalize()?, secret: Arc::from(secret), writable: true, failed_logins: Arc::default() };
+    let router = build_router(state);
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    eprintln!("Termokontur live Rust server on {addr}");
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
         .with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; })
         .await?;

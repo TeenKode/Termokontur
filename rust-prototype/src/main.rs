@@ -1,6 +1,7 @@
 //! Isolated experiment, not a production replacement.
 mod auth;
 mod csv_export;
+mod db_init;
 mod offline_http;
 mod offline_write;
 mod offline_room_write;
@@ -220,6 +221,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
             axum::serve(listener, app())
                 .with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; })
                 .await?;
+        }
+        [flag, path] if flag == "--serve-live" => {
+            let db_path = Path::new(path);
+            db_init::initialize(db_path)?;
+            {
+                let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+                conn.busy_timeout(Duration::from_secs(15))?;
+                conn.pragma_update(None, "foreign_keys", true)?;
+                db_init::bootstrap_admin(&conn)?;
+                db_init::bootstrap_settings(&conn)?;
+            }
+            offline_http::serve_live(db_path).await?;
         }
         [flag, path] if flag == "--serve-offline" => {
             offline_http::serve(Path::new(path), None).await?;
