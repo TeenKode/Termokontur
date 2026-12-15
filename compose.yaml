@@ -14,7 +14,7 @@ services:
     volumes:
       - app-data:/data
     healthcheck:
-      test: ["CMD", "python", "-m", "termokontur.server", "--healthcheck"]
+      test: ["CMD", "/usr/local/bin/termokontur-server", "--healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -22,7 +22,7 @@ services:
   max-bot:
     build: .
     profiles: ["max"]
-    command: ["python", "-m", "termokontur.bot"]
+    command: ["/usr/local/bin/termokontur-server", "--run-bot"]
     restart: unless-stopped
     env_file: .env
     environment:

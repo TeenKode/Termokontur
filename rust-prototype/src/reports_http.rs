@@ -307,7 +307,7 @@ fn aggregate(rows: &[&RoomDailyRecord]) -> Value {
     })
 }
 
-pub(super) fn build_report(
+pub(crate) fn build_report(
     conn: &Connection,
     scope: &str,
     now: i64,

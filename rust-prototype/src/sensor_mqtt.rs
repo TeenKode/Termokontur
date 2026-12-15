@@ -155,7 +155,7 @@ fn publish_confirmed(client:&rumqttc::Client,connection:&mut rumqttc::Connection
     }
 }
 
-fn process_queue(conn:&mut Connection,path:&std::path::Path)->Result<Value,Box<dyn Error>> {
+pub fn process_queue(conn:&mut Connection,path:&std::path::Path)->Result<Value,Box<dyn Error>> {
     use rumqttc::{Client,MqttOptions,TlsConfiguration,Transport};
     use std::time::Duration;
     let config=configuration(conn)?;

@@ -45,7 +45,7 @@ pub(super) fn is_valid_zone(key: &str) -> bool {
     with_zone(key, |_| Ok(())).is_ok()
 }
 
-pub(super) fn local_zone(conn: &Connection) -> rusqlite::Result<String> {
+pub(crate) fn local_zone(conn: &Connection) -> rusqlite::Result<String> {
     let value: Option<String> = conn
         .query_row("SELECT value FROM settings WHERE key='timezone'", [], |r| {
             r.get(0)
@@ -61,7 +61,7 @@ pub(super) fn local_zone(conn: &Connection) -> rusqlite::Result<String> {
     })
 }
 
-pub(super) fn local_day(zone: &str, timestamp: i64) -> TimeResult<String> {
+pub(crate) fn local_day(zone: &str, timestamp: i64) -> TimeResult<String> {
     with_zone(zone, |tz| {
         let dt = DateTime::from_timespec(timestamp, 0, tz.as_ref())?;
         Ok(format!(
@@ -73,7 +73,17 @@ pub(super) fn local_day(zone: &str, timestamp: i64) -> TimeResult<String> {
     })
 }
 
-pub(super) fn day_bounds(zone: &str, now: i64) -> TimeResult<(i64, i64)> {
+pub(crate) fn local_date_hhmm_weekday(zone: &str, timestamp: i64) -> TimeResult<(String, String, i64)> {
+    with_zone(zone, |tz| {
+        let dt = DateTime::from_timespec(timestamp, 0, tz.as_ref())?;
+        let date = format!("{:04}-{:02}-{:02}", dt.year(), dt.month(), dt.month_day());
+        let hhmm = format!("{:02}:{:02}", dt.hour(), dt.minute());
+        let weekday = (i64::from(dt.week_day()) + 6) % 7;
+        Ok((date, hhmm, weekday))
+    })
+}
+
+pub(crate) fn day_bounds(zone: &str, now: i64) -> TimeResult<(i64, i64)> {
     let today = local_day(zone, now)?;
     let boundary = |mut left: i64, mut right: i64, after: bool| -> TimeResult<i64> {
         while left < right {

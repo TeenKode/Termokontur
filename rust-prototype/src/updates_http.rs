@@ -40,7 +40,7 @@ pub(super) fn supported(db_path: &Path) -> bool {
     systemd_path.is_file() && installed_revision(db_path).is_some()
 }
 
-pub(super) fn unix_to_iso(secs: i64) -> String {
+pub(crate) fn unix_to_iso(secs: i64) -> String {
     let secs = secs.max(0);
     let days = secs / 86400;
     let rem = secs % 86400;

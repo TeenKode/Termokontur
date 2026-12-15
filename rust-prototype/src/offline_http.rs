@@ -33,7 +33,7 @@ mod dashboard;
 #[path = "dashboard_history.rs"]
 mod dashboard_history;
 #[path = "local_time.rs"]
-mod local_time;
+pub(crate) mod local_time;
 use local_time::{local_zone,local_day,day_bounds};
 
 #[path = "auth_http.rs"]
@@ -49,13 +49,13 @@ mod firmware_kit;
 #[path = "sensor_installer.rs"]
 mod sensor_installer;
 #[path = "reports_http.rs"]
-mod reports_http;
+pub(crate) mod reports_http;
 #[path = "backups_http.rs"]
 mod backups_http;
 #[path = "static_ui.rs"]
 mod static_ui;
 #[path = "updates_http.rs"]
-mod updates_http;
+pub(crate) mod updates_http;
 #[path = "tls_http.rs"]
 mod tls_http;
 #[path = "sensor_bootstrap.rs"]
@@ -65,7 +65,7 @@ mod report_exports;
 #[path = "max_http.rs"]
 mod max_http;
 #[path = "net_ops.rs"]
-mod net_ops;
+pub(crate) mod net_ops;
 
 #[derive(Clone)]
 struct Snapshot {
@@ -1849,23 +1849,45 @@ pub async fn serve(path: &Path, destination: Option<&Path>) -> Result<(), Box<dy
     Ok(())
 }
 
-pub async fn serve_live(path: &Path) -> Result<(), Box<dyn Error>> {
-    let secret = std::env::var("TERMOKONTUR_SECRET")?;
-    if secret.chars().count() < 32 || secret.starts_with("REPLACE_WITH_") {
-        return Err("Set a unique test TERMOKONTUR_SECRET (at least 32 characters)".into());
-    }
-    let host = std::env::var("TERMOKONTUR_HOST").unwrap_or_else(|_| "127.0.0.1".into());
-    let port = std::env::var("TERMOKONTUR_PORT").unwrap_or_else(|_| "8092".into());
-    let addr = format!("{host}:{port}");
-    let state = Snapshot { path: path.canonicalize()?, secret: Arc::from(secret), writable: true, failed_logins: Arc::default() };
-    let router = build_router(state);
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    eprintln!("Termokontur live Rust server on {addr}");
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-        .with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; })
-        .await?;
-    Ok(())
+pub(crate) fn build_live_router(path: PathBuf, secret: &str) -> Router {
+    let state = Snapshot {
+        path: path.clone(),
+        secret: Arc::from(secret),
+        writable: true,
+        failed_logins: Arc::default(),
+    };
+    let gate_db = Arc::new(path);
+    build_router(state).layer(middleware::from_fn(move |req: axum::extract::Request, next: middleware::Next| {
+        let db = gate_db.clone();
+        async move {
+            let mutating = matches!(
+                req.method().as_str(),
+                "POST" | "PUT" | "PATCH" | "DELETE"
+            );
+            let restoring = req.method() == Method::POST && req.uri().path() == "/api/backups/restore";
+            if mutating && !restoring {
+                match crate::write_gate::activity(&db) {
+                    Ok(_guard) => next.run(req).await,
+                    Err(busy) => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [(header::RETRY_AFTER, "5")],
+                        Json(json!({"detail": busy.0})),
+                    )
+                        .into_response(),
+                }
+            } else if restoring {
+                match crate::write_gate::exclusive(&db, false) {
+                    Ok(_guard) => next.run(req).await,
+                    Err(busy) => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [(header::RETRY_AFTER, "5")],
+                        Json(json!({"detail": busy.0})),
+                    )
+                        .into_response(),
+                }
+            } else {
+                next.run(req).await
+            }
+        }
+    }))
 }

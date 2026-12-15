@@ -4,16 +4,14 @@ After=network-online.target termokontur.service
 Wants=network-online.target
 
 [Service]
-Type=notify
-TimeoutStartSec=90
+Type=simple
 User=termokontur
 Group=termokontur
 WorkingDirectory=/opt/termokontur
 EnvironmentFile=/etc/termokontur/termokontur.env
 Environment=TERMOKONTUR_DB=/var/lib/termokontur/termokontur.sqlite3
-# HTTPX uses certifi by default; honor administrators' Debian CA additions.
 Environment=SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
-ExecStart=/opt/termokontur/.venv/bin/python -m termokontur.bot
+ExecStart=/opt/termokontur/bin/termokontur-server --run-bot
 Restart=on-failure
 RestartSec=10
 NoNewPrivileges=yes

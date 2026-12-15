@@ -10,9 +10,9 @@ WorkingDirectory=/opt/termokontur
 EnvironmentFile=/etc/termokontur/termokontur.env
 Environment=TERMOKONTUR_DB=/var/lib/termokontur/termokontur.sqlite3
 Environment=TERMOKONTUR_FETCH_FIRMWARE=1
-# HTTPX uses certifi by default; honor administrators' Debian CA additions.
+Environment=TERMOKONTUR_STATIC_DIR=/opt/termokontur/termokontur/static
 Environment=SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
-ExecStart=/opt/termokontur/.venv/bin/python -m termokontur.server
+ExecStart=/opt/termokontur/bin/termokontur-server --serve-live
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes

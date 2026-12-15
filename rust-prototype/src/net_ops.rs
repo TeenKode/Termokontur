@@ -295,7 +295,7 @@ pub(super) async fn update_check(db_path: PathBuf) -> Result<Response, Box<dyn E
     Ok(Json(Value::Object(result_obj)).into_response())
 }
 
-pub(super) async fn firmware_retry(db_path: PathBuf) -> Result<Response, Box<dyn Error + Send + Sync>> {
+pub(crate) async fn firmware_retry(db_path: PathBuf) -> Result<Response, Box<dyn Error + Send + Sync>> {
     let version = env!("CARGO_PKG_VERSION");
     let release_file = RELEASE_FILE;
     let repository = REPOSITORY;

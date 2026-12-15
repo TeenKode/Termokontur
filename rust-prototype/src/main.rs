@@ -9,8 +9,12 @@ mod sensor_read;
 mod sensor_write;
 mod sensor_sync;
 mod sensor_mqtt;
+mod live_server;
+mod max_bot;
 mod sensor_identity;
 mod sensor_setup;
+mod workers;
+mod write_gate;
 
 use axum::{
     http::{header, HeaderValue, Method, StatusCode},
@@ -222,17 +226,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 .with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; })
                 .await?;
         }
+        [flag] if flag == "--healthcheck" => {
+            std::process::exit(live_server::healthcheck().await);
+        }
+        [flag] if flag == "--serve-live" => {
+            let db = std::env::var("TERMOKONTUR_DB").unwrap_or_else(|_| "/data/termokontur.sqlite3".to_owned());
+            live_server::serve(Path::new(&db)).await?;
+        }
         [flag, path] if flag == "--serve-live" => {
-            let db_path = Path::new(path);
-            db_init::initialize(db_path)?;
-            {
-                let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-                conn.busy_timeout(Duration::from_secs(15))?;
-                conn.pragma_update(None, "foreign_keys", true)?;
-                db_init::bootstrap_admin(&conn)?;
-                db_init::bootstrap_settings(&conn)?;
-            }
-            offline_http::serve_live(db_path).await?;
+            live_server::serve(Path::new(path)).await?;
+        }
+        [flag] if flag == "--run-bot" => {
+            let db = std::env::var("TERMOKONTUR_DB").unwrap_or_else(|_| "/data/termokontur.sqlite3".to_owned());
+            max_bot::run(std::path::PathBuf::from(db)).await?;
+        }
+        [flag, path] if flag == "--run-bot" => {
+            max_bot::run(std::path::PathBuf::from(path)).await?;
         }
         [flag, path] if flag == "--serve-offline" => {
             offline_http::serve(Path::new(path), None).await?;

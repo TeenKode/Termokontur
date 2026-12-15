@@ -1,8 +1,10 @@
-# Rust feasibility experiment (not production)
+# Termokontur Rust Backend (1.46.0)
 
-Baseline: Python 1.5.54, commit 461673ceeed111c96411197ab5b75b9d8e7c4499.
-Experimental branch only; do not deploy via the regular installer or promote to stable.
-Version 1.41.0 on this branch follows the repository versioning rule.
+Full Rust backend replacement for the Python server and MAX bot:
+100% HTTP API parity (waves 141–145), live SQLite schema initialization/migrations,
+cross-process `write_gate`, background workers (`scheduled_maintenance`, `sensor_mqtt`,
+`firmware_fetcher`), `max_bot` (`--run-bot`), live HTTP/HTTPS (`--serve-live`),
+healthcheck (`--healthcheck`), and Docker/systemd production cutover.
 
 ## Run
 

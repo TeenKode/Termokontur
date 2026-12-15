@@ -1,6 +1,6 @@
 [package]
 name = "termokontur-prototype"
-version = "1.45.0"
+version = "1.46.0"
 edition = "2021"
 publish = false
 
@@ -18,9 +18,12 @@ rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json"] }
 rust_xlsxwriter = "0.80"
 genpdf = "0.2"
+tokio-openssl = "0.6"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1"] }
+tower = { version = "0.5", features = ["util"] }
 
 [dev-dependencies]
-tower = { version = "0.5", features = ["util"] }
 
 [profile.release]
 strip = true
