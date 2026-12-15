@@ -271,11 +271,17 @@ elif reuse_rust_binary; then
   record installing "Готовый Rust-бинарник проверен и скопирован." dependencies
 else
   record installing "Собираем Rust-сервер из исходников…" dependencies
-  if ! command -v cargo >/dev/null 2>&1 && [[ -f "${HOME}/.cargo/env" ]]; then
+  if [[ -d /usr/local/cargo/bin ]]; then
+    export PATH="/usr/local/cargo/bin:${PATH}"
+  fi
+  if ! command -v cargo >/dev/null 2>&1 && [[ -n "${HOME:-}" && -f "${HOME}/.cargo/env" ]]; then
     # shellcheck disable=SC1091
     source "${HOME}/.cargo/env"
   fi
-  CARGO_TARGET_DIR="$DATA/cargo-target" cargo build --manifest-path "$STAGE/rust-prototype/Cargo.toml" --locked --release
+  RUSTUP_HOME="${RUSTUP_HOME:-/usr/local/rustup}" \
+    CARGO_HOME="$DATA/cargo-home" \
+    CARGO_TARGET_DIR="$DATA/cargo-target" \
+    cargo build --manifest-path "$STAGE/rust-prototype/Cargo.toml" --locked --release
   install -d -m 0755 "$STAGE/bin"
   install -o root -g root -m 0755 "$DATA/cargo-target/release/termokontur-prototype" "$STAGE/bin/termokontur-server"
 fi

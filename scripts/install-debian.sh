@@ -33,15 +33,19 @@ if [ -n "${TERMOKONTUR_PREBUILT_BIN:-}" ] && [ -x "${TERMOKONTUR_PREBUILT_BIN}" 
   echo "Using prebuilt server binary: ${TERMOKONTUR_PREBUILT_BIN}"
   install -o root -g root -m 0755 "${TERMOKONTUR_PREBUILT_BIN}" "${APP_DIR}/bin/termokontur-server"
 else
-  if ! command -v cargo >/dev/null 2>&1 && [ -f "${HOME}/.cargo/env" ]; then
+  export RUSTUP_HOME="${RUSTUP_HOME:-/usr/local/rustup}"
+  export CARGO_HOME="${CARGO_HOME:-/usr/local/cargo}"
+  if [ -d "${CARGO_HOME}/bin" ]; then
+    export PATH="${CARGO_HOME}/bin:${PATH}"
+  fi
+  if ! command -v cargo >/dev/null 2>&1 && [ -n "${HOME:-}" ] && [ -f "${HOME}/.cargo/env" ]; then
     # shellcheck disable=SC1091
     source "${HOME}/.cargo/env"
   fi
   if ! command -v cargo >/dev/null 2>&1; then
     echo "Installing Rust toolchain via rustup..."
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-    # shellcheck disable=SC1091
-    source "${HOME}/.cargo/env"
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable
+    export PATH="${CARGO_HOME}/bin:${PATH}"
   fi
   cargo build --manifest-path "${ROOT_DIR}/rust-prototype/Cargo.toml" --locked --release
   install -o root -g root -m 0755 "${ROOT_DIR}/rust-prototype/target/release/termokontur-prototype" "${APP_DIR}/bin/termokontur-server"
