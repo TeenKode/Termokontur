@@ -350,6 +350,8 @@ static void stop_network() {
          (unsigned)seconds, (unsigned long long)rt.uptime,
          (unsigned long long)rt.next_measure, (unsigned long long)rt.next_send_uptime,
          charger_present);
+  gpio_reset_pin(GPIO_NUM_8);
+  gpio_set_pull_mode(GPIO_NUM_8, GPIO_FLOATING);
   sensor::serial::flush();
   esp_deep_sleep_start();
   __builtin_unreachable();
@@ -2332,18 +2334,32 @@ extern "C" void app_main() {
     rt.charging = true;
     sleep_for(1800);
   }
+  auto rollback_pending = [pending](const char *reason) {
+    if (!pending) return;
+    printf("OTA: %s; requesting immediate rollback\n", reason);
+    const auto err = esp_ota_mark_app_invalid_rollback_and_reboot();
+    printf("OTA: rollback returned %s\n", esp_err_to_name(err));
+  };
   auto nvs_error = nvs_flash_init();
   if (nvs_error != ESP_OK) {
     printf("NVS init failed: %s; no automatic erase\n",
            esp_err_to_name(nvs_error));
+    rollback_pending("NVS init failed");
     sleep_for(3600);
   }
-  if (nvs_open("sensor", NVS_READWRITE, &nv) != ESP_OK)
+  if (nvs_open("sensor", NVS_READWRITE, &nv) != ESP_OK) {
+    rollback_pending("NVS open failed");
     sleep_for(3600);
-  if (!sensor::identity::init(nv)) { printf("Identity invalid; preserve NVS\n"); sleep_for(3600); }
+  }
+  if (!sensor::identity::init(nv)) {
+    printf("Identity invalid; preserve NVS\n");
+    rollback_pending("identity init failed");
+    sleep_for(3600);
+  }
   int loaded = load_blob("state", &state, sizeof state);
   if (loaded < 0) {
     printf("State CRC/schema invalid; preserve Flash\n");
+    rollback_pending("state invalid");
     sleep_for(3600);
   }
   if (loaded == 1) state_checkpoint.loaded(state);
