@@ -17,7 +17,8 @@ inline bool supported(const char *s) {
 }
 
 inline bool read_sensor(const char *type, Record &r, int *io_status = nullptr,
-                        unsigned attempt = 1, const CancelCheck *check = nullptr) {
+                        unsigned attempt = 1, const CancelCheck *check = nullptr,
+                        bool recovered = false) {
   if (io_status) *io_status = ESP_OK;
   r.error = 0;
   r.temperature = 0;
@@ -28,9 +29,14 @@ inline bool read_sensor(const char *type, Record &r, int *io_status = nullptr,
   else if (!strcmp(type, "ds18b20")) ok = ds18b20(r, check);
   else {
     const bool fallback = attempt > 1;
-    I2C bus(fallback ? 50000 : 100000, fallback, check);
+    // Stepwise degradation: full speed, then two quieter, more robust buses.
+    // Internal pull-ups are enabled from the first attempt: in parallel with
+    // the external 4.7 kOhm they cost no extra current on a good board but
+    // avoid a pointless retry on boards with weak/missing pull-ups.
+    const uint32_t hz = attempt == 1 ? 100000 : attempt == 2 ? 50000 : 25000;
+    I2C bus(hz, true, check, recovered);
     if (!strcmp(type, "sht4x") || !strcmp(type, "sht3x")) ok = sht(bus, !strcmp(type, "sht3x"), r, fallback);
-    else if (!strcmp(type, "aht20")) ok = aht20(bus, r);
+    else if (!strcmp(type, "aht20")) ok = aht20(bus, r, fallback);
     else if (!strcmp(type, "bme280")) ok = bme280(bus, r);
     else if (!strcmp(type, "bmp280")) ok = bmp280(bus, r);
     else ok = false;
@@ -51,18 +57,26 @@ inline bool read_sensor_retry(const char *type, Record &r, Cancel cancelled,
   const CancelCheck check = cancelled;
   const bool i2c = type && is_i2c(type);
   if (attempts) *attempts = 0;
+  // The new I2C object would normally repeat the recovery we just performed.
+  // Only hand over a successful recovery so a stuck line is still verified
+  // by the constructor (and no transactions reach a held bus).
+  bool pre_recovered = false;
   for (unsigned i = 1; i <= 3; ++i) {
     if (cancelled()) return false;
     if (attempts) *attempts = i;
     int status = ESP_OK;
-    if (read_sensor(type, r, &status, i, &check)) return !cancelled();
+    if (read_sensor(type, r, &status, i, &check, pre_recovered)) return !cancelled();
     if (cancelled()) return false;
     printf("SENSOR: %s attempt %u/3 failed: error=%u io_status=%d\n",
            type ? type : "(null)", i, unsigned(r.error), status);
     if (i < 3 && !cancelled()) {
-      if (i2c && r.error == 2) {
-        bool recovered = recover_i2c(true, &check);
-        printf("SENSOR: I2C recovery %s; next=50kHz\n", recovered ? "OK" : "line stuck");
+      pre_recovered = false;
+      if (i2c && (r.error == 1 || r.error == 2)) {
+        // A corrupt CRC frame is often a slave left out of sync by noise,
+        // so recover the bus after I/O faults *and* CRC errors.
+        pre_recovered = recover_i2c(true, &check);
+        printf("SENSOR: I2C recovery %s; next=%uHz\n",
+               pre_recovered ? "OK" : "line stuck", i == 1 ? 50000u : 25000u);
       }
       if (!wait_sensor_ms(50, &check)) return false;
     }

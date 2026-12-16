@@ -172,7 +172,7 @@ curl -X POST http://127.0.0.1:8092/api/ingest \
 
 В **Настройки → Обновление системы** нажмите **Проверить обновления**, затем **Установить обновление**. Автообновление доступно в Debian LXC. Ручное обновление: `git fetch origin stable`, `git switch stable` (если необходимо, `git switch -c stable --track origin/stable`), `git pull --ff-only`, затем `sudo bash scripts/install-debian.sh`. Не обновляйтесь из `main`. Для перехода с версии до 1.3.7 дождитесь появления 1.3.7 в `stable`, поскольку старый обновлятор ещё читает `main`.
 
-При одинаковых зависимостях обновлятор проверяет и копирует установленное Python-окружение. Для новой установки пакетов он использует кеш `/var/lib/termokontur/pip-cache`. Ускорение действует при обновлениях, запущенных обновлятором версии 1.0.2 или новее.
+При неизменных исходниках Rust-сервера (`Cargo.toml`, `Cargo.lock`, `rust-prototype/src`, `termokontur/schema_v1.sql`) обновлятор повторно использует установленный бинарник `/opt/termokontur/bin/termokontur-server`. При изменениях загружается и проверяется по SHA-256 предсобранный бинарник `termokontur-server-linux-*` из GitHub Release (`firmware-v<версия>`), либо сервер собирается из исходников с кешем `/var/lib/termokontur/cargo-target` (при установленном `cargo`). Перед остановкой служб обновлятор скачивает и проверяет комплект прошивки (`--fetch-firmware`), приостанавливает запись (`--pause-for-update`) и создаёт резервную копию SQLite (`--create-update-backup`). Для перехода на Rust со старых Python-установок (например, `1.5.54`) без SSH службы запускаются через обёртку `scripts/termokontur-run-service` (сначала обновляется апдейтер, а следующим обновлением скачивается бинарник `termokontur-server`).
 
 ## Docker Compose
 
@@ -209,8 +209,9 @@ python -m pytest -q
 
 ### Архитектура
 
-- `termokontur/app.py` собирает приложение FastAPI и управляет задачами обслуживания и MQTT. Маршруты панели распределены по модулям в `termokontur/web/`. Регистрация и синхронизация автономных датчиков находятся в модулях `sensors` и `sensor_onboarding`.
-- Панель и отдельный процесс MAX используют одну SQLite-базу в режиме WAL. Оба вызывают `db.initialize()`. Миграции выполняются одной транзакцией и фиксируют версию в `PRAGMA user_version`. Для следующего изменения схемы добавьте шаг в `migrations.py`. Базовая схема для прежних установок хранится в `schema_v1.sql`.
-- При восстановлении миграции применяются к временной копии. Успешно обновлённая копия заменяет рабочую базу через SQLite Backup API.
+- **Сервер и бот MAX (`rust-prototype/`)**: основной продакшн-бэкенд на Rust (`termokontur-server`). Поддерживает HTTP/HTTPS-сервер (`--serve-live` с горячим применением TLS через `/api/tls/apply` и корректным завершением по `SIGTERM`), автономный процесс бота MAX (`--run-bot` с транзакционным outbox), проверку здоровья (`--healthcheck`) и CLI-команды обновления (`--fetch-firmware`, `--pause-for-update`, `--create-update-backup`). Работает в Docker и нативно на Debian (`scripts/install-debian.sh`, `scripts/termokontur-apply-update`).
+- **База данных**: панель и процесс MAX используют одну SQLite-базу в режиме WAL с кросс-процессной блокировкой `write_gate` и миграциями V1–V13 (базовая схема — `termokontur/schema_v1.sql`). При восстановлении копии миграции применяются к временной копии, после чего рабочая база заменяется через SQLite Backup API.
+- **Прошивка ESP32-C3 (`firmware/sensor/`)**: C++ / ESP-IDF 5.3.1 с усиленной обработкой шины I2C (`i2c_set_timeout()`, аппаратный glitch-фильтр `i2c_filter_enable()`, программный сброс AHT20 `0xBA`, восстановление шины `recover_i2c` при CRC-ошибках, внутренние pull-up и немедленный откат OTA при ошибках NVS/состояния).
+- **Эталонный код Python (`termokontur/`)**: сохранён для паритетных тестов и инвентаризации HTTP API.
 
 [Протокол автономных датчиков](docs/sensors/PROTOCOL.md) · [Планы](docs/roadmap.md) · Лицензия MIT

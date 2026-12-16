@@ -1,0 +1,30 @@
+[package]
+name = "termokontur-prototype"
+version = "1.47.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+ring = "0.17"
+openssl = "=0.10.82"
+rumqttc = { version = "=0.25.1", default-features = false, features = ["use-native-tls"] }
+axum = { version = "0.8", features = ["multipart"] }
+zip = { version = "4.6", default-features = false, features = ["deflate"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync"] }
+tokio-stream = "0.1"
+tz-rs = "=0.7.3"
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json"] }
+rust_xlsxwriter = "0.80"
+genpdf = "0.2"
+tokio-openssl = "0.6"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1"] }
+tower = { version = "0.5", features = ["util"] }
+
+[dev-dependencies]
+
+[profile.release]
+strip = true
+lto = "thin"
