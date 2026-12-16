@@ -136,12 +136,40 @@ def test_release_pointer_advances_only_after_firmware_publication():
     assert 'test "$conclusion" = success' in workflow
     assert 'gh release download "firmware-v$VERSION"' in workflow
     assert 'cmp "$download_dir/termokontur-firmware.zip" termokontur-firmware.zip' in workflow
-    assert "needs: [firmware, browser, bundle-browser]" in workflow
+    assert "needs: [firmware, server-binary, browser, bundle-browser]" in workflow
     stable_push = workflow.index('git push origin "$GITHUB_SHA:refs/heads/stable"')
     assert workflow.index("Publish the same archive over Git") < stable_push
     assert workflow.index('cmp "$download_dir/termokontur-firmware.zip" termokontur-firmware.zip') < stable_push
+    assert workflow.index('cmp "$download_dir/termokontur-server-linux-amd64" termokontur-server-linux-amd64') < stable_push
+    assert workflow.index("sha256sum -c termokontur-server-linux-amd64.sha256") < stable_push
     assert workflow.index("cmp /tmp/published-firmware.zip termokontur-firmware.zip") < stable_push
     updater = (root / "scripts/termokontur-apply-update").read_text()
     assert "--branch stable" in updater
     assert (updater.index('--fetch-firmware "$REVISION"')
             < updater.rindex("systemctl stop termokontur.service"))
+
+
+def test_bridge_launcher_and_prebuilt_rust_updater():
+    import os
+    import stat
+
+    root = Path(__file__).resolve().parents[1]
+    launcher = root / "scripts/termokontur-run-service"
+    assert launcher.is_file()
+    mode = os.stat(launcher).st_mode
+    assert mode & stat.S_IXUSR and mode & stat.S_IXGRP and mode & stat.S_IXOTH
+    launcher_text = launcher.read_text(encoding="utf-8")
+    assert "$app/bin/termokontur-server" in launcher_text
+    assert "$app/.venv/bin/python" in launcher_text
+    assert "termokontur.server" in launcher_text
+    assert "termokontur.bot" in launcher_text
+
+    web_unit = (root / "deploy/systemd/termokontur.service").read_text(encoding="utf-8")
+    max_unit = (root / "deploy/systemd/termokontur-max.service").read_text(encoding="utf-8")
+    assert "ExecStart=/opt/termokontur/scripts/termokontur-run-service web" in web_unit
+    assert "ExecStart=/opt/termokontur/scripts/termokontur-run-service bot" in max_unit
+
+    updater = (root / "scripts/termokontur-apply-update").read_text(encoding="utf-8")
+    assert "termokontur-server-linux-" in updater
+    assert "sha256sum -c" in updater
+    assert "--version" in updater

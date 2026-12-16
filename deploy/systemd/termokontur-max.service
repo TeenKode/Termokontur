@@ -11,7 +11,7 @@ WorkingDirectory=/opt/termokontur
 EnvironmentFile=/etc/termokontur/termokontur.env
 Environment=TERMOKONTUR_DB=/var/lib/termokontur/termokontur.sqlite3
 Environment=SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
-ExecStart=/opt/termokontur/bin/termokontur-server --run-bot
+ExecStart=/opt/termokontur/scripts/termokontur-run-service bot
 Restart=on-failure
 RestartSec=10
 NoNewPrivileges=yes

@@ -232,11 +232,18 @@ async def download_release(expected_commit: str | None = None) -> bytes:
     """Fetch a validated release bundle for the panel and, if supplied, its revision."""
     import httpx
 
-    sources = (
-        ("GitHub Release", lambda: _download_http_bundle(RELEASE_URL)),
-        ("GitHub raw tag", lambda: _download_http_bundle(BUNDLE_URL)),
-        ("Git tag", lambda: asyncio.to_thread(_fetch_git_bundle)),
-    )
+    base = os.environ.get("TERMOKONTUR_RELEASE_BASE_URL", "").strip().rstrip("/")
+    if base:
+        sources = (
+            ("Custom release base", lambda: _download_http_bundle(f"{base}/{RELEASE_FILE}")),
+            ("Git tag", lambda: asyncio.to_thread(_fetch_git_bundle)),
+        )
+    else:
+        sources = (
+            ("GitHub Release", lambda: _download_http_bundle(RELEASE_URL)),
+            ("GitHub raw tag", lambda: _download_http_bundle(BUNDLE_URL)),
+            ("Git tag", lambda: asyncio.to_thread(_fetch_git_bundle)),
+        )
     for name, fetch in sources:
         try:
             data = await fetch()

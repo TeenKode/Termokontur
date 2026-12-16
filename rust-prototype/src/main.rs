@@ -233,6 +233,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 .with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; })
                 .await?;
         }
+        [flag] if flag == "--version" || flag == "-V" => {
+            println!("termokontur-server {}", env!("CARGO_PKG_VERSION"));
+        }
         [flag] if flag == "--healthcheck" => {
             std::process::exit(live_server::healthcheck().await);
         }

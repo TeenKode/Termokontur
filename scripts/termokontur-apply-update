@@ -93,6 +93,41 @@ reuse_rust_binary() {
   install -d -o termokontur -g termokontur -m 0755 "$STAGE/bin"
   install -o termokontur -g termokontur -m 0755 "$current" "$STAGE/bin/termokontur-server"
 }
+download_rust_binary() {
+  local version="$1" arch asset sha_asset base_url dl_dir
+  case "$(uname -m)" in
+    x86_64|amd64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) return 1 ;;
+  esac
+  asset="termokontur-server-linux-${arch}"
+  sha_asset="${asset}.sha256"
+  local -a curl_opts=(--fail --silent --show-error --location --max-time 300)
+  if [[ -n "${TERMOKONTUR_RELEASE_BASE_URL:-}" ]]; then
+    base_url="${TERMOKONTUR_RELEASE_BASE_URL%/}"
+  else
+    base_url="https://github.com/TeenKode/Termokontur/releases/download/firmware-v${version}"
+    curl_opts+=(--proto '=https' --tlsv1.2)
+  fi
+  dl_dir="$STAGE/.bin-dl"
+  rm -rf -- "$dl_dir"
+  install -d -o termokontur -g termokontur -m 0700 "$dl_dir"
+  if ! runuser -u termokontur -- curl "${curl_opts[@]}" "$base_url/$asset" -o "$dl_dir/$asset" || \
+     ! runuser -u termokontur -- curl "${curl_opts[@]}" "$base_url/$sha_asset" -o "$dl_dir/$sha_asset" || \
+     ! (cd "$dl_dir" && runuser -u termokontur -- sha256sum -c "$sha_asset" >/dev/null); then
+    rm -rf -- "$dl_dir"
+    return 1
+  fi
+  chown termokontur:termokontur "$dl_dir/$asset"
+  chmod 0755 "$dl_dir/$asset"
+  if ! runuser -u termokontur -- "$dl_dir/$asset" --version >/dev/null 2>&1; then
+    rm -rf -- "$dl_dir"
+    return 1
+  fi
+  install -d -o root -g root -m 0755 "$STAGE/bin"
+  install -o root -g root -m 0755 "$dl_dir/$asset" "$STAGE/bin/termokontur-server"
+  rm -rf -- "$dl_dir"
+}
 restore_db() {
   if [[ -n "$BACKUP_FILE" && -f "$BACKUP_FILE" ]]; then
     runuser -u termokontur -- /usr/bin/python3 - "$BACKUP_FILE" "$DATA/termokontur.sqlite3" <<'PY'
@@ -261,6 +296,19 @@ if [[ -n "$downgrade_reason" ]]; then
   echo "$downgrade_reason" >&2
   exit 1
 fi
+CANDIDATE_VERSION=$(
+  runuser -u termokontur -- /usr/bin/python3 - "$STAGE/termokontur/__init__.py" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+match = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', Path(sys.argv[1]).read_text(encoding="utf-8"), re.MULTILINE)
+if not match:
+    raise SystemExit(1)
+print(match.group(1).strip())
+PY
+)
+[[ "$CANDIDATE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]] || { echo "Invalid candidate version: $CANDIDATE_VERSION" >&2; exit 1; }
 
 record installing "Исходный код получен. Подготавливаем Rust-сервер…" downloading
 if [[ -n "${TERMOKONTUR_PREBUILT_BIN:-}" && -x "$TERMOKONTUR_PREBUILT_BIN" ]]; then
@@ -269,6 +317,8 @@ if [[ -n "${TERMOKONTUR_PREBUILT_BIN:-}" && -x "$TERMOKONTUR_PREBUILT_BIN" ]]; t
   record installing "Предсобранный Rust-бинарник установлен." dependencies
 elif reuse_rust_binary; then
   record installing "Готовый Rust-бинарник проверен и скопирован." dependencies
+elif download_rust_binary "$CANDIDATE_VERSION"; then
+  record installing "Предсобранный Rust-бинарник загружен и проверен." dependencies
 else
   record installing "Собираем Rust-сервер из исходников…" dependencies
   if [[ -d /usr/local/cargo/bin ]]; then
@@ -278,6 +328,11 @@ else
     # shellcheck disable=SC1091
     source "${HOME}/.cargo/env"
   fi
+  if ! command -v cargo >/dev/null 2>&1; then
+    UPDATE_FAILURE_MESSAGE="Не удалось загрузить готовый Rust-бинарник для этой архитектуры, а компилятор cargo не установлен."
+    echo "$UPDATE_FAILURE_MESSAGE" >&2
+    exit 1
+  fi
   RUSTUP_HOME="${RUSTUP_HOME:-/usr/local/rustup}" \
     CARGO_HOME="$DATA/cargo-home" \
     CARGO_TARGET_DIR="$DATA/cargo-target" \
@@ -285,19 +340,23 @@ else
   install -d -m 0755 "$STAGE/bin"
   install -o root -g root -m 0755 "$DATA/cargo-target/release/termokontur-prototype" "$STAGE/bin/termokontur-server"
 fi
-bash -n "$STAGE/scripts/install-debian.sh" "$STAGE/scripts/termokontur-apply-update"
+bash -n "$STAGE/scripts/install-debian.sh" "$STAGE/scripts/termokontur-apply-update" "$STAGE/scripts/termokontur-run-service"
 for unit in "${INSTALL_UNITS[@]}"; do
   [[ -f "$STAGE/deploy/systemd/$unit" ]] || { echo "Missing unit: $unit" >&2; exit 1; }
 done
 chown -R root:root "$STAGE"
 chmod -R a+rX "$STAGE"
 chmod 0755 "$STAGE"
-chmod 0755 "$STAGE/bin/termokontur-server"
+chmod 0755 "$STAGE/bin/termokontur-server" "$STAGE/scripts/termokontur-run-service"
 
 # Before stopping either writer, download the published bundle for the exact
 # candidate commit and validate the image, version and manifest.
 record installing "Загружаем комплект прошивки и сверяем его с ревизией панели…" firmware
-if ! runuser -u termokontur -- env TERMOKONTUR_DB="$DATA/termokontur.sqlite3" \
+fetch_env=(TERMOKONTUR_DB="$DATA/termokontur.sqlite3")
+if [[ -n "${TERMOKONTUR_RELEASE_BASE_URL:-}" ]]; then
+  fetch_env+=(TERMOKONTUR_RELEASE_BASE_URL="$TERMOKONTUR_RELEASE_BASE_URL")
+fi
+if ! runuser -u termokontur -- env "${fetch_env[@]}" \
   "$STAGE/bin/termokontur-server" --fetch-firmware "$REVISION"; then
   UPDATE_FAILURE_MESSAGE="Не удалось загрузить или сохранить проверенный комплект прошивки. Действующая версия сохранена. Подробности в журнале termokontur-update.service."
   exit 1

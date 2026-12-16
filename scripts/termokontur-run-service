@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Bridge launcher: runs the Rust binary when installed, falling back to the
+# legacy Python .venv during a seamless upgrade from pre-Rust releases (e.g. 1.5.54).
+set -euo pipefail
+mode="${1:?Usage: termokontur-run-service <web|bot>}"
+app="${TERMOKONTUR_APP_DIR:-/opt/termokontur}"
+if [[ -x "$app/bin/termokontur-server" ]]; then
+  case "$mode" in
+    web) exec "$app/bin/termokontur-server" --serve-live ;;
+    bot) exec "$app/bin/termokontur-server" --run-bot ;;
+    *) echo "Unknown service mode: $mode" >&2; exit 2 ;;
+  esac
+elif [[ -x "$app/.venv/bin/python" ]]; then
+  case "$mode" in
+    web) exec "$app/.venv/bin/python" -m termokontur.server ;;
+    bot) exec "$app/.venv/bin/python" -m termokontur.bot ;;
+    *) echo "Unknown service mode: $mode" >&2; exit 2 ;;
+  esac
+fi
+echo "Neither Rust binary ($app/bin/termokontur-server) nor Python .venv ($app/.venv/bin/python) found" >&2
+exit 1

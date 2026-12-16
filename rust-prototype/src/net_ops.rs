@@ -369,6 +369,26 @@ fn validate_release_candidate(
     Ok(bundle)
 }
 
+fn firmware_http_urls(version: &str, base_override: Option<&str>) -> Vec<(&'static str, String)> {
+    if let Some(base) = base_override
+        .map(str::trim)
+        .map(|s| s.trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+    {
+        return vec![("Custom release base", format!("{base}/{RELEASE_FILE}"))];
+    }
+    vec![
+        (
+            "GitHub Release",
+            format!("{REPOSITORY}/releases/download/firmware-v{version}/{RELEASE_FILE}"),
+        ),
+        (
+            "GitHub raw tag",
+            format!("https://raw.githubusercontent.com/TeenKode/Termokontur/refs/tags/firmware-bundle-v{version}/{RELEASE_FILE}"),
+        ),
+    ]
+}
+
 async fn download_firmware_release(
     expected_commit: Option<&str>,
 ) -> Result<(Vec<u8>, firmware_kit::FactoryImage), String> {
@@ -378,11 +398,9 @@ async fn download_firmware_release(
         }
     }
     let version = env!("CARGO_PKG_VERSION");
-    let release_url = format!("{REPOSITORY}/releases/download/firmware-v{version}/{RELEASE_FILE}");
     let bundle_tag = format!("firmware-bundle-v{version}");
-    let bundle_url = format!(
-        "https://raw.githubusercontent.com/TeenKode/Termokontur/refs/tags/{bundle_tag}/{RELEASE_FILE}"
-    );
+    let base_override = std::env::var("TERMOKONTUR_RELEASE_BASE_URL").ok();
+    let http_sources = firmware_http_urls(version, base_override.as_deref());
 
     let client = Client::builder()
         .timeout(Duration::from_secs(18))
@@ -402,7 +420,7 @@ async fn download_firmware_release(
         Ok(bytes.to_vec())
     }
 
-    for (_source_name, url) in [("GitHub Release", &release_url), ("GitHub raw tag", &bundle_url)] {
+    for (_source_name, url) in &http_sources {
         if let Ok(raw) = download_url(&client, url).await {
             if let Ok(bundle) = validate_release_candidate(&raw, version, expected_commit) {
                 return Ok((raw, bundle));
@@ -541,5 +559,26 @@ mod tests {
         assert!(serde_json::from_str::<Value>(&slice).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_firmware_http_urls_supports_release_base_override() {
+        let default_urls = firmware_http_urls("1.47.0", None);
+        assert_eq!(default_urls.len(), 2);
+        assert!(default_urls[0]
+            .1
+            .ends_with("/releases/download/firmware-v1.47.0/termokontur-firmware.zip"));
+        assert!(default_urls[1]
+            .1
+            .ends_with("/refs/tags/firmware-bundle-v1.47.0/termokontur-firmware.zip"));
+
+        let custom_urls = firmware_http_urls("1.47.0", Some("http://127.0.0.1:18999/"));
+        assert_eq!(
+            custom_urls,
+            vec![(
+                "Custom release base",
+                "http://127.0.0.1:18999/termokontur-firmware.zip".to_owned()
+            )]
+        );
     }
 }

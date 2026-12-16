@@ -2,7 +2,15 @@
 # Debian 13 userland smoke: exercise native installer and updater using only
 # disposable root filesystem and a mock systemctl (CI has no systemd PID 1).
 set -Eeuo pipefail
-trap 'status=$?; echo "Debian smoke failed at line $LINENO (status=$status)" >&2; if [[ -f /tmp/tk-web.log ]]; then tail -n 100 /tmp/tk-web.log >&2; fi; if [[ -f /var/lib/termokontur/update-status.json ]]; then cat /var/lib/termokontur/update-status.json >&2; fi; exit "$status"' ERR
+trap 'status=$?; echo "Debian smoke failed at line $LINENO (status=$status)" >&2; if [[ -f /tmp/tk-web.log ]]; then tail -n 100 /tmp/tk-web.log >&2; fi; if [[ -f /tmp/tk-release-http.log ]]; then tail -n 40 /tmp/tk-release-http.log >&2; fi; if [[ -f /var/lib/termokontur/update-status.json ]]; then cat /var/lib/termokontur/update-status.json >&2; fi; exit "$status"' ERR
+http_fixture_pid=""
+cleanup_smoke() {
+  if [[ -n "$http_fixture_pid" ]]; then
+    kill "$http_fixture_pid" >/dev/null 2>&1 || true
+    wait "$http_fixture_pid" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup_smoke EXIT
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq git ca-certificates curl python3 python3-venv python3-pip tzdata passwd util-linux >/dev/null
@@ -24,12 +32,11 @@ start_web() {
     echo "intentional CI upgrade failure" >> /tmp/tk-web.log
     return 0
   fi
-  if [[ -x /opt/termokontur/bin/termokontur-server ]]; then
+  if [[ -x /opt/termokontur/scripts/termokontur-run-service ]]; then
     start-stop-daemon --start --background --make-pidfile --output /tmp/tk-web.log \
       --pidfile /run/termokontur-test.pid --chuid termokontur \
       --chdir /opt/termokontur \
-      --exec /opt/termokontur/bin/termokontur-server -- \
-      --serve-live /var/lib/termokontur/termokontur.sqlite3
+      --exec /opt/termokontur/scripts/termokontur-run-service -- web
   else
     start-stop-daemon --start --background --make-pidfile --output /tmp/tk-web.log \
       --pidfile /run/termokontur-test.pid --chuid termokontur \
@@ -134,6 +141,18 @@ release_version="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' /src/termokontur/__i
 release_revision="$(git -C /src rev-parse HEAD)"
 python3 /src/tests/make-firmware-fixture.py "$release_version" "$release_revision" /tmp/tk-firmware.zip
 python3 /src/tests/make-firmware-fixture.py "$release_version" "$(printf '%040d' 9)" /tmp/tk-wrong-firmware.zip
+mkdir -p /tmp/tk-release-http
+cp /tmp/tk-firmware.zip /tmp/tk-release-http/termokontur-firmware.zip
+if [[ -f /prebuilt/termokontur-server-linux-amd64 && -f /prebuilt/termokontur-server-linux-amd64.sha256 ]]; then
+  cp /prebuilt/termokontur-server-linux-amd64 /tmp/tk-release-http/termokontur-server-linux-amd64
+  cp /prebuilt/termokontur-server-linux-amd64.sha256 /tmp/tk-release-http/termokontur-server-linux-amd64.sha256
+fi
+python3 -m http.server 18999 --bind 127.0.0.1 --directory /tmp/tk-release-http >/tmp/tk-release-http.log 2>&1 &
+http_fixture_pid="$!"
+if [[ -x /prebuilt/termokontur-server-linux-amd64 ]]; then
+  export TERMOKONTUR_PREBUILT_BIN=/prebuilt/termokontur-server-linux-amd64
+fi
+export TERMOKONTUR_RELEASE_BASE_URL="http://127.0.0.1:18999"
 
 if [[ -f /legacy/scripts/install-debian.sh ]]; then
   cd /legacy
@@ -180,7 +199,7 @@ for broken in TEST_NO_BUNDLE TEST_WRONG_BUNDLE TEST_DOWNGRADE; do
   runuser -u termokontur -- sh -c 'umask 077; printf "%040d\n" 0 > /var/lib/termokontur/installed-revision'
   runuser -u termokontur -- touch /var/lib/termokontur/update-request
   before_pid="$(cat /run/termokontur-test.pid)"
-  if env "$broken=1" /usr/local/sbin/termokontur-apply-update; then
+  if env "$broken=1" TERMOKONTUR_RELEASE_BASE_URL="http://127.0.0.1:18998" /usr/local/sbin/termokontur-apply-update; then
     echo "Invalid update accepted: $broken" >&2
     exit 1
   fi
@@ -196,16 +215,24 @@ for broken in TEST_NO_BUNDLE TEST_WRONG_BUNDLE TEST_DOWNGRADE; do
 done
 
 echo "Begin native updater smoke assertions"
-# Exercise the stage/swap path with the public release ZIP and Git unavailable.
+# Exercise the bridge -> prebuilt Rust binary download path with Git unavailable.
 runuser -u termokontur -- sh -c 'umask 077; printf "%040d\n" 0 > /var/lib/termokontur/installed-revision'
 runuser -u termokontur -- touch /var/lib/termokontur/update-request
-TEST_HTTP_BUNDLE=1 TEST_NO_BUNDLE=1 /usr/local/sbin/termokontur-apply-update
+env -u TERMOKONTUR_PREBUILT_BIN TEST_NO_BUNDLE=1 TERMOKONTUR_RELEASE_BASE_URL="http://127.0.0.1:18999" /usr/local/sbin/termokontur-apply-update
 echo "Updater returned; validating post-update state"
 cat /var/lib/termokontur/update-status.json
 grep -q '"state": "success"' /var/lib/termokontur/update-status.json
 grep -q '"phase": "firmware"' /var/lib/termokontur/update-status.json
 cmp /tmp/tk-firmware.zip "/var/lib/termokontur/firmware/$release_version.zip"
-grep -Eq 'Готовый Rust-бинарник проверен и скопирован|Предсобранный Rust-бинарник установлен' /var/lib/termokontur/update-status.json
+grep -q 'Предсобранный Rust-бинарник загружен и проверен' /var/lib/termokontur/update-status.json
+test -x /opt/termokontur/bin/termokontur-server
+test -x /opt/termokontur/scripts/termokontur-run-service
+# Exercise reuse_rust_binary on subsequent updates without rebuilding or re-downloading.
+runuser -u termokontur -- sh -c 'umask 077; printf "%040d\n" 0 > /var/lib/termokontur/installed-revision'
+runuser -u termokontur -- touch /var/lib/termokontur/update-request
+env -u TERMOKONTUR_PREBUILT_BIN TEST_NO_BUNDLE=1 TERMOKONTUR_RELEASE_BASE_URL="http://127.0.0.1:18999" /usr/local/sbin/termokontur-apply-update
+grep -q '"state": "success"' /var/lib/termokontur/update-status.json
+grep -q 'Готовый Rust-бинарник проверен и скопирован' /var/lib/termokontur/update-status.json
 echo "Checking previous application backup"
 test -d /opt/termokontur-previous
 test -d /var/lib/termokontur/backups
@@ -217,7 +244,7 @@ curl --silent --show-error --fail -b /tmp/termokontur-ci-cookies \
   http://127.0.0.1:8092/api/rooms | grep -q 'CI Test'
 
 if [[ -f /legacy/updater-1.5.52 ]]; then
-  echo "Testing the installed 1.5.52 updater with a busy MAX worker"
+  echo "Testing 1.5.52 updater -> bridge release -> prebuilt Rust transition with a busy MAX worker"
   install -o root -g root -m 0755 /legacy/updater-1.5.52 /usr/local/sbin/termokontur-apply-update
   runuser -u termokontur -- env TERMOKONTUR_DB=/var/lib/termokontur/termokontur.sqlite3 \
     /usr/bin/python3 - <<'PY' &
@@ -246,24 +273,34 @@ PY
   fi
   runuser -u termokontur -- sh -c 'umask 077; printf "%040d\n" 0 > /var/lib/termokontur/installed-revision'
   runuser -u termokontur -- touch /var/lib/termokontur/update-request
-  TEST_HTTP_BUNDLE=1 TEST_NO_BUNDLE=1 /usr/local/sbin/termokontur-apply-update
+  TEST_NO_BUNDLE=1 TERMOKONTUR_RELEASE_BASE_URL="http://127.0.0.1:18999" /usr/local/sbin/termokontur-apply-update
   wait "$max_worker" || true
   grep -q '"state": "success"' /var/lib/termokontur/update-status.json
   test ! -e /tmp/tk-active-max.pid
   test ! -e /var/lib/termokontur/termokontur.sqlite3.update-paused
   cmp /src/scripts/termokontur-apply-update /usr/local/sbin/termokontur-apply-update
+  # Step 2: bridge installation (no bin/termokontur-server yet) transitions via new updater to Rust binary.
+  test ! -e /opt/termokontur/bin/termokontur-server
+  runuser -u termokontur -- sh -c 'umask 077; printf "%040d\n" 0 > /var/lib/termokontur/installed-revision'
+  runuser -u termokontur -- touch /var/lib/termokontur/update-request
+  env -u TERMOKONTUR_PREBUILT_BIN TEST_NO_BUNDLE=1 TERMOKONTUR_RELEASE_BASE_URL="http://127.0.0.1:18999" /usr/local/sbin/termokontur-apply-update
+  grep -q '"state": "success"' /var/lib/termokontur/update-status.json
+  grep -q 'Предсобранный Rust-бинарник загружен и проверен' /var/lib/termokontur/update-status.json
+  test -x /opt/termokontur/bin/termokontur-server
+  curl --silent --show-error --fail -b /tmp/termokontur-ci-cookies \
+    http://127.0.0.1:8092/api/rooms | grep -q 'CI Test'
 fi
 
 # Inject a startup failure into the staged application; rollback must bring
 # back the previous working files and SQLite data.
 runuser -u termokontur -- sh -c 'umask 077; printf "%040d\n" 0 > /var/lib/termokontur/installed-revision'
 runuser -u termokontur -- touch /var/lib/termokontur/update-request
-if TEST_BREAK_UPGRADE=1 /usr/local/sbin/termokontur-apply-update; then
+if TEST_BREAK_UPGRADE=1 TERMOKONTUR_RELEASE_BASE_URL="http://127.0.0.1:18999" /usr/local/sbin/termokontur-apply-update; then
   echo "Broken upgrade unexpectedly succeeded" >&2
   exit 1
 fi
 grep -q '"state": "failed"' /var/lib/termokontur/update-status.json
-grep -Eq 'Собираем Rust-сервер из исходников|Предсобранный Rust-бинарник установлен' /var/lib/termokontur/update-status.json
+grep -Eq 'Собираем Rust-сервер из исходников|Предсобранный Rust-бинарник установлен|Предсобранный Rust-бинарник загружен и проверен' /var/lib/termokontur/update-status.json
 echo "Checking rollback health after process startup"
 recovered=0
 for i in $(seq 1 25); do

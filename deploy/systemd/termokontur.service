@@ -12,7 +12,7 @@ Environment=TERMOKONTUR_DB=/var/lib/termokontur/termokontur.sqlite3
 Environment=TERMOKONTUR_FETCH_FIRMWARE=1
 Environment=TERMOKONTUR_STATIC_DIR=/opt/termokontur/termokontur/static
 Environment=SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
-ExecStart=/opt/termokontur/bin/termokontur-server --serve-live
+ExecStart=/opt/termokontur/scripts/termokontur-run-service web
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes
