@@ -1633,7 +1633,7 @@ dependencies = [
 
 [[package]]
 name = "termokontur-prototype"
-version = "1.47.1"
+version = "1.47.2"
 dependencies = [
  "axum",
  "genpdf",
@@ -1646,6 +1646,7 @@ dependencies = [
  "rusqlite",
  "rust_xlsxwriter",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-openssl",
  "tokio-stream",

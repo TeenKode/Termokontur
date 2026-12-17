@@ -99,6 +99,12 @@ if [[ "${1:-}" == "clone" ]]; then
     fi
   done
   cp -r /src/. "$destination/"
+  if [[ "${TEST_BROKEN_UPDATER:-0}" == "1" ]]; then
+    printf '\nif true; then\n' >> "$destination/scripts/termokontur-apply-update"
+  fi
+  if [[ "${TEST_BROKEN_BRIDGE:-0}" == "1" ]]; then
+    printf '\nif true; then\n' >> "$destination/scripts/termokontur-run-service"
+  fi
   if [[ "${TEST_DOWNGRADE:-0}" == "1" ]]; then
     printf '__version__ = "0.0.1"\n' > "$destination/termokontur/__init__.py"
   fi
@@ -195,7 +201,7 @@ fi
 
 # The updater must keep the live installation when the candidate is older
 # or the firmware is missing or points to another source revision.
-for broken in TEST_NO_BUNDLE TEST_WRONG_BUNDLE TEST_DOWNGRADE; do
+for broken in TEST_NO_BUNDLE TEST_WRONG_BUNDLE TEST_DOWNGRADE TEST_BROKEN_UPDATER TEST_BROKEN_BRIDGE; do
   runuser -u termokontur -- sh -c 'umask 077; printf "%040d\n" 0 > /var/lib/termokontur/installed-revision'
   runuser -u termokontur -- touch /var/lib/termokontur/update-request
   before_pid="$(cat /run/termokontur-test.pid)"
@@ -206,6 +212,9 @@ for broken in TEST_NO_BUNDLE TEST_WRONG_BUNDLE TEST_DOWNGRADE; do
   grep -q '"state": "failed"' /var/lib/termokontur/update-status.json
   if [[ "$broken" == "TEST_DOWNGRADE" ]]; then
     grep -q 'Понижение версии заблокировано' /var/lib/termokontur/update-status.json
+  elif [[ "$broken" == TEST_BROKEN_* ]]; then
+    cmp /src/scripts/termokontur-apply-update /usr/local/sbin/termokontur-apply-update
+    cmp /src/scripts/termokontur-run-service /opt/termokontur/scripts/termokontur-run-service
   else
     grep -q 'Не удалось загрузить или сохранить проверенный комплект прошивки' /var/lib/termokontur/update-status.json
   fi

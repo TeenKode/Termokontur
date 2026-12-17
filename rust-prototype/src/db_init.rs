@@ -205,6 +205,10 @@ pub fn initialize(path: &Path) -> Result<(), Box<dyn Error>> {
     conn.busy_timeout(Duration::from_secs(15))?;
     conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
 
+    migrate(&mut conn)
+}
+
+pub(crate) fn migrate(conn: &mut Connection) -> Result<(), Box<dyn Error>> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if !(0..=SCHEMA_VERSION).contains(&version) {
         return Err(format!("Unsupported schema version: {}", version).into());
@@ -213,10 +217,8 @@ pub fn initialize(path: &Path) -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs()
-        .to_string();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    let stamp = crate::offline_http::updates_http::unix_to_iso(now.as_secs() as i64);
 
     let tx = conn.transaction()?;
     let current: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -329,6 +331,25 @@ pub fn bootstrap_settings(conn: &Connection) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_room_history_uses_iso_dates_and_survives_restart() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.execute_batch("INSERT INTO rooms(id,building,name,active,created_at)
+            VALUES(1,'A','101',0,'2025-01-01T00:00:00+00:00');
+            INSERT INTO max_bindings VALUES('person',1)").unwrap();
+        migrate(&mut conn).unwrap();
+        migrate(&mut conn).unwrap();
+        let dates: (String,String,String) = conn.query_row(
+            "SELECT changed_at,starts_at,value FROM room_activity,max_binding_periods,app_state
+             WHERE key='binding_history_since'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+        ).unwrap();
+        assert!(dates.0.contains('T') && dates.0.ends_with("+00:00"));
+        assert_eq!(dates.0, dates.1);
+        assert_eq!(dates.0, dates.2);
+        assert_eq!(conn.query_row("SELECT count(*) FROM max_binding_periods", [], |r| r.get::<_,i64>(0)).unwrap(), 1);
+    }
 
     #[test]
     fn test_fresh_db_init_and_bootstrap() {

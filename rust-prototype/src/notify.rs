@@ -6,7 +6,7 @@ use std::collections::HashSet;
 fn failure(status: StatusCode, detail: &str) -> Response {
     (status, Json(json!({"detail":detail}))).into_response()
 }
-fn sha256(text: &str) -> String {
+pub(super) fn sha256(text: &str) -> String {
     use std::fmt::Write;
     let digest = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
     let mut out = String::with_capacity(64);
@@ -162,7 +162,7 @@ pub(super) fn send(conn: &Connection, input: &Value, now: i64) -> Result<Respons
     Ok(Json(json!({"id":request_id,"queued":ids.len(),"already_queued":false})).into_response())
 }
 
-pub(super) fn queue_notice(
+pub(crate) fn queue_notice(
     conn: &Connection,
     event: &str,
     user: &str,

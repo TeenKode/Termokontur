@@ -222,12 +222,15 @@ fn _owned_version(db_path: &Path, file: &str) -> Option<PathBuf> {
     None
 }
 
-fn _remove_owned(db_path: &Path, cert: &str, key: &str) {
-    if let Some(folder) = _owned_version(db_path, cert) {
-        let _ = fs::remove_dir_all(&folder);
-    }
-    if let Some(folder) = _owned_version(db_path, key) {
-        let _ = fs::remove_dir_all(&folder);
+type Pair = (String, String, String);
+
+pub(crate) fn cleanup_replaced(db_path: &Path, old: &Pair, current: &Pair, active: Option<&Pair>) {
+    for file in [&old.0, &old.1] {
+        let Some(folder) = _owned_version(db_path, file) else { continue };
+        if std::iter::once(current).chain(active).any(|pair| {
+            [&pair.0, &pair.1].iter().any(|file| _owned_version(db_path,file).as_ref() == Some(&folder))
+        }) { continue; }
+        let _ = fs::remove_dir_all(folder);
     }
 }
 
@@ -449,13 +452,14 @@ pub(super) fn upload_certificate(
             [&effective_password],
         )?;
 
-        _remove_owned(db_path, &old_cert, &old_key);
-
         status(conn, db_path, tls_runtime)
     })();
 
     if stage.exists() {
         let _ = fs::remove_dir_all(&stage);
+    }
+    if res.is_err() && target.exists() {
+        let _ = fs::remove_dir_all(&target);
     }
     res
 }
@@ -465,11 +469,9 @@ pub(super) fn delete_certificate(
     db_path: &Path,
     tls_runtime: Option<&super::TlsRuntime>,
 ) -> Result<Response, Box<dyn Error + Send + Sync>> {
-    let (old_cert, old_key, _) = current_pair(conn);
     for name in KEYS {
         conn.execute("DELETE FROM settings WHERE key = ?", [name])?;
     }
-    _remove_owned(db_path, &old_cert, &old_key);
     status(conn, db_path, tls_runtime)
 }
 
@@ -565,77 +567,107 @@ fn _ca_certificates(raw: &[u8]) -> Result<Vec<X509>, Box<dyn Error + Send + Sync
     Ok(unique.into_values().collect())
 }
 
-fn sensor_ca_state_dict(conn: &Connection) -> serde_json::Value {
+fn normalized_pem<'a>(certs: impl IntoIterator<Item = &'a X509>) -> Result<String, Box<dyn Error + Send + Sync>> {
+    let mut pem = Vec::new();
+    for cert in certs {
+        pem.extend_from_slice(&cert.to_pem()?);
+        if pem.len() > SENSOR_CA_LIMIT {
+            return Err("Цепочка PEM превышает 8000 байт — предел памяти датчика.".into());
+        }
+    }
+    Ok(String::from_utf8(pem)?)
+}
+
+fn sensor_cas(saved: &str, path: &str) -> Result<Vec<X509>, Box<dyn Error + Send + Sync>> {
+    if !saved.is_empty() {
+        _ca_certificates(saved.as_bytes())
+    } else if !path.is_empty() {
+        let raw = fs::read(path).map_err(|_| "Не удалось прочитать сертификат УЦ.")?;
+        _ca_certificates(&raw)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+// Compare with the listener's active chain, never a staged replacement.
+fn chain_matches(certs: &[X509], runtime: Option<&super::TlsRuntime>)
+    -> Result<Option<bool>, Box<dyn Error + Send + Sync>>
+{
+    use openssl::x509::{store::X509StoreBuilder, verify::X509VerifyFlags, X509StoreContext};
+    let Some(path) = runtime.map(|r| r.running_pair.0.as_str()).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let raw = fs::read(path)?;
+    let chain = X509::stack_from_pem(&_pem_cert(&raw)?)?;
+    let mut chain = chain.into_iter();
+    let leaf = chain.next().ok_or("Пустая цепочка сервера")?;
+    let mut untrusted = openssl::stack::Stack::new()?;
+    for cert in chain { untrusted.push(cert)?; }
+    let mut store = X509StoreBuilder::new()?;
+    store.set_flags(X509VerifyFlags::PARTIAL_CHAIN)?;
+    for cert in certs { store.add_cert(cert.clone())?; }
+    let valid = X509StoreContext::new()?.init(
+        &store.build(), &leaf, &untrusted, |ctx| ctx.verify_cert()
+    )?;
+    Ok(Some(valid))
+}
+
+pub(super) fn sensor_certificate(conn: &Connection, runtime: Option<&super::TlsRuntime>)
+    -> Result<String, Box<dyn Error + Send + Sync>>
+{
+    let certs = sensor_cas(&_panel_sensor_ca(conn), &std::env::var("TERMOKONTUR_SENSOR_CA_FILE").unwrap_or_default())?;
+    if !certs.is_empty() && chain_matches(&certs, runtime)? == Some(false) {
+        return Err("УЦ не соответствует активному сертификату сервера".into());
+    }
+    normalized_pem(&certs)
+}
+
+fn sensor_ca_state_dict(conn: &Connection, runtime: Option<&super::TlsRuntime>) -> serde_json::Value {
     let saved = _panel_sensor_ca(conn);
     let path = std::env::var("TERMOKONTUR_SENSOR_CA_FILE").unwrap_or_default();
-    let source = if !saved.is_empty() {
-        "upload"
-    } else if !path.is_empty() {
-        "environment"
-    } else {
-        "automatic"
-    };
-
+    let source = if !saved.is_empty() { "upload" } else if !path.is_empty() { "environment" } else { "automatic" };
     let mut result = json!({
-        "source": source,
-        "configured": source != "automatic",
-        "certificates": [],
-        "chain_matches": null,
-        "error": "",
-        "server_hosts": [],
+        "source": source, "configured": source != "automatic", "certificates": [],
+        "chain_matches": null, "error": "", "server_hosts": [],
     });
-
-    if source == "automatic" {
-        return result;
+    if let Some(info) = runtime.and_then(|r| details(&r.running_pair.0)) {
+        result["server_hosts"] = info["hosts"].clone();
     }
-
-    let raw = if !saved.is_empty() {
-        saved.into_bytes()
-    } else {
-        match fs::read(&path) {
-            Ok(b) => b,
-            Err(_) => {
-                let obj = result.as_object_mut().unwrap();
-                obj.insert("error".to_string(), json!("Не удалось прочитать сертификат УЦ."));
-                return result;
-            }
+    if source == "automatic" { return result; }
+    let inspect = || -> Result<(Vec<serde_json::Value>, Option<bool>), Box<dyn Error + Send + Sync>> {
+        let certs = sensor_cas(&saved, &path)?;
+        normalized_pem(&certs)?;
+        let mut list = Vec::new();
+        let epoch = openssl::asn1::Asn1Time::from_unix(0)?;
+        for cert in &certs {
+            let diff = epoch.diff(cert.not_after())?;
+            let expires = i64::from(diff.days) * 86400 + i64::from(diff.secs);
+            list.push(json!({
+                "subject": _x509_name_str(cert.subject_name()),
+                "issuer": _x509_name_str(cert.issuer_name()),
+                "expires_at": super::updates_http::unix_to_iso(expires),
+                "sha256": hex_encode(cert.digest(MessageDigest::sha256())?.as_ref()),
+            }));
         }
+        Ok((list, chain_matches(&certs, runtime)?))
     };
-
-    match _ca_certificates(&raw) {
-        Ok(certs) => {
-            let mut cert_list = Vec::new();
-            for cert in certs {
-                let sha256 = cert
-                    .digest(MessageDigest::sha256())
-                    .map(|d| hex_encode(d.as_ref()))
-                    .unwrap_or_default();
-                cert_list.push(json!({
-                    "subject": _x509_name_str(cert.subject_name()),
-                    "issuer": _x509_name_str(cert.issuer_name()),
-                    "expires_at": "", // can be populated if needed
-                    "sha256": sha256,
-                }));
-            }
-            let obj = result.as_object_mut().unwrap();
-            obj.insert("certificates".to_string(), json!(cert_list));
+    match inspect() {
+        Ok((certs, matches)) => {
+            result["certificates"] = json!(certs);
+            result["chain_matches"] = json!(matches);
         }
-        Err(e) => {
-            let obj = result.as_object_mut().unwrap();
-            obj.insert("error".to_string(), json!(e.to_string()));
-        }
+        Err(e) => result["error"] = json!(e.to_string()),
     }
-
     result
 }
 
-pub(super) fn sensor_ca_get(conn: &Connection, _db_path: &Path) -> Result<Response, Box<dyn Error + Send + Sync>> {
-    Ok(Json(sensor_ca_state_dict(conn)).into_response())
+pub(super) fn sensor_ca_get(conn: &Connection, runtime: Option<&super::TlsRuntime>) -> Result<Response, Box<dyn Error + Send + Sync>> {
+    Ok(Json(sensor_ca_state_dict(conn, runtime)).into_response())
 }
 
 pub(super) fn sensor_ca_upload(
     conn: &Connection,
-    _db_path: &Path,
+    runtime: Option<&super::TlsRuntime>,
     files: &[Vec<u8>],
 ) -> Result<Response, Box<dyn Error + Send + Sync>> {
     if files.is_empty() || files.len() > 8 {
@@ -655,27 +687,18 @@ pub(super) fn sensor_ca_upload(
         }
     }
 
-    let mut pem_bytes = Vec::new();
-    for cert in all_certs.values() {
-        pem_bytes.extend_from_slice(&cert.to_pem()?);
-    }
-
-    if pem_bytes.len() > SENSOR_CA_LIMIT {
-        return Err("Цепочка PEM превышает 8000 байт — предел памяти датчика.".into());
-    }
-
-    let pem_str = String::from_utf8(pem_bytes)?;
+    let pem_str = normalized_pem(all_certs.values())?;
     conn.execute(
         "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         [SENSOR_CA_KEY, &pem_str],
     )?;
 
-    sensor_ca_get(conn, _db_path)
+    sensor_ca_get(conn, runtime)
 }
 
-pub(super) fn sensor_ca_delete(conn: &Connection, db_path: &Path) -> Result<Response, Box<dyn Error + Send + Sync>> {
+pub(super) fn sensor_ca_delete(conn: &Connection, runtime: Option<&super::TlsRuntime>) -> Result<Response, Box<dyn Error + Send + Sync>> {
     conn.execute("DELETE FROM settings WHERE key = ?", [SENSOR_CA_KEY])?;
-    sensor_ca_get(conn, db_path)
+    sensor_ca_get(conn, runtime)
 }
 
 #[cfg(test)]
@@ -712,6 +735,12 @@ mod tests {
         let not_after = Asn1Time::days_from_now(30).unwrap();
         builder.set_not_before(&not_before).unwrap();
         builder.set_not_after(&not_after).unwrap();
+        builder.append_extension(openssl::x509::extension::BasicConstraints::new()
+            .critical().ca().build().unwrap()).unwrap();
+        let san = openssl::x509::extension::SubjectAlternativeName::new()
+            .dns("termokontur.local").ip("127.0.0.1")
+            .build(&builder.x509v3_context(None, None)).unwrap();
+        builder.append_extension(san).unwrap();
         builder.sign(&pkey, MessageDigest::sha256()).unwrap();
 
         let cert_pem = builder.build().to_pem().unwrap();
@@ -722,6 +751,50 @@ mod tests {
                 .unwrap()
         };
         (cert_pem, key_pem)
+    }
+
+    #[tokio::test]
+    async fn sensor_bootstrap_normalizes_public_ca_and_uses_only_the_active_pair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("fixture.sqlite3");
+        let mut conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE settings (key TEXT PRIMARY KEY,value TEXT NOT NULL)").unwrap();
+        let (ca, key) = generate_cert_and_encrypted_key("");
+        let der = X509::from_pem(&ca).unwrap().to_der().unwrap();
+        let der_path = tmp.path().join("ca.der");
+        fs::write(&der_path, der).unwrap();
+        assert!(sensor_cas("", "").unwrap().is_empty());
+        let from_file = sensor_cas("", der_path.to_str().unwrap()).unwrap();
+        assert_eq!(normalized_pem(&from_file).unwrap().as_bytes(), ca);
+        let uploaded = upload_certificate(&conn,&path,Some(&ca),Some(&key),"",None).unwrap();
+        assert_eq!(uploaded.status(), StatusCode::OK);
+        let active = current_pair(&conn);
+        let (restart_tx, _) = tokio::sync::watch::channel(false);
+        let runtime = super::super::TlsRuntime { running_pair: active.clone(), restart_tx };
+        let rt = Some(&runtime);
+        let response = sensor_ca_upload(&conn, rt, &[ca.clone(),ca.clone()]).unwrap();
+        let state: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(state["certificates"].as_array().unwrap().len(), 1);
+        assert_eq!(state["chain_matches"], true);
+        assert_eq!(state["server_hosts"], json!(["termokontur.local","127.0.0.1"]));
+        assert!(state["certificates"][0]["expires_at"].as_str().unwrap().contains('T'));
+        let response = super::super::sensor_bootstrap::bootstrap(&conn,rt).unwrap();
+        let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 10000).await.unwrap()).unwrap();
+        assert_eq!(body["ca"].as_str().unwrap().as_bytes(), ca);
+        let tx = conn.transaction().unwrap();
+        let _ = delete_certificate(&tx,&path,rt).unwrap();
+        tx.rollback().unwrap();
+        assert_eq!(current_pair(&conn),active);
+        assert!(Path::new(&active.0).is_file() && Path::new(&active.1).is_file());
+        let (different, _) = generate_cert_and_encrypted_key("");
+        let _ = sensor_ca_upload(&conn,rt,&[different]).unwrap();
+        assert_eq!(sensor_ca_state_dict(&conn,rt)["chain_matches"],false);
+        assert_eq!(super::super::sensor_bootstrap::bootstrap(&conn,rt).unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+        let _ = delete_certificate(&conn,&path,rt).unwrap();
+        cleanup_replaced(&path,&active,&current_pair(&conn),Some(&active));
+        assert!(Path::new(&active.0).is_file());
+        cleanup_replaced(&path,&active,&current_pair(&conn),None);
+        assert!(!Path::new(&active.0).exists());
     }
 
     #[test]

@@ -73,13 +73,29 @@ pub(crate) fn local_day(zone: &str, timestamp: i64) -> TimeResult<String> {
     })
 }
 
-pub(crate) fn local_date_hhmm_weekday(zone: &str, timestamp: i64) -> TimeResult<(String, String, i64)> {
+pub(crate) fn local_date_hhmm_weekday(
+    zone: &str,
+    timestamp: i64,
+) -> TimeResult<(String, String, i64)> {
     with_zone(zone, |tz| {
         let dt = DateTime::from_timespec(timestamp, 0, tz.as_ref())?;
         let date = format!("{:04}-{:02}-{:02}", dt.year(), dt.month(), dt.month_day());
         let hhmm = format!("{:02}:{:02}", dt.hour(), dt.minute());
         let weekday = (i64::from(dt.week_day()) + 6) % 7;
         Ok((date, hhmm, weekday))
+    })
+}
+
+/// Like datetime.combine(..., tzinfo=zone, fold=0): use the first occurrence
+/// in autumn and the pre-transition offset for a nonexistent spring time.
+pub(super) fn local_alarm(zone: &str, now: i64, hour: u8, minute: u8) -> TimeResult<i64> {
+    with_zone(zone, |tz| {
+        let local = DateTime::from_timespec(now, 0, tz.as_ref())?;
+        let (y, m, d) = (local.year(), local.month(), local.month_day());
+        let first = DateTime::find(y, m, d, hour, minute, 0, 0, tz.as_ref())?
+            .earliest()
+            .ok_or("No local alarm time")?;
+        Ok(DateTime::new(y, m, d, hour, minute, 0, 0, *first.local_time_type())?.unix_time())
     })
 }
 

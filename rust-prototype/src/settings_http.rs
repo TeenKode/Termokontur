@@ -30,7 +30,7 @@ fn is_env_default_key(key: &str) -> bool {
     ENV_DEFAULTS.iter().any(|(name, _, _)| *name == key)
 }
 
-fn resolve_setting(stored: &HashMap<String, String>, key: &str) -> String {
+pub(super) fn resolve_setting(stored: &HashMap<String, String>, key: &str) -> String {
     if let Some(value) = stored.get(key) {
         return value.clone();
     }

@@ -30,14 +30,6 @@ fn set_setting(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()
     Ok(())
 }
 
-fn increment_generation(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute(
-        "INSERT INTO settings(key, value) VALUES('max_generation', '1') ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
-        [],
-    )?;
-    Ok(())
-}
-
 fn get_state(conn: &Connection, key: &str) -> Option<String> {
     conn.query_row(
         "SELECT value FROM app_state WHERE key = ?",
@@ -54,6 +46,7 @@ pub(super) async fn diagnostics(state: Snapshot) -> Result<Response, Box<dyn Err
     let (
         token,
         mode,
+        configured_url,
         poll_last_success_at,
         poll_last_error,
         heartbeat,
@@ -129,6 +122,7 @@ pub(super) async fn diagnostics(state: Snapshot) -> Result<Response, Box<dyn Err
         Ok((
             token,
             mode,
+            get_setting(&conn,"max_webhook_url").unwrap_or_default(),
             poll_last_success_at,
             poll_last_error,
             heartbeat,
@@ -164,9 +158,9 @@ pub(super) async fn diagnostics(state: Snapshot) -> Result<Response, Box<dyn Err
     let mut api_check_error = false;
     let mut bot_username: Option<String> = None;
     let mut subscription_count: Option<usize> = None;
-    let webhook_registered: Option<bool> = None;
-    let webhook_check_error = false;
-    let polling_blocked_by_webhook = false;
+    let mut webhook_registered: Option<bool> = None;
+    let mut webhook_check_error = false;
+    let mut polling_blocked_by_webhook = false;
 
     if !token.is_empty() {
         let client = reqwest::Client::builder()
@@ -203,6 +197,7 @@ pub(super) async fn diagnostics(state: Snapshot) -> Result<Response, Box<dyn Err
             }
         }
         if token_valid == Some(true) {
+            webhook_check_error = true;
             if let Ok(resp) = client
                 .get("https://platform-api2.max.ru/subscriptions")
                 .header("Authorization", &token)
@@ -213,6 +208,10 @@ pub(super) async fn diagnostics(state: Snapshot) -> Result<Response, Box<dyn Err
                     if let Ok(body) = resp.json::<Value>().await {
                         if let Some(subs) = body.get("subscriptions").and_then(Value::as_array) {
                             subscription_count = Some(subs.len());
+                            webhook_check_error = false;
+                            polling_blocked_by_webhook = mode == "polling" && !subs.is_empty();
+                            webhook_registered = Some(!configured_url.is_empty() && subs.iter()
+                                .any(|sub| sub["url"].as_str()==Some(&configured_url)));
                         }
                     }
                 }
@@ -352,149 +351,196 @@ pub(super) async fn refresh_user(state: Snapshot, user_id: String) -> Result<Res
     Ok(no_store(updated))
 }
 
-/// 3. PUT /api/settings/max-token
-pub(super) async fn set_max_token(state: Snapshot, input: Value) -> Result<Response, Box<dyn Error + Send + Sync>> {
-    let token = match input["token"].as_str() {
-        Some(t) => t.trim(),
-        None => return Ok(error(StatusCode::UNPROCESSABLE_ENTITY, "Missing token")),
-    };
+const MAX_API: &str = "https://platform-api2.max.ru";
+type MaxResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
-    if token.len() < 20 || token.starts_with("REPLACE_WITH_") {
-        return Ok(error(StatusCode::UNPROCESSABLE_ENTITY, "Invalid token format"));
-    }
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()?;
-
-    let resp = match client
-        .get("https://platform-api2.max.ru/me")
-        .header("Authorization", format!("Bearer {token}"))
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(_) => return Ok(error(StatusCode::SERVICE_UNAVAILABLE, "Failed to reach MAX API")),
-    };
-
-    if resp.status() == StatusCode::UNAUTHORIZED || resp.status() == StatusCode::FORBIDDEN {
-        return Ok(error(StatusCode::UNPROCESSABLE_ENTITY, "Invalid MAX token"));
-    }
-    if !resp.status().is_success() {
-        return Ok(error(StatusCode::BAD_GATEWAY, "MAX API error"));
-    }
-
-    let me_data: Value = match resp.json().await {
-        Ok(v) => v,
-        Err(_) => return Ok(error(StatusCode::BAD_GATEWAY, "Invalid JSON from MAX API")),
-    };
-
-    let bot_id = me_data["id"]
-        .as_str()
-        .or_else(|| me_data["bot_id"].as_str())
-        .or_else(|| me_data["user_id"].as_str())
-        .unwrap_or("unknown")
-        .to_owned();
-    let token_owned = token.to_owned();
-    let bot_id_db = bot_id.clone();
-    let db_path = state.path.clone();
-
-    tokio::task::spawn_blocking(move || -> Result<(), Box<dyn Error + Send + Sync>> {
-        let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        conn.busy_timeout(Duration::from_secs(15))?;
-        set_setting(&conn, "max_token", &token_owned)?;
-        set_setting(&conn, "max_bot_id", &bot_id_db)?;
-        increment_generation(&conn)?;
-        Ok(())
-    })
-    .await??;
-
-    Ok(no_store(json!({"ok": true, "bot_id": bot_id})))
+#[derive(PartialEq)]
+struct MaxConfig {
+    token: String,
+    mode: String,
+    url: String,
+    generation: String,
+    bot: String,
 }
 
-/// 4. POST /api/settings/max-webhook
-pub(super) async fn set_max_webhook(state: Snapshot, input: Value) -> Result<Response, Box<dyn Error + Send + Sync>> {
-    let url = match input["url"].as_str() {
-        Some(u) => u.trim(),
-        None => return Ok(error(StatusCode::UNPROCESSABLE_ENTITY, "Missing URL")),
-    };
-    let secret = match input["secret"].as_str() {
-        Some(s) => s.trim(),
-        None => return Ok(error(StatusCode::UNPROCESSABLE_ENTITY, "Missing secret")),
-    };
-
-    if !url.starts_with("https://") || secret.is_empty() {
-        return Ok(error(StatusCode::UNPROCESSABLE_ENTITY, "Invalid URL or secret"));
+impl MaxConfig {
+    fn read(conn: &Connection) -> Self {
+        Self {
+            token: get_setting(conn,"max_token").unwrap_or_default(),
+            mode: get_setting(conn,"max_mode").unwrap_or_else(|| "polling".to_owned()),
+            url: get_setting(conn,"max_webhook_url").unwrap_or_default(),
+            generation: get_state(conn,"max_generation").unwrap_or_default(),
+            bot: get_state(conn,"max_bot_id").unwrap_or_default(),
+        }
     }
 
-    let db_path = state.path.clone();
-    let token_opt = tokio::task::spawn_blocking(move || -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
-        let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        conn.busy_timeout(Duration::from_secs(15))?;
-        Ok(get_setting(&conn, "max_token").filter(|t| !t.is_empty()))
-    })
-    .await??;
-
-    let Some(max_token) = token_opt else {
-        return Ok(error(StatusCode::CONFLICT, "MAX token not configured"));
-    };
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()?;
-
-    let sub_payload = json!({
-        "url": url,
-        "secret": secret,
-    });
-
-    let resp = match client
-        .post("https://platform-api2.max.ru/subscriptions")
-        .header("Authorization", format!("Bearer {max_token}"))
-        .json(&sub_payload)
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(_) => return Ok(error(StatusCode::SERVICE_UNAVAILABLE, "Failed to reach MAX API")),
-    };
-
-    if !resp.status().is_success() {
-        return Ok(error(StatusCode::BAD_GATEWAY, "Failed to register webhook subscription"));
+    async fn load(path: PathBuf) -> MaxResult<Self> {
+        tokio::task::spawn_blocking(move || -> MaxResult<Self> {
+            let conn = Connection::open_with_flags(path,OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            conn.busy_timeout(Duration::from_secs(15))?;
+            conn.execute_batch("BEGIN")?;
+            Ok(Self::read(&conn))
+        }).await?
     }
 
-    let url_owned = url.to_owned();
-    let url_db = url_owned.clone();
-    let secret_owned = secret.to_owned();
-    let db_path = state.path.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), Box<dyn Error + Send + Sync>> {
-        let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        conn.busy_timeout(Duration::from_secs(15))?;
-        set_setting(&conn, "max_mode", "webhook")?;
-        set_setting(&conn, "max_webhook_url", &url_db)?;
-        set_setting(&conn, "max_webhook_secret", &secret_owned)?;
-        increment_generation(&conn)?;
-        Ok(())
-    })
-    .await??;
-
-    Ok(no_store(json!({"ok": true, "mode": "webhook", "url": url_owned})))
+    async fn save(self, path: PathBuf, apply: impl FnOnce(&Connection) -> MaxResult<Value> + Send + 'static) -> MaxResult<Response> {
+        tokio::task::spawn_blocking(move || {
+            let mut conn = Connection::open_with_flags(path,OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            conn.busy_timeout(Duration::from_secs(15))?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if Self::read(&tx) != self {
+                return Ok(error(StatusCode::CONFLICT,"Настройки MAX изменились. Повторите операцию."));
+            }
+            let result = apply(&tx)?;
+            tx.commit()?;
+            Ok(no_store(result))
+        }).await?
+    }
 }
 
-/// 5. POST /api/settings/max-polling
-pub(super) async fn set_max_polling(state: Snapshot) -> Result<Response, Box<dyn Error + Send + Sync>> {
-    let db_path = state.path.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), Box<dyn Error + Send + Sync>> {
-        let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        conn.busy_timeout(Duration::from_secs(15))?;
-        set_setting(&conn, "max_mode", "polling")?;
-        let _ = conn.execute("DELETE FROM settings WHERE key IN ('max_webhook_url', 'max_webhook_secret')", []);
-        increment_generation(&conn)?;
-        Ok(())
-    })
-    .await??;
+fn store_state(conn: &Connection, name: &str, value: &str) -> rusqlite::Result<()> {
+    conn.execute("INSERT INTO app_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [name,value])?;
+    Ok(())
+}
 
-    Ok(no_store(json!({"ok": true, "mode": "polling"})))
+fn verified_bot_id(body: &Value) -> Option<String> {
+    if body["is_bot"] != true { return None; }
+    let id = &body["user_id"];
+    id.as_u64().or_else(|| id.as_str()?.parse().ok()).filter(|v| *v>0).map(|v| v.to_string())
+}
+
+async fn identify(client: &reqwest::Client, base: &str, token: &str) -> Result<String,Response> {
+    let response = client.get(format!("{base}/me")).header("Authorization",token).send().await
+        .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE,"Нет связи с MAX"))?;
+    if matches!(response.status(), StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) {
+        return Err(error(StatusCode::UNPROCESSABLE_ENTITY,"MAX не принял токен бота"));
+    }
+    let body = max_response(response).await?;
+    verified_bot_id(&body).ok_or_else(|| error(StatusCode::BAD_GATEWAY,"MAX не подтвердил профиль бота"))
+}
+
+async fn max_response(response: reqwest::Response) -> Result<Value,Response> {
+    let bad = || error(StatusCode::BAD_GATEWAY,"MAX не подтвердил операцию");
+    if !response.status().is_success() { return Err(bad()); }
+    response.json().await.map_err(|_| bad())
+}
+
+pub(super) async fn set_max_token(state: Snapshot, input: Value) -> MaxResult<Response> {
+    set_token_at(state,input,MAX_API).await
+}
+
+async fn set_token_at(state: Snapshot, input: Value, base: &str) -> MaxResult<Response> {
+    // The panel uses {value: null} to disconnect. Keep the old string alias.
+    let token = match input.get("value").or_else(|| input.get("token")) {
+        Some(Value::Null) => "",
+        Some(Value::String(s)) => s.trim(),
+        _ => return Ok(error(StatusCode::UNPROCESSABLE_ENTITY,"Укажите токен MAX")),
+    }.to_owned();
+    if !token.is_empty() && (token.len()<20 || token.len()>4096 || token.starts_with("REPLACE_WITH_") || !token.bytes().all(|b| b.is_ascii_graphic())) {
+        return Ok(error(StatusCode::UNPROCESSABLE_ENTITY,"Неверный формат токена MAX"));
+    }
+    let current = MaxConfig::load(state.path.clone()).await?;
+    if current.mode=="webhook" {
+        return Ok(error(StatusCode::CONFLICT,"Сначала отключите webhook MAX, чтобы изменить токен"));
+    }
+    let bot = if token.is_empty() {
+        String::new()
+    } else {
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
+        match identify(&client,base,&token).await { Ok(id)=>id, Err(r)=>return Ok(r) }
+    };
+    let changed = token != current.token || bot != current.bot;
+    current.save(state.path,move |tx| {
+        if changed {
+            if token.is_empty() {
+                tx.execute("DELETE FROM settings WHERE key='max_token'",[])?;
+            } else {
+                set_setting(tx,"max_token",&token)?;
+            }
+            tx.execute("DELETE FROM settings WHERE key='max_bot_id'",[])?;
+            tx.execute("DELETE FROM app_state WHERE key IN ('max_marker','max_poll_last_success_at','max_poll_last_error')",[])?;
+            tx.execute("DELETE FROM max_menu_messages",[])?;
+            store_state(tx,"max_bot_id",&bot)?;
+            store_state(tx,"max_generation",&crate::auth::random_hex(16)?)?;
+        }
+        Ok(json!({"configured":!token.is_empty(),"ok":true}))
+    }).await
+}
+
+fn webhook_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else { return false; };
+    if url.scheme()!="https" || url.port_or_known_default()!=Some(443) || !url.username().is_empty()
+        || url.password().is_some() || url.query().is_some() || url.fragment().is_some() || url.path()!="/api/max/webhook" {
+        return false;
+    }
+    let Some(host) = url.host_str() else { return false; };
+    let host = host.trim_matches(['[',']']).trim_end_matches('.');
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => !ip.is_private() && !ip.is_loopback() && !ip.is_link_local()
+            && !ip.is_multicast() && !ip.is_documentation() && ip.octets()[0]!=0 && ip.octets()[0]<240
+            && !(ip.octets()[0]==100 && (64..=127).contains(&ip.octets()[1])),
+        Ok(std::net::IpAddr::V6(ip)) => (ip.segments()[0] & 0xe000)==0x2000 && !ip.segments().starts_with(&[0x2001,0x0db8]),
+        Err(_) => host.contains('.') && !host.ends_with(".local") && !host.ends_with(".internal") && !host.ends_with(".localhost"),
+    }
+}
+
+pub(super) async fn set_max_webhook(state: Snapshot, input: Value) -> MaxResult<Response> {
+    let url = input["url"].as_str().unwrap_or_default().trim();
+    if !webhook_url(url) {
+        return Ok(error(StatusCode::UNPROCESSABLE_ENTITY,"Укажите публичный HTTPS-адрес вида https://domain.example/api/max/webhook (порт 443)"));
+    }
+    change_mode(state,Some(url.to_owned()),MAX_API).await
+}
+
+pub(super) async fn set_max_polling(state: Snapshot) -> MaxResult<Response> {
+    change_mode(state,None,MAX_API).await
+}
+
+async fn change_mode(state: Snapshot, target: Option<String>, base: &str) -> MaxResult<Response> {
+    let current = MaxConfig::load(state.path.clone()).await?;
+    let mut secret = String::new();
+    let mut bot = current.bot.clone();
+    if target.is_some() || !current.url.is_empty() {
+        if current.token.is_empty() {
+            return Ok(error(StatusCode::CONFLICT,"Сначала настройте токен MAX"));
+        }
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(20)).build()?;
+        let endpoint = format!("{base}/subscriptions");
+        let req = if let Some(url) = target.as_ref() {
+            if !current.url.is_empty() && current.url != *url {
+                return Ok(error(StatusCode::CONFLICT,"Сначала отключите текущий webhook MAX"));
+            }
+            if bot.is_empty() {
+                bot = match identify(&client,base,&current.token).await { Ok(id)=>id, Err(r)=>return Ok(r) };
+            }
+            secret = crate::auth::random_hex(24)?;
+            client.post(endpoint).json(&json!({"url":url,"secret":secret,
+                "update_types":["message_created","bot_started","message_callback"]}))
+        } else {
+            client.delete(endpoint).query(&[("url",&current.url)])
+        };
+        let response = match req.header("Authorization",&current.token).send().await {
+            Ok(resp)=>resp,
+            Err(_)=>return Ok(error(StatusCode::BAD_GATEWAY,"Не удалось изменить подписку MAX")),
+        };
+        match max_response(response).await {
+            Ok(body) if body["success"]==true => {},
+            _ => return Ok(error(StatusCode::BAD_GATEWAY,"MAX не подтвердил изменение подписки")),
+        }
+    }
+    current.save(state.path,move |tx| {
+        let mode = if target.is_some() {"webhook"} else {"polling"};
+        if let Some(url) = target.as_ref() {
+            store_state(tx,"max_bot_id",&bot)?;
+            set_setting(tx,"max_webhook_url",url)?;
+            set_setting(tx,"max_webhook_secret",&secret)?;
+        } else {
+            tx.execute("DELETE FROM settings WHERE key IN ('max_webhook_url','max_webhook_secret')",[])?;
+        }
+        set_setting(tx,"max_mode",mode)?;
+        store_state(tx,"max_generation",&crate::auth::random_hex(16)?)?;
+        Ok(json!({"ok":true,"mode":mode,"max_mode":mode,"url":target}))
+    }).await
 }
 
 fn json_id_str(val: Option<&Value>) -> Option<String> {
@@ -779,12 +825,66 @@ mod tests {
 
         let snap = test_snapshot(db_path);
         let resp = set_max_polling(snap.clone()).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
         let conn = Connection::open(&snap.path).unwrap();
+        assert_eq!(get_setting(&conn,"max_mode").as_deref(),Some("webhook"));
+        conn.execute("DELETE FROM settings WHERE key='max_webhook_url'",[]).unwrap();
+        let resp = set_max_polling(snap.clone()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(get_setting(&conn, "max_mode").as_deref(), Some("polling"));
         assert!(get_setting(&conn, "max_webhook_url").is_none());
         assert!(get_setting(&conn, "max_webhook_secret").is_none());
+    }
+
+    #[tokio::test]
+    async fn panel_token_and_webhook_lifecycle_round_trip() {
+        use axum::{routing::{get,post},Router};
+        const TOKEN: &str = "local-fixture-abc-123456789";
+        const URL: &str = "https://school.example/api/max/webhook";
+        assert!(webhook_url(URL));
+        assert!(!webhook_url("http://school.example/api/max/webhook"));
+        assert!(!webhook_url("https://school.example/other"));
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let conn = init_db(&path);
+        let snap = test_snapshot(path);
+        let mock = Router::new()
+            .route("/me",get(|headers: HeaderMap| async move {
+                assert_eq!(headers[header::AUTHORIZATION],TOKEN);
+                Json(json!({"user_id":123,"is_bot":true}))
+            }))
+            .route("/subscriptions",post(|Json(input):Json<Value>| async move {
+                assert_eq!(input["url"],URL);
+                assert!(input["secret"].as_str().unwrap().len()>=32);
+                assert_eq!(input["update_types"].as_array().unwrap().len(),3);
+                Json(json!({"success":true}))
+            }).delete(|axum::extract::Query(q):axum::extract::Query<HashMap<String,String>>| async move {
+                Json(json!({"success":q["url"]==URL}))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}",listener.local_addr().unwrap());
+        let server=tokio::spawn(async move {axum::serve(listener,mock).await.unwrap();});
+        let response = set_token_at(snap.clone(),json!({"value":TOKEN}),&base).await.unwrap();
+        assert_eq!(response.status(),StatusCode::OK);
+        assert_eq!(get_state(&conn,"max_bot_id").as_deref(),Some("123"));
+        let response = change_mode(snap.clone(),Some(URL.into()),&base).await.unwrap();
+        assert_eq!(response.status(),StatusCode::OK);
+        assert_eq!(get_setting(&conn,"max_mode").as_deref(),Some("webhook"));
+        let response = set_token_at(snap.clone(),json!({"value":null}),&base).await.unwrap();
+        assert_eq!(response.status(),StatusCode::CONFLICT);
+        set_setting(&conn,"max_webhook_url","https://old.example/api/max/webhook").unwrap();
+        let response = change_mode(snap.clone(),None,&base).await.unwrap();
+        assert_eq!(response.status(),StatusCode::BAD_GATEWAY);
+        assert_eq!(get_setting(&conn,"max_mode").as_deref(),Some("webhook"));
+        set_setting(&conn,"max_webhook_url",URL).unwrap();
+        let response = change_mode(snap.clone(),None,&base).await.unwrap();
+        assert_eq!(response.status(),StatusCode::OK);
+        assert_eq!(get_setting(&conn,"max_mode").as_deref(),Some("polling"));
+        let response = set_token_at(snap,json!({"value":null}),&base).await.unwrap();
+        assert_eq!(response.status(),StatusCode::OK);
+        assert!(get_setting(&conn,"max_token").is_none());
+        assert!(get_state(&conn,"max_bot_id").is_none());
+        server.abort();
     }
 
     #[tokio::test]

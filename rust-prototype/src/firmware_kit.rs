@@ -47,7 +47,7 @@ fn app_fields(version: &str) -> Option<[u32; 3]> {
     Some(values)
 }
 
-pub(super) fn app_version(image: &[u8]) -> Result<String, String> {
+pub(crate) fn app_version(image: &[u8]) -> Result<String, String> {
     if image.len() < 256 || image.len() > MAX_FIRMWARE || image.first() != Some(&0xe9) {
         return Err("Неверный формат или размер прошивки".to_owned());
     }
@@ -254,7 +254,7 @@ mod tests {
         image[12..14].copy_from_slice(&5u16.to_le_bytes());
         let firmware = app(version);
         image[APP_OFFSET..APP_OFFSET + firmware.len()].copy_from_slice(&firmware);
-        let entries = [
+        let mut entries = vec![
             ("nvs", 1u8, 2u8, 0x9000u32, 0x6000u32),
             ("otadata", 1, 0, 0xf000, 0x2000),
             ("phy_init", 1, 1, 0x11000, 0x1000),
@@ -262,6 +262,9 @@ mod tests {
             ("ota_1", 0, 17, 0x1e0000, 0x1c0000),
             ("datalog", 1, 64, 0x3a0000, 0x60000),
         ];
+        if app_fields(version).unwrap() >= [1, 1, 5] {
+            entries.push(("factory_setup", 1, 65, 0x12000, 0x4000));
+        }
         for (index, (name, kind, subtype, offset, size)) in entries.iter().enumerate() {
             let pos = 0x8000 + index * 32;
             image[pos..pos + 2].copy_from_slice(&0x50aau16.to_le_bytes());
@@ -284,6 +287,90 @@ mod tests {
             .write_all(serde_json::to_string(&manifest).unwrap().as_bytes())
             .unwrap();
         writer.finish().unwrap().into_inner()
+    }
+
+    #[tokio::test]
+    async fn local_bundle_ota_reaches_sync_and_app_only_download() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::{header, Request, StatusCode},
+        };
+        use tower::ServiceExt;
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("fixture.sqlite3");
+        crate::db_init::initialize(&db).unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("INSERT INTO admin_account(id,salt,password_hash) VALUES(1,'stub','stub');
+            INSERT INTO rooms(id,building,name,created_at) VALUES(1,'A','101','2026-01-01T00:00:00+00:00')").unwrap();
+        conn.execute("INSERT INTO sensor_devices(id,name,room_id,enrollment_until,token_hash,config,created_at)
+            VALUES('s','sensor',1,0,?,json_object('version',1),'2026-01-01T00:00:00+00:00')",
+            [crate::sensor_write::digest("fixture")]).unwrap();
+        let secret = "local-test-key-for-a-disposable-database";
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let auth = crate::auth::sign_admin_cookie(&conn, secret, now).unwrap();
+        let app = crate::offline_http::build_live_router(db.clone(), secret, None);
+        let version = env!("CARGO_PKG_VERSION");
+        let ota = |v: &str| {
+            Request::put(format!("/api/sensors/devices/s/ota?bundled_version={v}"))
+                .header(header::COOKIE, format!("tk_session={auth}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(
+            app.clone().oneshot(ota(version)).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        let dir = temp.path().join("firmware");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(format!("{version}.zip"));
+        std::fs::write(&path, b"incomplete").unwrap();
+        assert!(super::super::firmware_store::cached_release(&path).is_none());
+        std::fs::write(&path, kit(version)).unwrap();
+        let bundle = super::super::firmware_store::cached_release(&path).unwrap();
+        let ready = super::super::net_ops::firmware_ready(&bundle);
+        assert_eq!(ready["status"], "ready");
+        let expected = &bundle.image[APP_OFFSET..];
+        assert_eq!(
+            app.clone().oneshot(ota("0.0.1")).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            app.clone().oneshot(ota(version)).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let payload = serde_json::json!({"model":"c3-sht40-v1","firmware":"1.0.0","records":[],
+            "next_seq":1,"lost":0,"rssi":-60,"battery_mv":3300,"config_version":0,"boots":1});
+        let req = Request::post("/api/sensors/devices/s/sync")
+            .header(header::AUTHORIZATION, "Bearer fixture")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(req).await.unwrap();
+        let data: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(data["ota"]["sha256"], sha256(expected), "{data}");
+        let id = data["ota"]["id"].as_i64().unwrap();
+        let req = Request::get(format!("/api/sensors/devices/s/firmware/{id}"))
+            .header(header::AUTHORIZATION, "Bearer fixture")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(response.into_body(), expected.len())
+                .await
+                .unwrap()
+                .as_ref(),
+            expected
+        );
+        conn.execute("UPDATE sensor_firmware SET sha256='other'", [])
+            .unwrap();
+        assert_eq!(
+            app.oneshot(ota(version)).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
     }
 
     #[test]
