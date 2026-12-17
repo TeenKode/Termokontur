@@ -15,7 +15,7 @@ use std::{collections::HashMap, error::Error, path::{Path, PathBuf}, sync::Arc, 
 #[path = "assignments.rs"]
 mod assignments;
 #[path = "notify.rs"]
-mod notify;
+pub(crate) mod notify;
 #[path = "pairing.rs"]
 mod pairing;
 #[path = "subscriptions.rs"]

@@ -162,7 +162,7 @@ pub(super) fn send(conn: &Connection, input: &Value, now: i64) -> Result<Respons
     Ok(Json(json!({"id":request_id,"queued":ids.len(),"already_queued":false})).into_response())
 }
 
-pub(super) fn queue_notice(
+pub(crate) fn queue_notice(
     conn: &Connection,
     event: &str,
     user: &str,
