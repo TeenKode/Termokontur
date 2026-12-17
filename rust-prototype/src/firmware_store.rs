@@ -29,7 +29,7 @@ fn now_stamp(conn: &Connection) -> rusqlite::Result<String> {
     )
 }
 
-fn cached_factory(conn: &Connection) -> Option<super::firmware_kit::FactoryImage> {
+pub(crate) fn cached_factory(conn: &Connection) -> Option<super::firmware_kit::FactoryImage> {
     let app_version = env!("CARGO_PKG_VERSION");
     // Python resolves this cache beside the configured DB. Never consult the
     // current directory, a home directory, or the network in this prototype.

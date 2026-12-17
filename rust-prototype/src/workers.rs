@@ -233,11 +233,7 @@ pub fn queue_due_reports(db_path: &Path) -> Result<usize, Box<dyn Error + Send +
         .collect();
     drop(stmt);
 
-    let bot_scope = conn
-        .query_row("SELECT value FROM app_state WHERE key='max_bot_id'", [], |r| r.get::<_, String>(0))
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "legacy".to_owned());
+    let bot_scope = crate::max_ui::current_connection(&conn)?.scope();
 
     let mut queued = 0usize;
     for (sid, user_id, building, freq, send_time, weekday) in subs {

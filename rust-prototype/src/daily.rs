@@ -52,7 +52,7 @@ fn expected(calendar: &Value, default_days: &[i64], building: &str, day: &str, d
         .contains(&dow)
 }
 
-pub(super) fn summary(
+pub(crate) fn summary(
     conn: &Connection,
     now: i64,
     scope: &str,
@@ -206,4 +206,182 @@ fn waiting_until(
         }
     }
     Ok(deadlines.into_iter().max())
+}
+
+pub(crate) fn reminders_due(
+    conn: &Connection,
+    now: i64,
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let enabled = setting(
+        conn,
+        "reminders_enabled",
+        &std::env::var("TERMOKONTUR_REMINDERS_ENABLED").unwrap_or_else(|_| "0".into()),
+    )?;
+    if enabled != "1" {
+        return Ok(false);
+    }
+    let at = setting(
+        conn,
+        "reminder_time",
+        &std::env::var("TERMOKONTUR_REMINDER_TIME").unwrap_or_else(|_| "09:00".into()),
+    )?;
+    let (h_str, m_str) = at.split_once(':').ok_or("Invalid reminder settings")?;
+    let hour: u8 = h_str.parse()?;
+    let minute: u8 = m_str.parse()?;
+    let window_str = setting(
+        conn,
+        "reminder_window_minutes",
+        &std::env::var("TERMOKONTUR_REMINDER_WINDOW_MINUTES").unwrap_or_else(|_| "120".into()),
+    )?;
+    let window: i64 = window_str.parse()?;
+    if hour > 23 || minute > 59 || !(1..=240).contains(&window) {
+        return Err("Invalid reminder settings".into());
+    }
+    let zone = super::local_zone(conn)?;
+    let day = super::local_day(&zone, now)?;
+    let (day_start, day_end) = super::day_bounds(&zone, now)?;
+    let begin = super::local_time::local_time_unix(&zone, day_start, day_end, hour, minute)?;
+    if !(begin <= now && now < begin + window * 60) {
+        return Ok(false);
+    }
+    let calendar: Value = serde_json::from_str(&setting(conn, "school_calendar", "{}")?)
+        .unwrap_or_else(|_| json!({}));
+    let default_days = setting(
+        conn,
+        "reminder_days",
+        &std::env::var("TERMOKONTUR_REMINDER_DAYS").unwrap_or_else(|_| "0,1,2,3,4".into()),
+    )?
+    .split(',')
+    .filter_map(|s| s.trim().parse::<i64>().ok())
+    .collect::<Vec<_>>();
+    let dow: i64 = conn.query_row(
+        "SELECT (CAST(strftime('%w',?) AS INTEGER)+6)%7",
+        [&day],
+        |r| r.get(0),
+    )?;
+    let mut stmt = conn.prepare("SELECT DISTINCT building FROM rooms WHERE active=1")?;
+    let buildings: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .filter_map(|r| r.ok())
+        .collect();
+    let list = if buildings.is_empty() {
+        vec![String::new()]
+    } else {
+        buildings
+    };
+    Ok(list
+        .iter()
+        .any(|b| expected(&calendar, &default_days, b, &day, dow)))
+}
+
+pub(crate) type PendingUserRooms = (String, Vec<Value>);
+
+pub(crate) fn pending_users(
+    conn: &Connection,
+    snapshot: &Value,
+) -> Result<Vec<PendingUserRooms>, Box<dyn Error + Send + Sync>> {
+    let missing_ids: std::collections::HashSet<i64> = snapshot["rooms"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["daily_status"].as_str() == Some("missing"))
+        .filter_map(|r| r["id"].as_i64())
+        .collect();
+    if missing_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT b.user_id, r.id, r.name, r.building
+         FROM max_bindings b JOIN rooms r ON b.room_id=r.id
+         WHERE r.active=1 ORDER BY b.user_id, r.building, r.name",
+    )?;
+    let mut result: Vec<(String, Vec<Value>)> = Vec::new();
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (uid, id, name, building) = row?;
+        if !missing_ids.contains(&id) {
+            continue;
+        }
+        let item = json!({"id": id, "name": name, "building": building});
+        if let Some(last) = result.last_mut().filter(|(u, _)| u == &uid) {
+            last.1.push(item);
+        } else {
+            result.push((uid, vec![item]));
+        }
+    }
+    Ok(result)
+}
+
+pub(crate) fn claim_reminder(
+    conn: &Connection,
+    day: &str,
+    user_id: &str,
+    now_secs: i64,
+) -> rusqlite::Result<bool> {
+    let stamp = super::updates_http::unix_to_iso(now_secs);
+    let threshold = super::updates_http::unix_to_iso(now_secs - 300);
+    let rows = conn.execute(
+        "INSERT INTO reminder_deliveries(local_day, user_id, status, attempts, updated_at)
+         VALUES (?1, ?2, 'pending', 1, ?3)
+         ON CONFLICT(local_day, user_id) DO UPDATE SET
+             status='pending',
+             attempts=reminder_deliveries.attempts+1,
+             updated_at=excluded.updated_at
+         WHERE reminder_deliveries.status IN ('failed', 'pending')
+           AND reminder_deliveries.attempts < 3
+           AND reminder_deliveries.updated_at <= ?4",
+        rusqlite::params![day, user_id, stamp, threshold],
+    )?;
+    Ok(rows > 0)
+}
+
+pub(crate) fn mark_reminder(
+    conn: &Connection,
+    day: &str,
+    user_id: &str,
+    sent: bool,
+    now_iso: &str,
+) -> rusqlite::Result<()> {
+    let status = if sent { "sent" } else { "failed" };
+    conn.execute(
+        "UPDATE reminder_deliveries SET status=?1, updated_at=?2
+         WHERE local_day=?3 AND user_id=?4 AND status='pending'",
+        rusqlite::params![status, now_iso, day, user_id],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn reminder_text(missing: &[Value]) -> String {
+    let names: Vec<String> = missing
+        .iter()
+        .map(|room| {
+            format!(
+                "• {} / {} (ID {})",
+                room["building"].as_str().unwrap_or(""),
+                room["name"].as_str().unwrap_or(""),
+                room["id"].as_i64().unwrap_or(0),
+            )
+        })
+        .collect();
+    let mut text = String::from("⏰ Нет показаний за сегодня:\n");
+    for (i, line) in names.iter().take(25).enumerate() {
+        if i > 0 {
+            text.push('\n');
+        }
+        text.push_str(line);
+    }
+    if names.len() > 25 {
+        text.push_str("\n…и других помещениях.");
+    }
+    text.push_str(
+        "\n\nНажмите «Отправить» и укажите температуру. Если коллега уже отправил показание, повторять не нужно.",
+    );
+    text
 }

@@ -124,4 +124,31 @@ def compare(python, rust, admin, viewer, revoked, source, destination):
     expected = python.post("/api/sensors/firmware", headers=files, files={"file": ("sensor.bin", current_binary)})
     actual = rust.post("/api/sensors/firmware", headers=files, files={"file": ("sensor.bin", current_binary)})
     assert actual.status_code == expected.status_code == 409
+
+    # Bundled OTA assignment parity on a deterministic device fixture so admin_audit matches.
+    import sqlite3
+    did = "bundled-ota-probe"
+    for dbpath in (source, destination):
+        with sqlite3.connect(dbpath) as conn:
+            conn.execute(
+                "INSERT INTO sensor_devices(id,name,room_id,model,firmware,config,enrollment_until,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (did, "Bundled OTA probe", 1, "c3-sht40-v1", "0.1.0",
+                 '{"version":1,"enabled":true,"measure_s":1800,"send_s":3600}', 0, "2026-01-01T00:00:00+00:00"),
+            )
+            conn.commit()
+    try:
+        for query, want_status in ((f"?bundled_version=0.0.0", 404), (f"?bundled_version={__version__}", 200), ("", 200)):
+            expected = python.put(f"/api/sensors/devices/{did}/ota{query}", headers=files)
+            actual = rust.put(f"/api/sensors/devices/{did}/ota{query}", headers=files)
+            assert (actual.status_code, actual.json()) == (expected.status_code, expected.json()), (
+                query, actual.status_code, actual.text, expected.status_code, expected.text)
+            assert actual.status_code == want_status
+    finally:
+        for dbpath in (source, destination):
+            with sqlite3.connect(dbpath) as conn:
+                conn.execute("DELETE FROM sensor_events WHERE device_id=?", (did,))
+                conn.execute("DELETE FROM sensor_devices WHERE id=?", (did,))
+                conn.execute("DELETE FROM sensor_firmware WHERE version=?", (__version__,))
+                conn.commit()
     print("Firmware upload and bundled-image parity passed")

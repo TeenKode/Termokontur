@@ -11,6 +11,7 @@ mod sensor_sync;
 mod sensor_mqtt;
 mod live_server;
 mod max_bot;
+mod max_ui;
 mod sensor_identity;
 mod sensor_setup;
 mod workers;

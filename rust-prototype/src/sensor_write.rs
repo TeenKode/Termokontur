@@ -359,16 +359,51 @@ pub fn enroll(conn:&Connection,input:&Map<String,Value>)->Result<Outcome,Box<dyn
 pub fn ota_target(conn:&Connection,id:&str,firmware_id:Option<i64>,bundled:Option<&str>)->Result<Outcome,Box<dyn Error>> {
     if firmware_id.is_some()&&bundled.is_some(){return Ok(error(422,"Выберите один образ прошивки"));}
     if let Some(result)=supported(conn,id)?{return Ok(result);}
-    if bundled.is_some(){return Ok(error(404,"Прошивка этой версии недоступна"));}
     let (model,current):(String,String)=conn.query_row("SELECT model,firmware FROM sensor_devices WHERE id=?",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
-    if let Some(target)=firmware_id {
+    let target_id = if let Some(bv) = bundled {
+        let Some(bundle) = crate::offline_http::firmware_store::cached_factory(conn) else {
+            return Ok(error(404,"Прошивка этой версии недоступна"));
+        };
+        if bundle.version != bv {
+            return Ok(error(404,"Прошивка этой версии недоступна"));
+        }
+        let Some(esp32) = bundle.image.get(crate::offline_http::firmware_kit::APP_OFFSET..) else {
+            return Ok(error(404,"Прошивка этой версии недоступна"));
+        };
+        let esp32_sha = crate::offline_http::firmware_kit::sha256(esp32);
+        let stamp: String = conn.query_row(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%S+00:00','now')",
+            [],
+            |r| r.get(0),
+        )?;
+        conn.execute(
+            "INSERT INTO sensor_firmware(version,model,sha256,image,created_at) VALUES(?1,'c3-sht40-v1',?2,?3,?4)
+             ON CONFLICT(version) DO NOTHING",
+            params![bv, esp32_sha, esp32, stamp],
+        )?;
+        let (fw_id, fw_ver, fw_model, fw_sha): (i64, String, String, String) = conn.query_row(
+            "SELECT id,version,model,sha256 FROM sensor_firmware WHERE version=?1",
+            [bv],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        if fw_sha != esp32_sha {
+            return Ok(error(409,"Загружен другой образ с тем же номером версии"));
+        }
+        if fw_model != model || (!current.is_empty() && super::sensor_sync::version(&fw_ver) <= super::sensor_sync::version(&current)) {
+            return Ok(error(422,"Выберите более новую версию"));
+        }
+        Some(fw_id)
+    } else if let Some(target)=firmware_id {
         let fw:Option<(String,String)>=conn.query_row("SELECT version,model FROM sensor_firmware WHERE id=?",[target],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         if fw.is_none_or(|(v,m)|m!=model||(!current.is_empty()&&super::sensor_sync::version(&v)<=super::sensor_sync::version(&current))) {
             return Ok(error(422,"Выберите более новую версию"));
         }
-    }
-    conn.execute("UPDATE sensor_devices SET target_firmware=?,ota_failures=0,ota_generation=ota_generation+1 WHERE id=?",params![firmware_id,id])?;
-    let label=firmware_id.map_or_else(||"None".to_owned(),|v|v.to_string());
+        Some(target)
+    } else {
+        None
+    };
+    conn.execute("UPDATE sensor_devices SET target_firmware=?,ota_failures=0,ota_generation=ota_generation+1 WHERE id=?",params![target_id,id])?;
+    let label=target_id.map_or_else(||"None".to_owned(),|v|v.to_string());
     event(conn,id,"ota",&format!("Назначен образ {label}"))?;
     Ok((200,json!({"ok":true})))
 }
@@ -388,4 +423,73 @@ pub fn firmware_image(conn:&Connection,id:&str,firmware_id:i64,authorization:&st
     if d["target_firmware"].as_i64()!=Some(firmware_id){return Ok(ImageResult::Error(error(403,"Образ не назначен устройству")));}
     let firmware:Option<Vec<u8>>=conn.query_row("SELECT image FROM sensor_firmware WHERE id=? AND model=?",params![firmware_id,d["model"].as_str().ok_or("invalid model")?],|r|r.get(0)).optional()?;
     Ok(match firmware{Some(image)=>ImageResult::Image(image),None=>ImageResult::Error(error(404,"Образ не найден"))})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_ota_assigns_cached_factory_and_checks_conflicts() {
+        let dir = std::env::temp_dir().join(format!(
+            "tk_sensor_write_ota_{}_{}",
+            std::process::id(),
+            random_hex(4).unwrap()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("termokontur.sqlite3");
+        crate::db_init::initialize(&db).unwrap();
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO rooms(id,building,name,created_at) VALUES(1,'Школа','101','2026-01-01T00:00:00+00:00')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sensor_devices(id,name,room_id,model,firmware,config,enrollment_until,created_at)
+             VALUES('dev-1','Датчик 1',1,'c3-sht40-v1','0.1.0','{\"version\":1,\"enabled\":true,\"measure_s\":1800,\"send_s\":3600}',0,'2026-01-01T00:00:00+00:00')",
+            [],
+        )
+        .unwrap();
+
+        let pkg_ver = env!("CARGO_PKG_VERSION");
+        assert_eq!(ota_target(&conn, "dev-1", None, Some(pkg_ver)).unwrap().0, 404);
+
+        let image = vec![0x5a_u8; crate::offline_http::firmware_kit::APP_OFFSET + 512];
+        conn.execute(
+            "INSERT INTO sensor_installers(version,sha256,source_commit,image,created_at) VALUES(?1,?2,?3,?4,?5)",
+            params![pkg_ver, "factory-sha", "a".repeat(40), image, "2026-01-01T00:00:00+00:00"],
+        )
+        .unwrap();
+
+        assert_eq!(ota_target(&conn, "dev-1", None, Some("0.0.0")).unwrap().0, 404);
+        let (status, body) = ota_target(&conn, "dev-1", None, Some(pkg_ver)).unwrap();
+        assert_eq!(status, 200, "{body}");
+        let assigned: Option<i64> = conn
+            .query_row("SELECT target_firmware FROM sensor_devices WHERE id='dev-1'", [], |r| r.get(0))
+            .unwrap();
+        assert!(assigned.is_some());
+
+        conn.execute(
+            "UPDATE sensor_devices SET firmware=?1, target_firmware=NULL WHERE id='dev-1'",
+            [pkg_ver],
+        )
+        .unwrap();
+        assert_eq!(ota_target(&conn, "dev-1", None, Some(pkg_ver)).unwrap().0, 422);
+
+        conn.execute(
+            "UPDATE sensor_devices SET firmware='0.1.0' WHERE id='dev-1'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE sensor_firmware SET sha256='different-sha' WHERE version=?1",
+            [pkg_ver],
+        )
+        .unwrap();
+        assert_eq!(ota_target(&conn, "dev-1", None, Some(pkg_ver)).unwrap().0, 409);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

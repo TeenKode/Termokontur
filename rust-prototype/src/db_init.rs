@@ -170,7 +170,7 @@ fn migration_13(conn: &Connection, _: &str) -> Result<(), Box<dyn Error>> {
 
     if let Some(tok) = token {
         if !tok.is_empty() {
-            let scope = credential_scope(&tok);
+            let scope = crate::max_ui::credential_scope(&tok);
             conn.execute("UPDATE max_inbox SET bot_scope=?1 WHERE bot_scope=''", [&scope])?;
             conn.execute(
                 "INSERT OR IGNORE INTO app_state(key,value) SELECT ?1,value FROM app_state WHERE key='max_marker' AND value<>''",
@@ -179,17 +179,6 @@ fn migration_13(conn: &Connection, _: &str) -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
-}
-
-fn credential_scope(token: &str) -> String {
-    use ring::digest;
-    let digest = digest::digest(&digest::SHA256, token.as_bytes());
-    let bytes = digest.as_ref();
-    let mut out = String::with_capacity(16);
-    for b in &bytes[..8] {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
 }
 
 pub fn initialize(path: &Path) -> Result<(), Box<dyn Error>> {
