@@ -29,7 +29,7 @@ cp -a "${ROOT_DIR}/deploy" "${APP_DIR}/"
 cp -a "${ROOT_DIR}/scripts" "${APP_DIR}/"
 chmod 0755 "${APP_DIR}/scripts/termokontur-run-service"
 download_prebuilt_binary() {
-  local version arch asset sha_asset base_url dl_dir
+  local version arch asset sha_asset base_url dl_dir reported
   case "$(uname -m)" in
     x86_64|amd64) arch=amd64 ;;
     aarch64|arm64) arch=arm64 ;;
@@ -51,7 +51,8 @@ download_prebuilt_binary() {
      curl "${curl_opts[@]}" "${base_url}/${sha_asset}" -o "${dl_dir}/${sha_asset}" && \
      (cd "${dl_dir}" && sha256sum -c "${sha_asset}" >/dev/null) && \
      chmod 0755 "${dl_dir}/${asset}" && \
-     "${dl_dir}/${asset}" --version >/dev/null 2>&1; then
+     reported=$("${dl_dir}/${asset}" --version 2>/dev/null) && \
+     [[ "$reported" == "termokontur-server $version" ]]; then
     install -o root -g root -m 0755 "${dl_dir}/${asset}" "${APP_DIR}/bin/termokontur-server"
     rm -rf -- "${dl_dir}"
     return 0
