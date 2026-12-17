@@ -363,6 +363,13 @@ async fn drain_outbox_with_api(client: &reqwest::Client, api_base: &str, db_path
     };
 
     for (event_id, user_id, text, attempts) in pending {
+        if event_id.starts_with("reminder:") {
+            let Ok(conn) = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) else { continue };
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+            if !matches!(offline_http::scheduled_alerts::reminder_current(
+                &conn, &event_id, &user_id, &text, now
+            ), Ok(true)) { continue; }
+        }
         let resp = client
             .post(format!("{api_base}/messages"))
             .header("Authorization", token)
@@ -400,6 +407,7 @@ async fn drain_outbox_with_api(client: &reqwest::Client, api_base: &str, db_path
             _ => {
                 let next_attempts = attempts + 1;
                 let delay = (15_i64 << next_attempts.min(6)).min(1800);
+                let delay = if event_id.starts_with("reminder:") { delay.max(300) } else { delay };
                 let next_retry = utc_offset_iso(delay);
                 let _ = conn.execute(
                     "UPDATE max_outbox SET attempts=?1, next_retry_at=?2 WHERE event_id=?3",
