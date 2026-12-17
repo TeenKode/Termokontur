@@ -1633,7 +1633,7 @@ dependencies = [
 
 [[package]]
 name = "termokontur-prototype"
-version = "1.47.0"
+version = "1.47.1"
 dependencies = [
  "axum",
  "genpdf",

@@ -1,4 +1,4 @@
-# Termokontur Rust Backend (1.47.0)
+# Termokontur Rust Backend (1.47.1)
 
 Full Rust backend replacement for the Python server and MAX bot:
 100% HTTP API parity (waves 141–145), live SQLite schema initialization/migrations,
