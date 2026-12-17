@@ -539,10 +539,7 @@ async fn protected(state: Snapshot, method: Method, headers: HeaderMap, query: O
                 let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
                 tls_http::status(&conn, Path::new(&path_str), state.tls_runtime.as_deref())
             }
-            Operation::TlsSensorCa => {
-                let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
-                tls_http::sensor_ca_get(&conn, Path::new(&path_str))
-            }
+            Operation::TlsSensorCa => tls_http::sensor_ca_get(&conn, state.tls_runtime.as_deref()),
             Operation::FirmwareDebug => Ok(static_ui::firmware_debug_html()),
         }
     }).await;
@@ -1000,15 +997,13 @@ impl AdminWrite {
                 tls_http::apply(conn, Path::new(&path_str), tls_runtime).map_err(|e| e.to_string().into())
             }
             Self::TlsSensorCaUpload(files) => {
-                let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
-                match tls_http::sensor_ca_upload(conn, Path::new(&path_str), files) {
+                match tls_http::sensor_ca_upload(conn, tls_runtime, files) {
                     Ok(resp) => Ok(resp),
                     Err(e) => Ok(error(StatusCode::UNPROCESSABLE_ENTITY, &e.to_string())),
                 }
             }
             Self::TlsSensorCaDelete => {
-                let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
-                tls_http::sensor_ca_delete(conn, Path::new(&path_str)).map_err(|e| e.to_string().into())
+                tls_http::sensor_ca_delete(conn, tls_runtime).map_err(|e| e.to_string().into())
             }
         }
     }
@@ -1047,8 +1042,16 @@ fn admin_on_copy(state: Snapshot, headers: HeaderMap, body: Bytes, operation: Ad
         tx.rollback()?;
         operation.response(&conn, &body, now, state.tls_runtime.as_deref())?
     } else {
+        let old_pair = matches!(operation, AdminWrite::TlsCertUpload(..) | AdminWrite::TlsCertDelete)
+            .then(|| tls_http::current_pair(&tx));
         let response = operation.response(&tx,&body,now,state.tls_runtime.as_deref())?;
-        if response.status().is_success() { tx.commit()?; } else { tx.rollback()?; }
+        if response.status().is_success() {
+            tx.commit()?;
+            if let Some(old) = old_pair {
+                let active = state.tls_runtime.as_deref().map(|rt| &rt.running_pair);
+                tls_http::cleanup_replaced(&state.path, &old, &tls_http::current_pair(&conn), active);
+            }
+        } else { tx.rollback()?; }
         response
     };
     // Match Python's separate, best-effort operational audit. Never log bodies,
@@ -1601,7 +1604,7 @@ async fn sensor_bootstrap_route(State(state): State<Snapshot>, method: Method) -
         conn.busy_timeout(Duration::from_secs(15))?;
         conn.pragma_update(None, "query_only", true)?;
         conn.execute_batch("BEGIN")?;
-        sensor_bootstrap::bootstrap(&conn)
+        sensor_bootstrap::bootstrap(&conn, state.tls_runtime.as_deref())
     }).await;
     result
         .ok()
