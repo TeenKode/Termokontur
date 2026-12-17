@@ -29,7 +29,15 @@ fn now_stamp(conn: &Connection) -> rusqlite::Result<String> {
     )
 }
 
-fn cached_factory(conn: &Connection) -> Option<super::firmware_kit::FactoryImage> {
+pub(crate) fn cached_release(path: &std::path::Path) -> Option<super::firmware_kit::FactoryImage> {
+    let mut bytes = Vec::new();
+    File::open(path).ok()?.take((MAX_RELEASE + 1) as u64).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > MAX_RELEASE { return None; }
+    let kit = super::firmware_kit::read_kit(&bytes).ok()?;
+    (kit.version == env!("CARGO_PKG_VERSION")).then_some(kit)
+}
+
+pub(crate) fn cached_factory(conn: &Connection) -> Option<super::firmware_kit::FactoryImage> {
     let app_version = env!("CARGO_PKG_VERSION");
     // Python resolves this cache beside the configured DB. Never consult the
     // current directory, a home directory, or the network in this prototype.
@@ -44,24 +52,8 @@ fn cached_factory(conn: &Connection) -> Option<super::firmware_kit::FactoryImage
                 .join(format!("{app_version}.zip")),
         )
     });
-    if let Some(path) = path {
-        if let Ok(mut file) = File::open(path) {
-            let mut data = Vec::new();
-            if file
-                .by_ref()
-                .take((MAX_RELEASE + 1) as u64)
-                .read_to_end(&mut data)
-                .is_err()
-                || data.len() > MAX_RELEASE
-            {
-                return None;
-            }
-            if let Ok(factory) = super::firmware_kit::read_kit(&data) {
-                if factory.version == app_version {
-                    return Some(factory);
-                }
-            }
-        }
+    if let Some(bundle) = path.as_deref().and_then(cached_release) {
+        return Some(bundle);
     }
     let row = conn
         .query_row(

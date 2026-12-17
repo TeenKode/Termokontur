@@ -359,7 +359,29 @@ pub fn enroll(conn:&Connection,input:&Map<String,Value>)->Result<Outcome,Box<dyn
 pub fn ota_target(conn:&Connection,id:&str,firmware_id:Option<i64>,bundled:Option<&str>)->Result<Outcome,Box<dyn Error>> {
     if firmware_id.is_some()&&bundled.is_some(){return Ok(error(422,"Выберите один образ прошивки"));}
     if let Some(result)=supported(conn,id)?{return Ok(result);}
-    if bundled.is_some(){return Ok(error(404,"Прошивка этой версии недоступна"));}
+    let firmware_id = if let Some(requested) = bundled {
+        use crate::offline_http::{firmware_kit, firmware_store};
+        let Some(bundle) = firmware_store::cached_factory(conn).filter(|b| b.version == requested) else {
+            return Ok(error(404, "Прошивка этой версии недоступна"));
+        };
+        let Some(app) = bundle.image.get(firmware_kit::APP_OFFSET..) else {
+            return Ok(error(422, "Неверный образ прошивки"));
+        };
+        if firmware_kit::app_version(app).ok().as_deref() != Some(requested)
+            || firmware_kit::sha256(&bundle.image) != bundle.sha256 {
+            return Ok(error(422, "Неверный образ прошивки"));
+        }
+        let sha = firmware_kit::sha256(app);
+        conn.execute("INSERT INTO sensor_firmware(version,model,sha256,image,created_at)
+            VALUES(?,'c3-sht40-v1',?,?,strftime('%Y-%m-%dT%H:%M:%S+00:00','now'))
+            ON CONFLICT(version) DO NOTHING", params![requested,sha,app])?;
+        let (target,digest) = conn.query_row("SELECT id,sha256 FROM sensor_firmware WHERE version=?",
+            [requested], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))?;
+        if digest != sha {
+            return Ok(error(409, "Загружен другой образ с тем же номером версии"));
+        }
+        Some(target)
+    } else { firmware_id };
     let (model,current):(String,String)=conn.query_row("SELECT model,firmware FROM sensor_devices WHERE id=?",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
     if let Some(target)=firmware_id {
         let fw:Option<(String,String)>=conn.query_row("SELECT version,model FROM sensor_firmware WHERE id=?",[target],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;

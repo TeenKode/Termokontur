@@ -499,14 +499,17 @@ pub(crate) async fn firmware_retry(db_path: PathBuf) -> Result<Response, Box<dyn
             .into_response());
     }
 
-    let esp32_sha256 = firmware_kit::sha256(&bundle.image[firmware_kit::APP_OFFSET..]);
-    let resp_json = json!({
+    Ok(Json(firmware_ready(&bundle)).into_response())
+}
+
+pub(super) fn firmware_ready(bundle: &firmware_kit::FactoryImage) -> Value {
+    json!({
+        "status": "ready",
         "version": bundle.version,
         "sha256": bundle.sha256,
         "source_commit": bundle.source_commit,
-        "esp32_sha256": esp32_sha256,
-    });
-    Ok(Json(resp_json).into_response())
+        "esp32_sha256": firmware_kit::sha256(&bundle.image[firmware_kit::APP_OFFSET..]),
+    })
 }
 
 #[cfg(test)]

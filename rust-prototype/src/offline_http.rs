@@ -43,7 +43,7 @@ mod settings_http;
 #[path = "firmware_http.rs"]
 mod firmware_http;
 #[path = "firmware_store.rs"]
-mod firmware_store;
+pub(crate) mod firmware_store;
 #[path = "firmware_kit.rs"]
 pub(crate) mod firmware_kit;
 #[path = "sensor_installer.rs"]

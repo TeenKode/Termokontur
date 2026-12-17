@@ -355,9 +355,10 @@ pub async fn firmware_fetcher(db_path: PathBuf) {
             .unwrap_or_else(|| Path::new("."))
             .join("firmware")
             .join(format!("{version}.zip"));
-        if zip_path.is_file() {
-            return;
-        }
+        let ready = tokio::task::spawn_blocking(move ||
+            crate::offline_http::firmware_store::cached_release(&zip_path).is_some()
+        ).await;
+        if matches!(ready, Ok(true)) { return; }
         if let Ok(resp) = net_ops::firmware_retry(db_path.clone()).await {
             if resp.status().is_success() {
                 return;
