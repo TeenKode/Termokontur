@@ -9,6 +9,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+#[path = "max_menu.rs"]
+mod menu;
+
 const API: &str = "https://platform-api2.max.ru";
 
 const HELP_TEXT: &str = "🌡️ Термоконтур — показания температуры.\n\
@@ -101,7 +104,7 @@ fn bound_rooms(conn: &Connection, user_id: &str) -> Vec<(i64, String, String)> {
 fn parse_temp(raw: &str) -> Option<f64> {
     let normalized = raw.trim().replace(',', ".");
     let val: f64 = normalized.parse().ok()?;
-    if (-50.0..=60.0).contains(&val) {
+    if (-40.0..=60.0).contains(&val) {
         Some((val * 10.0).round() / 10.0)
     } else {
         None
@@ -143,20 +146,24 @@ fn bind_code(conn: &Connection, user_id: &str, code: &str, _event_id: &str) -> O
 }
 
 fn write_temp_reading(conn: &Connection, user_id: &str, room_id: i64, raw_temp: &str, event_id: &str) -> String {
-    let Some(temp_c) = parse_temp(raw_temp) else {
-        return "⚠️ Укажите температуру числом от -50 до 60 (например: 21,5).".to_owned();
-    };
-    let now = utc_now_iso();
-    let reporter = format!("MAX:{user_id}");
-    let res = conn.execute(
-        "INSERT INTO readings(room_id, value, observed_at, source, reporter, external_id)
-         VALUES(?1, ?2, ?3, 'max', ?4, ?5)",
-        params![room_id, temp_c, now, reporter, event_id],
-    );
-    match res {
-        Ok(_) => format!("✅ Записано: {temp_c:.1} °C"),
-        Err(_) => "⚠️ Не удалось сохранить показание.".to_owned(),
-    }
+    menu::write(conn, user_id, room_id, raw_temp, event_id, false)
+        .unwrap_or_else(|_| "Не удалось сохранить показание.".into())
+}
+
+fn unbind(conn:&Connection,user:&str,room:i64) -> rusqlite::Result<usize> {
+    conn.execute_batch("SAVEPOINT unbind_max_room")?;
+    let result = (|| {
+        let removed = conn.execute("DELETE FROM max_bindings WHERE user_id=? AND room_id=?", params![user,room])?;
+        if removed>0 {
+            conn.execute("UPDATE max_binding_periods SET ends_at=? WHERE user_id=? AND room_id=? AND ends_at IS NULL",
+                params![utc_now_iso(),user,room])?;
+            conn.execute("DELETE FROM max_user_sessions WHERE user_id=? AND room_id=?",params![user,room])?;
+        }
+        Ok(removed)
+    })();
+    if result.is_err() { conn.execute_batch("ROLLBACK TO unbind_max_room")?; }
+    conn.execute_batch("RELEASE unbind_max_room")?;
+    result
 }
 
 pub fn interpret(conn: &Connection, user_id: &str, command: &str, event_id: &str) -> String {
@@ -232,12 +239,9 @@ pub fn interpret(conn: &Connection, user_id: &str, command: &str, event_id: &str
         let Ok(room_id) = parts[1].parse::<i64>() else {
             return "⚠️ Формат: /unbind ID".to_owned();
         };
-        let removed = conn
-            .execute(
-                "DELETE FROM max_bindings WHERE user_id=?1 AND room_id=?2",
-                params![user_id, room_id],
-            )
-            .unwrap_or(0);
+        let Ok(removed) = unbind(conn,user_id,room_id) else {
+            return "Не удалось отвязать кабинет. Повторите позже.".into();
+        };
         return if removed > 0 {
             "✅ Кабинет отвязан.".to_owned()
         } else {
@@ -307,8 +311,7 @@ pub(crate) fn process_update(conn: &Connection, update: &Value) -> Option<(Strin
         remember_max_user(conn, user);
         let payload = callback.get("payload").and_then(Value::as_str).unwrap_or("");
         let cb_id = callback.get("callback_id").and_then(Value::as_str).unwrap_or("");
-        // Preserve existing callback payload contracts
-        let reply = interpret(conn, &uid, payload, cb_id);
+        let reply = menu::callback(conn, &uid, payload, cb_id).ok()?;
         return Some((uid, reply));
     }
     if kind == "message_created" {
@@ -330,7 +333,7 @@ pub(crate) fn process_update(conn: &Connection, update: &Value) -> Option<(Strin
         let text = body.get("text").and_then(Value::as_str)?;
         let mid = body.get("mid").and_then(Value::as_str)?;
         remember_max_user(conn, sender);
-        let reply = interpret(conn, &uid, text, mid);
+        let reply = menu::message(conn, &uid, text, mid).ok()?;
         return Some((uid, reply));
     }
     None
@@ -370,11 +373,19 @@ async fn drain_outbox_with_api(client: &reqwest::Client, api_base: &str, db_path
                 &conn, &event_id, &user_id, &text, now
             ), Ok(true)) { continue; }
         }
+        let mut payload = json!({"text":text});
+        if let Ok(conn) = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            let is_menu = conn.query_row("SELECT delivery_mode='menu' FROM max_outbox_ui WHERE event_id=?",
+                [&event_id], |r| r.get::<_,bool>(0)).unwrap_or(false);
+            if is_menu {
+                if let Ok(buttons) = menu::keyboard(&conn,&user_id) { payload["attachments"] = buttons; }
+            }
+        }
         let resp = client
             .post(format!("{api_base}/messages"))
             .header("Authorization", token)
             .query(&[("user_id", user_id.as_str())])
-            .json(&json!({"text": text}))
+            .json(&payload)
             .send()
             .await;
 
@@ -542,14 +553,18 @@ pub async fn run(db_path: PathBuf) -> Result<(), Box<dyn Error>> {
                                 continue;
                             };
                             let _ = conn.busy_timeout(Duration::from_secs(15));
-                            process_update(&conn, &upd)
+                            process_update(&conn, &upd).map(|(user, text)| {
+                                let mut payload = json!({"text":text});
+                                if let Ok(buttons) = menu::keyboard(&conn,&user) { payload["attachments"] = buttons; }
+                                (user,payload)
+                            })
                         };
-                        if let Some((uid, text)) = reply {
+                        if let Some((uid, payload)) = reply {
                             let _ = client
                                 .post(format!("{API}/messages"))
                                 .header("Authorization", &token)
                                 .query(&[("user_id", uid.as_str())])
-                                .json(&json!({"text": text}))
+                                .json(&payload)
                                 .send()
                                 .await;
                         }
@@ -617,10 +632,13 @@ mod tests {
         )
         .unwrap();
 
+        assert!(parse_temp("-40").is_some() && parse_temp("-40.1").is_none());
+        conn.execute("INSERT INTO max_binding_periods(user_id,room_id,starts_at) VALUES('42',?,?)",params![room_id,utc_now_iso()]).unwrap();
         assert!(interpret(&conn, "42", "/rooms", "e3").contains("Корпус А / 101"));
         assert!(interpret(&conn, "42", "/temp 21,5", "e4").contains("21.5 °C"));
         assert!(interpret(&conn, "42", "/today", "e5").contains("21.5 °C"));
         assert!(interpret(&conn, "42", &format!("/unbind {room_id}"), "e6").contains("отвязан"));
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM max_binding_periods WHERE ends_at IS NULL",[],|r|r.get::<_,i64>(0)).unwrap(),0);
         assert!(interpret(&conn, "42", "/rooms", "e7").contains("Нет привязанных кабинетов"));
 
         drop(conn);
