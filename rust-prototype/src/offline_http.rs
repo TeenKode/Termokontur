@@ -28,6 +28,8 @@ mod admin_max;
 mod admin_read;
 #[path = "daily.rs"]
 mod daily;
+#[path = "scheduled_alerts.rs"]
+pub(crate) mod scheduled_alerts;
 #[path = "dashboard.rs"]
 mod dashboard;
 #[path = "dashboard_history.rs"]

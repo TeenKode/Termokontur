@@ -316,6 +316,15 @@ pub async fn scheduled_maintenance(db_path: PathBuf) {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs() as i64;
+            let alerts_db = db_path.clone();
+            if !matches!(
+                tokio::task::spawn_blocking(move || {
+                    crate::offline_http::scheduled_alerts::queue_due_alerts(&alerts_db, now)
+                }).await,
+                Ok(Ok(_))
+            ) {
+                eprintln!("Scheduled alert queue failed or paused");
+            }
             if !matches!(
                 tokio::task::spawn_blocking(move || queue_due_reports(&p, now)).await,
                 Ok(Ok(_))

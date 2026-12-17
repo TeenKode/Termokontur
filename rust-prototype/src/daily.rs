@@ -177,33 +177,55 @@ fn waiting_until(
     let mut deadlines = Vec::new();
     for row in rows {
         let (raw, version, created, last_seen, last_complete, hint, previous) = row?;
-        let Ok(mut cfg) = serde_json::from_str::<Value>(&raw) else {
+        let Some(cfg) = applied_config(&raw, version, last_seen, previous.as_deref()) else {
             continue;
         };
-        if !cfg.get("enabled").and_then(Value::as_bool).unwrap_or(true) {
-            continue;
-        }
         let created = epoch(conn, &created).unwrap_or(0);
         if created >= end || last_complete.unwrap_or(0) >= end {
             continue;
         }
-        if last_seen.is_some() && cfg.get("version").and_then(Value::as_i64) != Some(version) {
-            cfg = previous
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .unwrap_or(Value::Null);
-        }
-        let scheduled = hint.or_else(|| {
-            let seen = last_complete.filter(|v| *v != 0).unwrap_or(created);
-            cfg.get("send_s")
-                .and_then(Value::as_i64)
-                .map(|seconds| seen.saturating_add(seconds))
-        });
-        let measure = cfg.get("measure_s").and_then(Value::as_i64).unwrap_or(1800);
-        let Some(scheduled) = scheduled else { continue };
-        let deadline = scheduled.saturating_add(measure.saturating_mul(2).clamp(900, 3600));
+        let Some(deadline) = upload_deadline(&cfg, hint, last_complete, Some(created)) else {
+            continue;
+        };
         if deadline > now.max(start) {
             deadlines.push(deadline);
         }
     }
     Ok(deadlines.into_iter().max())
+}
+
+/// Do not use a pending server configuration for a sleeping device.
+/// A device with no known applied config can still supply a next-send hint.
+pub(super) fn applied_config(
+    raw: &str,
+    version: i64,
+    last_seen: Option<i64>,
+    previous: Option<&str>,
+) -> Option<Value> {
+    let cfg: Value = serde_json::from_str(raw).ok()?;
+    if !cfg.get("enabled").and_then(Value::as_bool).unwrap_or(true) {
+        return None;
+    }
+    if last_seen.is_some() && cfg.get("version").and_then(Value::as_i64) != Some(version) {
+        return Some(
+            previous
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(Value::Null),
+        );
+    }
+    Some(cfg)
+}
+
+pub(super) fn upload_deadline(
+    cfg: &Value,
+    hint: Option<i64>,
+    seen: Option<i64>,
+    created: Option<i64>,
+) -> Option<i64> {
+    let scheduled = hint.or_else(|| {
+        let last = seen.filter(|v| *v != 0).or(created)?;
+        Some(last.saturating_add(cfg.get("send_s")?.as_i64()?))
+    })?;
+    let measure = cfg.get("measure_s").and_then(Value::as_i64).unwrap_or(1800);
+    Some(scheduled.saturating_add(measure.saturating_mul(2).clamp(900, 3600)))
 }
