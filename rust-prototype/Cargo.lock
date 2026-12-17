@@ -1646,6 +1646,7 @@ dependencies = [
  "rusqlite",
  "rust_xlsxwriter",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-openssl",
  "tokio-stream",

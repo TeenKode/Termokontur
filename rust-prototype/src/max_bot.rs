@@ -572,59 +572,56 @@ async fn edit_or_post(
     Ok(())
 }
 
-fn mark_sent(db_path: &Path, event_id: &str) {
-    let Ok(_guard) = write_gate::activity(db_path) else {
-        return;
+fn record_delivery(
+    db_path: &Path,
+    expected: &max_ui::ActiveConnection,
+    item: &PendingOutboxItem,
+    result: Result<(), DeliveryError>,
+) -> Result<(), max_ui::ConnectionError> {
+    let _guard = match write_gate::activity(db_path) {
+        Ok(guard) => guard,
+        Err(_) => return Ok(()),
     };
-    let Ok(conn) = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE) else {
-        return;
-    };
-    let _ = conn.busy_timeout(Duration::from_secs(15));
-    let stamp = max_ui::utc_now_iso();
-    let _ = conn.execute(
-        "UPDATE max_outbox SET delivered_at=?1 WHERE event_id=?2",
-        params![stamp, event_id],
-    );
-    let _ = conn.execute(
-        "UPDATE notification_recipients SET delivered_at=?1 WHERE event_id=?2",
-        params![stamp, event_id],
-    );
-}
-
-fn mark_failed(db_path: &Path, event_id: &str, attempts: i64) {
-    let Ok(_guard) = write_gate::activity(db_path) else {
-        return;
-    };
-    let Ok(conn) = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE) else {
-        return;
-    };
-    let _ = conn.busy_timeout(Duration::from_secs(15));
-    let shift = u32::try_from(attempts.clamp(0, 8)).unwrap_or(0);
-    let delay = (5_i64 << shift).min(900);
-    let next_retry = max_ui::utc_offset_iso(delay);
-    let _ = conn.execute(
-        "UPDATE max_outbox SET attempts=attempts+1, next_retry_at=?1 WHERE event_id=?2 AND delivered_at IS NULL",
-        params![next_retry, event_id],
-    );
-}
-
-fn mark_permanent_failure(db_path: &Path, event_id: &str, status_code: u16) {
-    let Ok(_guard) = write_gate::activity(db_path) else {
-        return;
-    };
-    let Ok(conn) = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE) else {
-        return;
-    };
-    let _ = conn.busy_timeout(Duration::from_secs(15));
-    let now = max_ui::utc_now_iso();
-    let _ = conn.execute(
-        "UPDATE max_outbox SET attempts=attempts+1 WHERE event_id=?1 AND delivered_at IS NULL",
-        params![event_id],
-    );
-    let _ = conn.execute(
-        "INSERT OR IGNORE INTO max_delivery_failures(event_id, status_code, failed_at) VALUES(?1, ?2, ?3)",
-        params![event_id, i64::from(status_code), now],
-    );
+    let mut conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.busy_timeout(Duration::from_secs(15))?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    max_ui::require_current(&tx, expected)?;
+    match result {
+        Ok(()) => {
+            let stamp = max_ui::utc_now_iso();
+            tx.execute(
+                "UPDATE max_outbox SET delivered_at=?1 WHERE event_id=?2",
+                params![stamp, item.event_id],
+            )?;
+            tx.execute(
+                "UPDATE notification_recipients SET delivered_at=?1 WHERE event_id=?2",
+                params![stamp, item.event_id],
+            )?;
+        }
+        Err(DeliveryError::Changed) => return Err(max_ui::ConnectionError::Changed),
+        Err(DeliveryError::HttpStatus(code @ (400 | 403 | 404 | 410))) => {
+            tx.execute(
+                "UPDATE max_outbox SET attempts=attempts+1 WHERE event_id=?1 AND delivered_at IS NULL",
+                [&item.event_id],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO max_delivery_failures(event_id,status_code,failed_at)
+                 VALUES(?1,?2,?3)",
+                params![item.event_id, i64::from(code), max_ui::utc_now_iso()],
+            )?;
+        }
+        Err(_) => {
+            let shift = item.attempts.clamp(0, 8) as u32;
+            let next_retry = max_ui::utc_offset_iso((5_i64 << shift).min(900));
+            tx.execute(
+                "UPDATE max_outbox SET attempts=attempts+1,next_retry_at=?1
+                 WHERE event_id=?2 AND delivered_at IS NULL",
+                params![next_retry, item.event_id],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 pub(crate) async fn drain_outbox_with_api(
@@ -708,19 +705,13 @@ pub(crate) async fn drain_outbox_with_api(
             }
         };
 
-        match res {
-            Ok(()) => mark_sent(db_path, &item.event_id),
-            Err(DeliveryError::Changed) => return Err(max_ui::ConnectionError::Changed),
-            Err(DeliveryError::HttpStatus(code)) if matches!(code, 400 | 403 | 404 | 410) => {
-                mark_permanent_failure(db_path, &item.event_id, code);
-            }
-            Err(_) => {
-                mark_failed(db_path, &item.event_id, item.attempts);
-                if item.delivery_mode == "menu" {
-                    blocked_users.insert(item.user_id);
-                }
-            }
+        if item.delivery_mode == "menu"
+            && res.is_err()
+            && !matches!(res, Err(DeliveryError::HttpStatus(400 | 403 | 404 | 410)))
+        {
+            blocked_users.insert(item.user_id.clone());
         }
+        record_delivery(db_path, expected, &item, res)?;
     }
     Ok(())
 }

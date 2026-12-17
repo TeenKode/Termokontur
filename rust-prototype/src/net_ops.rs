@@ -20,7 +20,7 @@ fn firmware_lock() -> &'static tokio::sync::Mutex<()> {
     FIRMWARE_DOWNLOAD_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-fn sha_valid(s: &str) -> bool {
+pub(super) fn sha_valid(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
@@ -54,149 +54,8 @@ fn read_source_version(text: &str) -> Result<String, ()> {
     Err(())
 }
 
-fn parse_iso_to_unix(s: &str) -> Option<i64> {
-    let s = s.trim();
-    if s.len() < 19 {
-        return None;
-    }
-    let year: i64 = s.get(0..4)?.parse().ok()?;
-    if s.as_bytes()[4] != b'-' {
-        return None;
-    }
-    let month: i64 = s.get(5..7)?.parse().ok()?;
-    if s.as_bytes()[7] != b'-' {
-        return None;
-    }
-    let day: i64 = s.get(8..10)?.parse().ok()?;
-    if s.as_bytes()[10] != b'T' && s.as_bytes()[10] != b' ' {
-        return None;
-    }
-    let hour: i64 = s.get(11..13)?.parse().ok()?;
-    if s.as_bytes()[13] != b':' {
-        return None;
-    }
-    let minute: i64 = s.get(14..16)?.parse().ok()?;
-    if s.as_bytes()[16] != b':' {
-        return None;
-    }
-    let second: i64 = s.get(17..19)?.parse().ok()?;
-
-    let y = year - if month <= 2 { 1 } else { 0 };
-    let era = (if y >= 0 { y } else { y - 399 }) / 400;
-    let yoe = (y - era * 400) as u32;
-    let mp = month + if month <= 2 { 9 } else { -3 };
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = (yoe as i64) * 365 + (yoe as i64) / 4 - (yoe as i64) / 100 + doy;
-    let days = era * 146097 + doe - 719468;
-    Some(days * 86400 + hour * 3600 + minute * 60 + second)
-}
-
 pub(super) async fn update_check(db_path: PathBuf) -> Result<Response, Box<dyn Error + Send + Sync>> {
-    let db_path_clone = db_path.clone();
-    let base_json = tokio::task::spawn_blocking(move || {
-        let revision = updates_http::installed_revision(&db_path_clone);
-        let is_supported = updates_http::supported(&db_path_clone);
-        let version = env!("CARGO_PKG_VERSION");
-
-        let mut result = json!({
-            "supported": is_supported,
-            "version": version,
-            "installed_version": version,
-            "installed_revision": revision,
-            "state": "idle",
-            "phase": null,
-            "message": if is_supported { "" } else { "Автообновление доступно после установки Debian LXC со службой обновления. Для Docker обновляйте контейнеры вручную." },
-            "updated_at": null,
-            "started_at": null,
-            "duration_seconds": null,
-            "history": [],
-            "target_revision": null,
-        });
-
-        if is_supported {
-            let parent = db_path_clone.parent().unwrap_or_else(|| Path::new("."));
-            let status_path = parent.join("update-status.json");
-            if let Some(slice) = updates_http::read_status_prefix(&status_path, 12000) {
-                if let Ok(event) = serde_json::from_str::<Value>(&slice) {
-                    if let Some(obj) = event.as_object() {
-                        if let Some(state_val) = obj.get("state").and_then(Value::as_str) {
-                            if matches!(state_val, "success" | "failed" | "installing" | "queued") {
-                                result["state"] = json!(state_val);
-                            }
-                        }
-                        if let Some(msg_val) = obj.get("message").and_then(Value::as_str) {
-                            let truncated: String = msg_val.chars().take(300).collect();
-                            result["message"] = json!(truncated);
-                        }
-                        if let Some(phase_val) = obj.get("phase").and_then(Value::as_str) {
-                            let phases = [
-                                "preparing", "downloading", "dependencies", "firmware", "backup",
-                                "switching", "verifying", "finishing", "success", "failed",
-                            ];
-                            if phases.contains(&phase_val) {
-                                result["phase"] = json!(phase_val);
-                            }
-                        }
-                        if let Ok(meta) = fs::metadata(&status_path) {
-                            if let Ok(mtime) = meta.modified() {
-                                if let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH) {
-                                    let mtime_secs = dur.as_secs() as i64;
-                                    result["updated_at"] = json!(updates_http::unix_to_iso(mtime_secs));
-
-                                    if let Some(started_str) = obj.get("started_at").and_then(Value::as_str) {
-                                        if let Some(start_secs) = parse_iso_to_unix(started_str) {
-                                            result["started_at"] = json!(started_str);
-                                            let current_state = result.get("state").and_then(Value::as_str).unwrap_or("idle");
-                                            let now_secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
-                                            let end_secs = if current_state == "installing" || current_state == "queued" {
-                                                now_secs
-                                            } else {
-                                                mtime_secs
-                                            };
-                                            let duration = (end_secs - start_secs).max(0);
-                                            result["duration_seconds"] = json!(duration);
-                                        }
-                                    }
-
-                                    if result.get("state").and_then(Value::as_str) == Some("installing")
-                                        && (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64 - mtime_secs) > 2100 {
-                                        result["state"] = json!("failed");
-                                        result["phase"] = json!("failed");
-                                        result["message"] = json!("Обновление давно не сообщает о ходе работы. Проверьте журнал termokontur-update.service перед повторной попыткой.");
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            let marker = parent.join("update-request");
-            let age = fs::metadata(&marker).and_then(|m| m.modified()).ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64 - d.as_secs() as i64);
-
-            if let Some(age) = age {
-                let created = updates_http::unix_to_iso(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64 - age);
-                result["history"] = json!([]);
-                result["target_revision"] = json!(null);
-                result["started_at"] = json!(created);
-                result["updated_at"] = json!(created);
-                result["duration_seconds"] = json!(age.max(0));
-                if age > 180 {
-                    result["state"] = json!("failed");
-                    result["phase"] = json!("failed");
-                    result["message"] = json!("Системная служба не забрала запрос за 3 минуты. Проверьте termokontur-update.path и termokontur-update.service. Файл запроса можно удалить только после проверки, что обновление не выполняется.");
-                } else {
-                    result["state"] = json!("queued");
-                    result["phase"] = json!("preparing");
-                    result["message"] = json!("Обновление в очереди. Ожидаем запуска.");
-                }
-            }
-        }
-        result
-    }).await.map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?;
-
+    let base_json = tokio::task::spawn_blocking(move || updates_http::status_value(&db_path)).await?;
     let mut result_obj = match base_json {
         Value::Object(map) => map,
         _ => return Ok(Json(base_json).into_response()),

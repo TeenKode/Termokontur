@@ -238,7 +238,7 @@ pub(super) async fn refresh_user(
     let db_path = state.path.clone();
     let uid_check = user_id.clone();
     let precheck = tokio::task::spawn_blocking(
-        move || -> Result<Result<(String, String), Response>, Box<dyn Error + Send + Sync>> {
+        move || -> Result<Result<(max_ui::ActiveConnection, String), Response>, Box<dyn Error + Send + Sync>> {
             let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             conn.busy_timeout(Duration::from_secs(15))?;
             let exists: bool = conn
@@ -281,12 +281,12 @@ pub(super) async fn refresh_user(
                     "Сначала настройте токен MAX",
                 )));
             }
-            Ok(Ok((active.token, cid)))
+            Ok(Ok((active, cid)))
         },
     )
     .await??;
 
-    let (max_token, chat_id) = match precheck {
+    let (expected, chat_id) = match precheck {
         Ok(pair) => pair,
         Err(resp) => return Ok(resp),
     };
@@ -297,7 +297,7 @@ pub(super) async fn refresh_user(
     let url = format!("https://platform-api2.max.ru/chats/{chat_id}");
     let resp = match client
         .get(&url)
-        .header("Authorization", &max_token)
+        .header("Authorization", &expected.token)
         .send()
         .await
     {
@@ -353,10 +353,19 @@ pub(super) async fn refresh_user(
     let uid_upd = user_id.clone();
     let profile_clone = profile.clone();
     let stored_profile = tokio::task::spawn_blocking(
-        move || -> Result<Value, Box<dyn Error + Send + Sync>> {
-            let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        move || -> Result<Result<Value, Response>, Box<dyn Error + Send + Sync>> {
+            let mut conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
             conn.busy_timeout(Duration::from_secs(15))?;
-            max_ui::remember_max_user(&conn, &profile_clone);
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            match max_ui::require_current(&tx, &expected) {
+                Ok(_) => {}
+                Err(max_ui::ConnectionError::Changed) => return Ok(Err(error(
+                    StatusCode::CONFLICT, "Подключение MAX изменилось. Повторите запрос.",
+                ))),
+                Err(err) => return Err(Box::new(err)),
+            }
+            max_ui::save_profile(&tx, &uid_upd, &profile_clone, false)?;
+            tx.commit()?;
             let (first, last, username, seen_at): (String, String, String, Option<String>) = conn
                 .query_row(
                     "SELECT first_name, last_name, username, seen_at FROM max_users WHERE user_id=?1",
@@ -381,19 +390,22 @@ pub(super) async fn refresh_user(
                 })?
                 .filter_map(|r| r.ok())
                 .collect();
-            Ok(json!({
+            Ok(Ok(json!({
                 "user_id": uid_upd,
                 "first_name": first,
                 "last_name": last,
                 "username": username,
                 "seen_at": seen_at,
                 "rooms": rooms,
-            }))
+            })))
         },
     )
     .await??;
 
-    Ok(no_store(json!({"ok": true, "profile": stored_profile})))
+    match stored_profile {
+        Ok(profile) => Ok(no_store(json!({"ok": true, "profile": profile}))),
+        Err(response) => Ok(response),
+    }
 }
 
 /// 3. PUT /api/settings/max-token

@@ -338,21 +338,23 @@ pub(crate) fn identify_bot(
     }
     let scope = format!("bot:{bot_id}");
     let old_scope = active.scope();
-    tx.execute(
-        "UPDATE max_inbox SET bot_scope=?1 WHERE bot_scope=?2",
-        params![scope, old_scope],
-    )?;
+    let digest = sha256_hex(active.token.as_bytes());
+    // Older Rust databases saved the first eight bytes of this token digest
+    // without a prefix. Only recover rows tied to the verified current token.
     let new_marker_key = format!("max_marker:{scope}");
-    let old_marker_key = format!("max_marker:{old_scope}");
-    tx.execute(
-        "INSERT OR IGNORE INTO app_state(key,value)
-         SELECT ?1,value FROM app_state WHERE key=?2",
-        params![new_marker_key, old_marker_key],
-    )?;
-    tx.execute(
-        "DELETE FROM app_state WHERE key=?1",
-        params![old_marker_key],
-    )?;
+    for previous_scope in [old_scope.as_str(), &digest[..16]] {
+        tx.execute(
+            "UPDATE max_inbox SET bot_scope=?1 WHERE bot_scope=?2",
+            params![scope, previous_scope],
+        )?;
+        let old_marker_key = format!("max_marker:{previous_scope}");
+        tx.execute(
+            "INSERT OR IGNORE INTO app_state(key,value)
+             SELECT ?1,value FROM app_state WHERE key=?2 AND value<>''",
+            params![new_marker_key, old_marker_key],
+        )?;
+        tx.execute("DELETE FROM app_state WHERE key=?1", [&old_marker_key])?;
+    }
     set_state(&tx, "max_bot_id", &bot_id)?;
     let updated = current_connection(&tx)?;
     tx.commit()?;
@@ -435,6 +437,15 @@ pub(crate) fn remember_max_user(conn: &Connection, user: &Value) {
     if uid.is_empty() || uid.chars().count() > 64 {
         return;
     }
+    let _ = save_profile(conn, &uid, user, true);
+}
+
+pub(crate) fn save_profile(
+    conn: &Connection,
+    uid: &str,
+    user: &Value,
+    update_seen: bool,
+) -> rusqlite::Result<()> {
     let profile_field = |key: &str| -> String {
         user.get(key)
             .and_then(Value::as_str)
@@ -447,16 +458,17 @@ pub(crate) fn remember_max_user(conn: &Connection, user: &Value) {
     if first.is_empty() && last.is_empty() {
         first = profile_field("name");
     }
-    let _ = conn.execute(
-        "INSERT INTO max_users(user_id, first_name, last_name, username, seen_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
+    conn.execute(
+        "INSERT INTO max_users(user_id,first_name,last_name,username,seen_at)
+         VALUES (?1,?2,?3,?4,?5)
          ON CONFLICT(user_id) DO UPDATE SET
-           first_name=COALESCE(NULLIF(excluded.first_name, ''), max_users.first_name),
-           last_name=COALESCE(NULLIF(excluded.last_name, ''), max_users.last_name),
-           username=COALESCE(NULLIF(excluded.username, ''), max_users.username),
-           seen_at=excluded.seen_at",
-        params![uid, first, last, username, utc_now_iso()],
-    );
+           first_name=COALESCE(NULLIF(excluded.first_name,''),max_users.first_name),
+           last_name=COALESCE(NULLIF(excluded.last_name,''),max_users.last_name),
+           username=COALESCE(NULLIF(excluded.username,''),max_users.username),
+           seen_at=CASE WHEN ?6 THEN excluded.seen_at ELSE max_users.seen_at END",
+        params![uid,first,last,username,utc_now_iso(),update_seen],
+    )?;
+    Ok(())
 }
 
 pub(crate) fn bind_code(
@@ -1303,6 +1315,41 @@ mod tests {
         crate::db_init::initialize(&db).unwrap();
         let conn = Connection::open(&db).unwrap();
         TempDb { dir, conn }
+    }
+
+    #[test]
+    fn profile_refresh_merges_fields_without_recording_a_visit() {
+        let db = setup_db();
+        db.conn.execute("INSERT INTO max_users VALUES('42','Anna','Test','demo','2026-01-01')", []).unwrap();
+        save_profile(&db.conn, "42", &json!({"first_name":"Updated","last_name":""}), false).unwrap();
+        let fields: (String, String, String, String) = db.conn.query_row(
+            "SELECT first_name,last_name,username,seen_at FROM max_users WHERE user_id='42'",
+            [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+        ).unwrap();
+        assert_eq!(fields, ("Updated".into(),"Test".into(),"demo".into(),"2026-01-01".into()));
+    }
+
+    #[test]
+    fn identification_preserves_only_the_recognized_legacy_queue() {
+        let mut db = setup_db();
+        replace_token(&mut db.conn, Some("test-token-for-migration")).unwrap();
+        let expected = current_connection(&db.conn).unwrap();
+        let hash = sha256_hex(expected.token.as_bytes());
+        let previous = &hash[..16];
+        db.conn.execute(
+            "INSERT INTO max_inbox(event_id,state,updated_at,bot_scope) VALUES
+             ('old-entry','complete','2026-01-01',?1),('unmatched','complete','2026-01-01','other')",
+            [previous],
+        ).unwrap();
+        set_state(&db.conn, &format!("max_marker:{previous}"), "cursor-fixture").unwrap();
+        let active = identify_bot(&mut db.conn, &expected, &json!({"user_id":57,"is_bot":true})).unwrap();
+        assert_eq!(marker(&db.conn, &active).as_deref(), Some("cursor-fixture"));
+        let scopes: (String, String) = db.conn.query_row(
+            "SELECT (SELECT bot_scope FROM max_inbox WHERE event_id='old-entry'),
+                    (SELECT bot_scope FROM max_inbox WHERE event_id='unmatched')",
+            [], |r| Ok((r.get(0)?,r.get(1)?)),
+        ).unwrap();
+        assert_eq!(scopes, ("bot:57".into(),"other".into()));
     }
 
     #[test]

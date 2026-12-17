@@ -170,32 +170,5 @@ pub(super) fn queue_notice(
     stamp: &str,
     notify: bool,
 ) -> rusqlite::Result<bool> {
-    let bot_id: Option<String> = conn
-        .query_row(
-            "SELECT value FROM app_state WHERE key='max_bot_id'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let scope = match bot_id.filter(|s| !s.is_empty()) {
-        Some(id) => format!("bot:{id}"),
-        None => {
-            let token: String = conn.query_row(
-                "SELECT value FROM settings WHERE key='max_token'",
-                [],
-                |r| r.get(0),
-            )?;
-            format!("token:{}", sha256(&token))
-        }
-    };
-    if conn.execute("INSERT OR IGNORE INTO max_inbox(event_id,state,updated_at,bot_scope) VALUES(?,'complete',?,?)",rusqlite::params![event,stamp,scope])?==0 {return Ok(false);}
-    conn.execute(
-        "INSERT INTO max_outbox(event_id,user_id,text,next_retry_at) VALUES(?,?,?,?)",
-        rusqlite::params![event, user, text, stamp],
-    )?;
-    conn.execute(
-        "INSERT INTO max_outbox_ui(event_id,delivery_mode,notify) VALUES(?,'notice',?)",
-        rusqlite::params![event, i64::from(notify)],
-    )?;
-    Ok(true)
+    crate::max_ui::queue_notice_conn(conn, event, user, text, stamp, notify)
 }

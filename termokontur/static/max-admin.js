@@ -180,6 +180,14 @@ function initMaxPairing(){
 }
 
 function initMaxToken(){
+  onOperation($("switch-polling"),"Отключаем webhook MAX…",async()=>{
+    if(!confirm("Отключить webhook MAX и перейти на Long Polling?"))return;
+    try{
+      await api("/api/settings/max-polling","POST",{});
+      await loadSettings();
+      toast("Long Polling включён");
+    }catch(error){toast(error.message,true);}
+  });
   onOperation($("max-settings-form"),"Сохраняем токен MAX…",async event=>{
     event.preventDefault();
     const value=$("setting-max-token").value.trim();

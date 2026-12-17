@@ -94,7 +94,7 @@ reuse_rust_binary() {
   install -o termokontur -g termokontur -m 0755 "$current" "$STAGE/bin/termokontur-server"
 }
 download_rust_binary() {
-  local version="$1" arch asset sha_asset base_url dl_dir
+  local version="$1" arch asset sha_asset base_url dl_dir reported
   case "$(uname -m)" in
     x86_64|amd64) arch=amd64 ;;
     aarch64|arm64) arch=arm64 ;;
@@ -120,7 +120,8 @@ download_rust_binary() {
   fi
   chown termokontur:termokontur "$dl_dir/$asset"
   chmod 0755 "$dl_dir/$asset"
-  if ! runuser -u termokontur -- "$dl_dir/$asset" --version >/dev/null 2>&1; then
+  if ! reported=$(runuser -u termokontur -- "$dl_dir/$asset" --version 2>/dev/null) || \
+     [[ "$reported" != "termokontur-server $version" ]]; then
     rm -rf -- "$dl_dir"
     return 1
   fi
@@ -310,6 +311,10 @@ PY
 )
 [[ "$CANDIDATE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]] || { echo "Invalid candidate version: $CANDIDATE_VERSION" >&2; exit 1; }
 
+bash -n "$STAGE/scripts/install-debian.sh"
+bash -n "$STAGE/scripts/termokontur-apply-update"
+bash -n "$STAGE/scripts/termokontur-run-service"
+
 record installing "Исходный код получен. Подготавливаем Rust-сервер…" downloading
 if [[ -n "${TERMOKONTUR_PREBUILT_BIN:-}" && -x "$TERMOKONTUR_PREBUILT_BIN" ]]; then
   install -d -o termokontur -g termokontur -m 0755 "$STAGE/bin"
@@ -340,7 +345,6 @@ else
   install -d -m 0755 "$STAGE/bin"
   install -o root -g root -m 0755 "$DATA/cargo-target/release/termokontur-prototype" "$STAGE/bin/termokontur-server"
 fi
-bash -n "$STAGE/scripts/install-debian.sh" "$STAGE/scripts/termokontur-apply-update" "$STAGE/scripts/termokontur-run-service"
 for unit in "${INSTALL_UNITS[@]}"; do
   [[ -f "$STAGE/deploy/systemd/$unit" ]] || { echo "Missing unit: $unit" >&2; exit 1; }
 done
