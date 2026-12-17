@@ -306,7 +306,7 @@ pub(crate) fn parse_bot_user_id(payload: &Value) -> Option<String> {
                 .map(str::to_owned)
         })?;
     let parsed: u64 = s.parse().ok()?;
-    if parsed == 0 || parsed == u64::MAX {
+    if parsed == 0 {
         return None;
     }
     Some(parsed.to_string())

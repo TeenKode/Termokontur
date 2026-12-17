@@ -128,17 +128,18 @@ pub fn run_retention_and_maintenance(db_path: &Path) -> Result<(), Box<dyn Error
         tx.commit()?;
     }
 
-    // Prune transient tables (pairing_codes, max_bind_events, reminder_deliveries, old max_outbox)
+    // Prune transient tables (pairing_codes, max_bind_events, reminder_deliveries, and MAX queues/history)
     let now_iso = utc_now_iso();
     let cutoff_45 = utc_offset_iso(-45 * 86400);
-    let cutoff_max = utc_offset_iso(-(retention_days.clamp(1, 30) * 86400));
     conn.execute("DELETE FROM pairing_codes WHERE expires_at < ?", [now_iso])?;
     conn.execute("DELETE FROM max_bind_events WHERE recorded_at < ?", [&cutoff_45])?;
     conn.execute("DELETE FROM reminder_deliveries WHERE updated_at < ?", [&cutoff_45])?;
-    conn.execute(
-        "DELETE FROM max_outbox WHERE delivered_at IS NOT NULL AND delivered_at < ?",
-        [&cutoff_max],
-    )?;
+    let max_days = if (30..=3650).contains(&retention_days) {
+        retention_days.min(30)
+    } else {
+        30
+    };
+    crate::offline_http::backups_http::prune_max_delivery(&conn, max_days)?;
 
     drop(conn);
     let _ = queue_due_reports(db_path);
@@ -336,10 +337,9 @@ pub async fn firmware_fetcher(db_path: PathBuf) {
         if zip_path.is_file() {
             return;
         }
-        if let Ok(resp) = net_ops::firmware_retry(db_path.clone()).await {
-            if resp.status().is_success() {
-                return;
-            }
+        let _ = net_ops::firmware_retry(db_path.clone()).await;
+        if zip_path.is_file() {
+            return;
         }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(21600));

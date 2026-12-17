@@ -1017,50 +1017,51 @@ async fn ensure_webhook_subscription(
     api_base: &str,
     db_path: &Path,
     expected: &max_ui::ActiveConnection,
-) -> Result<bool, max_ui::ConnectionError> {
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
     let active = {
-        let Ok(conn) = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
-            return Ok(false);
-        };
+        let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let _ = conn.busy_timeout(Duration::from_secs(15));
         max_ui::require_current(&conn, expected)?
     };
-    if active.token.is_empty() || active.webhook_url.is_empty() || active.webhook_secret.is_empty() {
+    if active.mode != "webhook"
+        || active.token.is_empty()
+        || active.webhook_url.is_empty()
+        || active.webhook_secret.is_empty()
+    {
         return Ok(false);
     }
-    let Ok(resp) = client
+    let resp = client
         .get(format!("{api_base}/subscriptions"))
         .header("Authorization", &active.token)
         .send()
-        .await
-    else {
-        return Ok(false);
-    };
-    if !resp.status().is_success() {
-        return Ok(false);
-    }
-    let Ok(body) = resp.json::<Value>().await else {
-        return Ok(false);
-    };
-    let Some(subs) = body.get("subscriptions").and_then(Value::as_array) else {
-        return Ok(false);
-    };
+        .await?
+        .error_for_status()?;
+    let body = resp.json::<Value>().await?;
+    let subs = body
+        .get("subscriptions")
+        .and_then(Value::as_array)
+        .ok_or("Invalid MAX subscriptions payload")?;
     let matching = subs.iter().find(|item| {
         item.get("url").and_then(Value::as_str) == Some(active.webhook_url.as_str())
     });
     if let Some(entry) = matching {
-        let has_callback = entry
-            .get("update_types")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| {
-                arr.iter()
-                    .any(|v| v.as_str() == Some("message_callback"))
+        let update_types = entry.get("update_types");
+        let covers_all = update_types.is_none_or(Value::is_null)
+            || update_types.and_then(Value::as_array).is_some_and(|arr| {
+                ["message_created", "bot_started", "message_callback"]
+                    .iter()
+                    .all(|req| arr.iter().any(|v| v.as_str() == Some(*req)))
             });
-        if has_callback {
-            return Ok(false);
+        if covers_all {
+            return Ok(true);
         }
     }
-    let Ok(post_resp) = client
+    {
+        let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let _ = conn.busy_timeout(Duration::from_secs(15));
+        max_ui::require_current(&conn, expected)?;
+    }
+    let post_resp = client
         .post(format!("{api_base}/subscriptions"))
         .header("Authorization", &active.token)
         .json(&json!({
@@ -1069,19 +1070,13 @@ async fn ensure_webhook_subscription(
             "secret": active.webhook_secret,
         }))
         .send()
-        .await
-    else {
-        return Ok(false);
-    };
-    if !post_resp.status().is_success() {
-        return Ok(false);
+        .await?
+        .error_for_status()?;
+    let post_body = post_resp.json::<Value>().await?;
+    if post_body.get("success").and_then(Value::as_bool) != Some(true) {
+        return Err("MAX did not accept subscription refresh".into());
     }
-    Ok(post_resp
-        .json::<Value>()
-        .await
-        .ok()
-        .and_then(|v| v.get("success").and_then(Value::as_bool))
-        == Some(true))
+    Ok(true)
 }
 
 async fn ensure_identified(
@@ -1226,12 +1221,15 @@ pub async fn run(db_path: PathBuf) -> Result<(), Box<dyn Error>> {
             {
                 let now = Instant::now();
                 if identified.generation != webhook_generation || now >= next_webhook_sync {
-                    if let Ok(verified) =
-                        ensure_webhook_subscription(&client, API, &db_path, &identified).await
-                    {
-                        webhook_generation = identified.generation.clone();
-                        next_webhook_sync =
-                            now + Duration::from_secs(if verified { 3600 } else { 120 });
+                    match ensure_webhook_subscription(&client, API, &db_path, &identified).await {
+                        Ok(verified) => {
+                            webhook_generation = identified.generation.clone();
+                            next_webhook_sync =
+                                now + Duration::from_secs(if verified { 3600 } else { 120 });
+                        }
+                        Err(_) => {
+                            next_webhook_sync = now + Duration::from_secs(120);
+                        }
                     }
                 }
                 let _ = queue_temperature_alerts(&db_path, Some(&identified));
@@ -2014,6 +2012,117 @@ mod tests {
         }
         assert_eq!(queue_temperature_alerts(&db, Some(&identified)).unwrap(), 1);
         assert_eq!(queue_temperature_alerts(&db, Some(&identified)).unwrap(), 0);
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ensure_webhook_subscription_handles_null_complete_and_refresh() {
+        use axum::{routing::get, Json as AxumJson, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "tk_bot_webhook_sub_{}_{}",
+            std::process::id(),
+            crate::auth::random_hex(4).unwrap()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("termokontur.sqlite3");
+        db_init::initialize(&db).unwrap();
+
+        let expected = max_ui::ActiveConnection {
+            token: "test-webhook-token-123456".to_owned(),
+            generation: "gen1".to_owned(),
+            bot_id: "88".to_owned(),
+            mode: "webhook".to_owned(),
+            webhook_url: "https://panel.example.ru/api/max/webhook".to_owned(),
+            webhook_secret: "secret-abc-123456789012345".to_owned(),
+        };
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute(
+                "INSERT INTO settings(key,value) VALUES('max_token',?1),('max_mode','webhook'),('max_webhook_url',?2),('max_webhook_secret',?3)",
+                params![expected.token, expected.webhook_url, expected.webhook_secret],
+            )
+            .unwrap();
+            max_ui::set_state(&conn, "max_bot_id", "88").unwrap();
+            max_ui::set_state(&conn, "max_generation", "gen1").unwrap();
+        }
+
+        let current_subs: Arc<Mutex<Value>> = Arc::new(Mutex::new(json!([])));
+        let post_calls = Arc::new(AtomicUsize::new(0));
+        let last_secret: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+
+        let s_get = current_subs.clone();
+        let s_post_cnt = post_calls.clone();
+        let s_post_sec = last_secret.clone();
+
+        let app = Router::new().route(
+            "/subscriptions",
+            get(move || {
+                let s = s_get.clone();
+                async move { AxumJson(json!({"subscriptions": *s.lock().unwrap()})) }
+            })
+            .post(move |AxumJson(body): AxumJson<Value>| {
+                let c = s_post_cnt.clone();
+                let sec = s_post_sec.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    *sec.lock().unwrap() =
+                        body["secret"].as_str().unwrap_or("").to_owned();
+                    AxumJson(json!({"success": true}))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let api_base = format!("http://{addr}");
+
+        // 1. update_types: null -> returns Ok(true) without POST.
+        *current_subs.lock().unwrap() =
+            json!([{"url": expected.webhook_url, "update_types": null}]);
+        assert!(
+            ensure_webhook_subscription(&client, &api_base, &db, &expected)
+                .await
+                .unwrap()
+        );
+        assert_eq!(post_calls.load(Ordering::SeqCst), 0);
+
+        // 2. All 3 event types present -> Ok(true) without POST.
+        *current_subs.lock().unwrap() = json!([{
+            "url": expected.webhook_url,
+            "update_types": ["message_created", "bot_started", "message_callback"]
+        }]);
+        assert!(
+            ensure_webhook_subscription(&client, &api_base, &db, &expected)
+                .await
+                .unwrap()
+        );
+        assert_eq!(post_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Missing message_callback -> refreshes with POST and preserves webhook_secret.
+        *current_subs.lock().unwrap() = json!([{
+            "url": expected.webhook_url,
+            "update_types": ["message_created", "bot_started"]
+        }]);
+        assert!(
+            ensure_webhook_subscription(&client, &api_base, &db, &expected)
+                .await
+                .unwrap()
+        );
+        assert_eq!(post_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*last_secret.lock().unwrap(), expected.webhook_secret);
 
         srv.abort();
         let _ = fs::remove_dir_all(&dir);

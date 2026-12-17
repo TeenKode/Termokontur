@@ -3,7 +3,7 @@ use axum::{
     http::{header, StatusCode},
     response::{IntoResponse, Response},
 };
-use rusqlite::{backup::Backup, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{backup::Backup, params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use std::{
     error::Error,
@@ -39,16 +39,35 @@ fn generate_filename(kind: &str) -> Result<String, Box<dyn Error + Send + Sync>>
     Ok(format!("termokontur-{kind}-{stamp}-{hex}.sqlite3"))
 }
 
+fn json_error(status: StatusCode, detail: impl Into<String>) -> Response {
+    (status, axum::Json(json!({"detail": detail.into()}))).into_response()
+}
+
 fn is_valid_backup_name(name: &str) -> bool {
     if !name.ends_with(".sqlite3") {
         return false;
+    }
+    if let Some(rest) = name.strip_prefix("pre-update-") {
+        let Some(stem) = rest.strip_suffix(".sqlite3") else {
+            return false;
+        };
+        let Some((stamp, sha)) = stem.split_once('-') else {
+            return false;
+        };
+        return stamp.len() == 16
+            && stamp
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'T' || b == b'Z')
+            && sha.len() == 40
+            && sha
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
     }
     let valid_prefixes = [
         "termokontur-manual-",
         "termokontur-auto-",
         "termokontur-import-",
         "termokontur-pre-restore-",
-        "pre-update-",
     ];
     valid_prefixes.iter().any(|p| name.starts_with(p))
 }
@@ -106,6 +125,54 @@ fn copy_database(source: &Path, dest: &Path) -> Result<(), Box<dyn Error + Send 
     let src = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     src.busy_timeout(Duration::from_secs(30))?;
     copy_conn_to_file(&src, dest)
+}
+
+fn overwrite_database(source: &Path, dest: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let src = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    src.busy_timeout(Duration::from_secs(30))?;
+    let mut dst = Connection::open_with_flags(dest, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    dst.busy_timeout(Duration::from_secs(30))?;
+    Backup::new(&src, &mut dst)?.run_to_completion(1024, Duration::ZERO, None)?;
+    Ok(())
+}
+
+struct TempDbCleanup(PathBuf);
+
+impl Drop for TempDbCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+        if let Some(s) = self.0.to_str() {
+            let _ = fs::remove_file(format!("{s}-wal"));
+            let _ = fs::remove_file(format!("{s}-shm"));
+        }
+    }
+}
+
+pub(crate) fn prune_max_delivery(conn: &Connection, days: i64) -> rusqlite::Result<()> {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let cutoff = super::updates_http::unix_to_iso(now_secs - days * 86400);
+    let history_cutoff = super::updates_http::unix_to_iso(now_secs - 180 * 86400);
+    conn.execute(
+        "DELETE FROM max_outbox WHERE delivered_at IS NOT NULL AND delivered_at < ?1",
+        params![cutoff],
+    )?;
+    conn.execute(
+        "DELETE FROM max_inbox WHERE state='complete' AND updated_at < ?1
+         AND NOT EXISTS (SELECT 1 FROM max_outbox WHERE max_outbox.event_id=max_inbox.event_id)",
+        params![cutoff],
+    )?;
+    conn.execute(
+        "DELETE FROM max_outbox WHERE event_id IN (SELECT event_id FROM max_delivery_failures WHERE failed_at < ?1)",
+        params![history_cutoff],
+    )?;
+    conn.execute(
+        "DELETE FROM notification_batches WHERE created_at < ?1",
+        params![history_cutoff],
+    )?;
+    Ok(())
 }
 
 pub(super) fn inspect(path: &Path) -> Result<(), String> {
@@ -335,64 +402,79 @@ pub(super) fn import_backup(db_path: &Path, body: &[u8]) -> Result<Response, Box
     })).into_response())
 }
 
-pub(super) fn restore(db_path: &Path, conn: &Connection, input: &serde_json::Value) -> Result<Response, Box<dyn Error + Send + Sync>> {
-    let name = match input.get("name").and_then(Value::as_str) {
-        Some(n) => n,
-        None => return Ok((StatusCode::UNPROCESSABLE_ENTITY, "Отсутствует имя резервной копии").into_response()),
+pub(super) fn restore(db_path: &Path, input: &serde_json::Value) -> Result<Response, Box<dyn Error + Send + Sync>> {
+    let Some(name) = input.get("name").and_then(Value::as_str) else {
+        return Ok(json_error(StatusCode::UNPROCESSABLE_ENTITY, "Отсутствует имя резервной копии"));
     };
-    let password = match input.get("password").and_then(Value::as_str) {
-        Some(p) => p,
-        None => return Ok((StatusCode::UNPROCESSABLE_ENTITY, "Отсутствует пароль").into_response()),
+    let Some(password) = input.get("password").and_then(Value::as_str) else {
+        return Ok(json_error(StatusCode::UNPROCESSABLE_ENTITY, "Отсутствует пароль"));
     };
 
-    let valid_password = crate::auth::verify_password(conn, "", password).unwrap_or(false);
-    if !valid_password {
-        return Ok((StatusCode::FORBIDDEN, "Неверный пароль администратора").into_response());
+    let current_epoch = {
+        let live = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        live.busy_timeout(Duration::from_secs(30))?;
+        if !crate::auth::verify_password(&live, "", password).unwrap_or(false) {
+            return Ok(json_error(StatusCode::FORBIDDEN, "Неверный пароль администратора"));
+        }
+        live.query_row("SELECT session_epoch FROM admin_account WHERE id=1", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+    };
+
+    let source_path = match validate_backup_path(db_path, name) {
+        Ok(p) => p,
+        Err(_) => return Ok(json_error(StatusCode::UNPROCESSABLE_ENTITY, "Резервная копия не найдена")),
+    };
+    if let Err(msg) = inspect(&source_path) {
+        return Ok(json_error(StatusCode::UNPROCESSABLE_ENTITY, msg));
     }
 
-    let backup_path_resolved = match validate_backup_path(db_path, name) {
-        Ok(p) => p,
-        Err((_code, _msg)) => {
-            return Ok((StatusCode::UNPROCESSABLE_ENTITY, "Резервная копия не найдена").into_response());
-        }
-    };
-
-    // Create pre-restore backup
     let folder = backup_dir(db_path)?;
+    let staged_path = folder.join(format!(".restore-{}.sqlite3", crate::auth::random_hex(6)?));
+    let _cleanup = TempDbCleanup(staged_path.clone());
+    copy_database(&source_path, &staged_path)?;
+
+    if crate::db_init::initialize(&staged_path).is_err() {
+        return Ok(json_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Не удалось обновить схему резервной копии",
+        ));
+    }
+    if let Err(msg) = inspect(&staged_path) {
+        return Ok(json_error(StatusCode::UNPROCESSABLE_ENTITY, msg));
+    }
+
+    {
+        let staged_conn = Connection::open_with_flags(&staged_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        staged_conn.busy_timeout(Duration::from_secs(30))?;
+        staged_conn.execute(
+            "UPDATE admin_account SET session_epoch=MAX(session_epoch, ?1)+1 WHERE id=1",
+            params![current_epoch],
+        )?;
+        staged_conn.execute("UPDATE sensor_devices SET restore_pending=1 WHERE token_hash IS NOT NULL", [])?;
+        staged_conn.execute(
+            "UPDATE sensor_devices SET config_restore_pending=1 WHERE hardware_id IS NOT NULL",
+            [],
+        )?;
+        let _ = staged_conn.execute("DELETE FROM sensor_boot_debug", []);
+    }
+
     let safety_name = generate_filename("pre-restore")?;
     let safety_path = folder.join(&safety_name);
     if let Err(e) = publish_backup(db_path, &safety_path, false) {
-        return Ok((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response());
+        return Ok(json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
     }
 
-    // Read session_epoch from backup
-    let backup_epoch: i64 = {
-        let uri = format!("file:{}?mode=ro", backup_path_resolved.to_string_lossy());
-        let bconn = Connection::open_with_flags(&uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)?;
-        bconn.query_row("SELECT session_epoch FROM admin_account WHERE id=1", [], |r| r.get(0)).unwrap_or(0)
-    };
-    let current_epoch: i64 = conn.query_row("SELECT session_epoch FROM admin_account WHERE id=1", [], |r| r.get(0)).unwrap_or(0);
-    let new_epoch = std::cmp::max(current_epoch, backup_epoch) + 1;
-
-    // Replace db_path using copy_database
-    if let Err(e) = copy_database(&backup_path_resolved, db_path) {
+    if let Err(e) = overwrite_database(&staged_path, db_path) {
         let _ = fs::remove_file(&safety_path);
-        return Ok((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response());
+        return Ok(json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
     }
-
-    // Open new db connection and update columns
-    let new_conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    new_conn.busy_timeout(Duration::from_secs(30))?;
-    new_conn.execute("UPDATE admin_account SET session_epoch=? WHERE id=1", rusqlite::params![new_epoch])?;
-    new_conn.execute("UPDATE sensor_devices SET restore_pending=1 WHERE token_hash IS NOT NULL", [])?;
-    new_conn.execute("UPDATE settings SET value='1' WHERE key='config_restore_pending'", [])?;
-    let _ = new_conn.execute("DELETE FROM sensor_boot_debug", []);
 
     let mut response = axum::Json(json!({
         "restored": name,
         "safety_backup": safety_name,
         "relogin_required": true
-    })).into_response();
+    }))
+    .into_response();
 
     let cookie_val = "tk_session=; Max-Age=0; Path=/; SameSite=Strict";
     if let Ok(val) = header::HeaderValue::from_str(cookie_val) {
@@ -401,55 +483,74 @@ pub(super) fn restore(db_path: &Path, conn: &Connection, input: &serde_json::Val
     Ok(response)
 }
 
-pub(super) fn prune(db_path: &Path, conn: &Connection, input: &serde_json::Value) -> Result<Response, Box<dyn Error + Send + Sync>> {
-    let password = match input.get("password").and_then(Value::as_str) {
-        Some(p) => p,
-        None => return Ok((StatusCode::UNPROCESSABLE_ENTITY, "Отсутствует пароль").into_response()),
+pub(super) fn prune(db_path: &Path, input: &serde_json::Value) -> Result<Response, Box<dyn Error + Send + Sync>> {
+    let Some(password) = input.get("password").and_then(Value::as_str) else {
+        return Ok(json_error(StatusCode::UNPROCESSABLE_ENTITY, "Отсутствует пароль"));
     };
 
-    let valid_password = crate::auth::verify_password(conn, "", password).unwrap_or(false);
-    if !valid_password {
-        return Ok((StatusCode::FORBIDDEN, "Неверный пароль администратора").into_response());
+    let retention_days: i64 = {
+        let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(Duration::from_secs(30))?;
+        if !crate::auth::verify_password(&conn, "", password).unwrap_or(false) {
+            return Ok(json_error(StatusCode::FORBIDDEN, "Неверный пароль администратора"));
+        }
+        conn.query_row(
+            "SELECT value FROM settings WHERE key='retention_days'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap_or_else(|_| "0".to_string())
+        .parse()
+        .unwrap_or(0)
+    };
+    if retention_days == 0 {
+        return Ok(json_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "В настройках отключено удаление старых измерений",
+        ));
+    }
+    if !(30..=3650).contains(&retention_days) {
+        return Ok(json_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Недопустимый срок хранения",
+        ));
     }
 
-    let retention_str: String = conn.query_row(
-        "SELECT value FROM settings WHERE key='retention_days'",
-        [],
-        |r| r.get(0),
-    ).unwrap_or_else(|_| "0".to_string());
-    let retention_days: i64 = retention_str.parse().unwrap_or(0);
-    if retention_days <= 0 {
-        return Ok((StatusCode::UNPROCESSABLE_ENTITY, "В настройках отключено удаление старых измерений").into_response());
-    }
-
-    // Create manual backup first
     let folder = backup_dir(db_path)?;
     let snapshot_name = generate_filename("manual")?;
     let snapshot_path = folder.join(&snapshot_name);
     if let Err(e) = publish_backup(db_path, &snapshot_path, true) {
-        return Ok((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response());
+        return Ok(json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
     }
 
-    let now_secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
-    let cutoff = now_secs - retention_days * 86400;
-    let cutoff_iso = super::updates_http::unix_to_iso(cutoff);
-    let cutoff_str = cutoff_iso.replace('T', " ").split('+').next().unwrap_or(&cutoff_iso).to_string();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    let cutoff_secs = now_secs - retention_days * 86400;
+    let cutoff_iso = super::updates_http::unix_to_iso(cutoff_secs);
 
     let mut write_conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     write_conn.busy_timeout(Duration::from_secs(30))?;
-    let tx = write_conn.transaction()?;
-    tx.execute("DELETE FROM readings WHERE observed_at < ?", rusqlite::params![cutoff_str])?;
-    let deleted_readings = tx.changes();
-    let _ = tx.execute("DELETE FROM sensor_records WHERE observed_at < ?", rusqlite::params![cutoff_str]);
-    let deleted_records = tx.changes();
+    let tx = write_conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let deleted_readings = tx.execute("DELETE FROM readings WHERE observed_at < ?1", params![cutoff_iso])?;
+    tx.execute(
+        "INSERT OR IGNORE INTO sensor_record_receipts
+         SELECT device_id, seq, fingerprint FROM sensor_records
+         WHERE COALESCE(measured_at, received_at) < ?1",
+        params![cutoff_secs],
+    )?;
+    tx.execute(
+        "DELETE FROM sensor_records WHERE COALESCE(measured_at, received_at) < ?1",
+        params![cutoff_secs],
+    )?;
+    prune_max_delivery(&tx, retention_days.min(30))?;
     tx.commit()?;
 
-    let total_deleted = deleted_readings + deleted_records;
-
     Ok(axum::Json(json!({
-        "deleted": total_deleted,
+        "deleted": deleted_readings,
         "backup": snapshot_name
-    })).into_response())
+    }))
+    .into_response())
 }
 
 #[cfg(test)]
@@ -463,7 +564,122 @@ mod tests {
         assert!(is_valid_backup_name("termokontur-import-20261215T120000Z-123456abcdef.sqlite3"));
         assert!(is_valid_backup_name("termokontur-pre-restore-20261215T120000Z-123456abcdef.sqlite3"));
         assert!(is_valid_backup_name("pre-update-20261215T120000Z-0123456789abcdef0123456789abcdef01234567.sqlite3"));
+        assert!(!is_valid_backup_name("pre-update-bad.sqlite3"));
         assert!(!is_valid_backup_name("termokontur-bad-20261215T120000Z-123456abcdef.sqlite3"));
+    }
+
+    #[test]
+    fn restore_validates_migrates_and_replaces_live_db_and_prune_keeps_receipts() {
+        let dir = std::env::temp_dir().join(format!(
+            "tk_backups_restore_prune_{}_{}",
+            std::process::id(),
+            crate::auth::random_hex(4).unwrap()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("termokontur.sqlite3");
+        crate::db_init::initialize(&db_path).unwrap();
+
+        let (salt, hash) = crate::auth::hash_password("TestPassword123").unwrap();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO admin_account(id,salt,password_hash,session_epoch) VALUES(1,?1,?2,5)
+                 ON CONFLICT(id) DO UPDATE SET salt=excluded.salt,password_hash=excluded.password_hash,session_epoch=excluded.session_epoch",
+                params![salt, hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO rooms(id,building,name,created_at) VALUES(1,'Корпус','101','2026-01-01T00:00:00+00:00')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sensor_devices(id,name,room_id,hardware_id,config,enrollment_until,created_at)
+                 VALUES('dev-r','Датчик',1,'hw-1','{}',0,'2026-01-01T00:00:00+00:00')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO settings(key,value) VALUES('retention_days','30')
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO readings(room_id,value,source,observed_at) VALUES(1,21.0,'manual','2020-01-01T00:00:00+00:00')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sensor_records(device_id,seq,room_id,measured_at,received_at,boot_id,uptime_s,time_quality,temperature,humidity,battery_mv,interval_s,error,fingerprint)
+                 VALUES('dev-r',1,1,1577836800,1577836800,'0123456789abcdef',10,'sntp',21.0,45.0,3900,1800,'','fp-old')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO max_inbox(event_id,state,updated_at,bot_scope) VALUES('old-evt','complete','2020-01-01T00:00:00+00:00','bot:1')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO max_outbox(event_id,user_id,text,attempts,next_retry_at,delivered_at) VALUES('old-evt','42','ok',0,'2020-01-01T00:00:00+00:00','2020-01-01T00:00:00+00:00')",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Create backup while state has reading 1 and no reading 2.
+        let bdir = backup_dir(&db_path).unwrap();
+        let backup_name = "termokontur-manual-20261215T120000Z-abcdef012345.sqlite3";
+        let backup_path = bdir.join(backup_name);
+        publish_backup(&db_path, &backup_path, true).unwrap();
+
+        // Corrupt/non-SQLite backup must be rejected before overwriting live DB.
+        let bad_name = "termokontur-manual-20261215T120001Z-abcdef012345.sqlite3";
+        fs::write(bdir.join(bad_name), b"not sqlite").unwrap();
+        let bad_resp = restore(&db_path, &json!({"name": bad_name, "password": "TestPassword123"})).unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Add another reading to live DB, then restore -> live DB returns to backup state + config_restore_pending=1 + epoch bumped.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO readings(room_id,value,source,observed_at) VALUES(1,22.5,'manual','2026-12-15T00:00:00+00:00')",
+                [],
+            )
+            .unwrap();
+        }
+        let ok_resp = restore(&db_path, &json!({"name": backup_name, "password": "TestPassword123"})).unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            let count: i64 = conn.query_row("SELECT COUNT(*) FROM readings", [], |r| r.get(0)).unwrap();
+            assert_eq!(count, 1);
+            let epoch: i64 = conn.query_row("SELECT session_epoch FROM admin_account WHERE id=1", [], |r| r.get(0)).unwrap();
+            assert_eq!(epoch, 6);
+            let pending: i64 = conn.query_row("SELECT config_restore_pending FROM sensor_devices WHERE id='dev-r'", [], |r| r.get(0)).unwrap();
+            assert_eq!(pending, 1);
+        }
+
+        // Prune removes old readings & sensor_records, keeps receipts, and prunes max_outbox/max_inbox.
+        let prune_resp = prune(&db_path, &json!({"password": "TestPassword123"})).unwrap();
+        assert_eq!(prune_resp.status(), StatusCode::OK);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            let readings_left: i64 = conn.query_row("SELECT COUNT(*) FROM readings", [], |r| r.get(0)).unwrap();
+            let records_left: i64 = conn.query_row("SELECT COUNT(*) FROM sensor_records", [], |r| r.get(0)).unwrap();
+            let receipts_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM sensor_record_receipts WHERE device_id='dev-r' AND seq=1", [], |r| r.get(0)).unwrap();
+            let outbox_left: i64 = conn.query_row("SELECT COUNT(*) FROM max_outbox WHERE event_id='old-evt'", [], |r| r.get(0)).unwrap();
+            let inbox_left: i64 = conn.query_row("SELECT COUNT(*) FROM max_inbox WHERE event_id='old-evt'", [], |r| r.get(0)).unwrap();
+            assert_eq!(readings_left, 0);
+            assert_eq!(records_left, 0);
+            assert_eq!(receipts_cnt, 1);
+            assert_eq!(outbox_left, 0);
+            assert_eq!(inbox_left, 0);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

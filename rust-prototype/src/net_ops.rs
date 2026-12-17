@@ -13,6 +13,13 @@ const GITHUB_VERSION: &str = "https://raw.githubusercontent.com/TeenKode/Termoko
 const REPOSITORY: &str = "https://github.com/TeenKode/Termokontur";
 const RELEASE_FILE: &str = "termokontur-firmware.zip";
 
+static FIRMWARE_DOWNLOAD_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
+fn firmware_lock() -> &'static tokio::sync::Mutex<()> {
+    FIRMWARE_DOWNLOAD_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 fn sha_valid(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
@@ -480,33 +487,29 @@ pub(crate) async fn fetch_firmware_cli(
 }
 
 pub(crate) async fn firmware_retry(db_path: PathBuf) -> Result<Response, Box<dyn Error + Send + Sync>> {
-    let (bytes, bundle) = match download_firmware_release(None).await {
+    let Ok(_guard) = firmware_lock().try_lock() else {
+        return Ok(Json(json!({"status": "loading"})).into_response());
+    };
+    let (bytes, _bundle) = match download_firmware_release(None).await {
         Ok(res) => res,
-        Err(detail) => {
+        Err(_) => {
             return Ok((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"detail": detail})),
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"detail": "Сервер не получил комплект. Скачайте ZIP с GitHub и загрузите его в панель."})),
             )
                 .into_response());
         }
     };
 
-    if let Err(e) = store_firmware_release(db_path, bytes).await {
+    if store_firmware_release(db_path, bytes).await.is_err() {
         return Ok((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"detail": e.to_string()})),
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"detail": "Сервер не получил комплект. Скачайте ZIP с GitHub и загрузите его в панель."})),
         )
             .into_response());
     }
 
-    let esp32_sha256 = firmware_kit::sha256(&bundle.image[firmware_kit::APP_OFFSET..]);
-    let resp_json = json!({
-        "version": bundle.version,
-        "sha256": bundle.sha256,
-        "source_commit": bundle.source_commit,
-        "esp32_sha256": esp32_sha256,
-    });
-    Ok(Json(resp_json).into_response())
+    Ok(Json(json!({"status": "ready"})).into_response())
 }
 
 #[cfg(test)]
@@ -580,5 +583,17 @@ mod tests {
                 "http://127.0.0.1:18999/termokontur-firmware.zip".to_owned()
             )]
         );
+    }
+
+    #[tokio::test]
+    async fn test_firmware_retry_returns_loading_when_lock_held() {
+        let _held = firmware_lock().lock().await;
+        let resp = firmware_retry(PathBuf::from("/tmp/unused-retry.sqlite3"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        let val: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(val, json!({"status": "loading"}));
     }
 }

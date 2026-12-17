@@ -796,10 +796,6 @@ pub(super) async fn set_max_polling(state: Snapshot) -> Result<Response, Box<dyn
 
 /// 6. POST /api/max/webhook
 pub(super) async fn webhook(state: Snapshot, headers: HeaderMap, body: Bytes) -> Response {
-    if body.len() > 65536 {
-        return error(StatusCode::PAYLOAD_TOO_LARGE, "Слишком большой webhook-запрос");
-    }
-
     let provided = headers
         .get("x-max-bot-api-secret")
         .and_then(|v| v.to_str().ok())
@@ -827,6 +823,10 @@ pub(super) async fn webhook(state: Snapshot, headers: HeaderMap, body: Bytes) ->
                 StatusCode::FORBIDDEN,
                 "Webhook не настроен или неверный секрет",
             );
+        }
+
+        if body.len() > 65536 {
+            return error(StatusCode::PAYLOAD_TOO_LARGE, "Слишком большой webhook-запрос");
         }
 
         let update_json: Value = match serde_json::from_slice::<Value>(&body) {
@@ -926,6 +926,9 @@ mod tests {
         headers.insert("X-Max-Bot-Api-Secret", "wrong-secret".parse().unwrap());
         let resp = webhook(snap.clone(), headers, Bytes::from("{}")).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let unauth_large = webhook(snap.clone(), HeaderMap::new(), Bytes::from(vec![b'a'; 65537])).await;
+        assert_eq!(unauth_large.status(), StatusCode::FORBIDDEN);
 
         let mut headers = HeaderMap::new();
         headers.insert("X-Max-Bot-Api-Secret", "my-secret".parse().unwrap());

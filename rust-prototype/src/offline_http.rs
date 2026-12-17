@@ -963,7 +963,7 @@ impl AdminWrite {
                     None => Ok(Json(result).into_response()),
                 }
             }
-            Self::BackupCreate => unreachable!(),
+            Self::BackupCreate | Self::BackupRestore | Self::MaintenancePrune => unreachable!(),
             Self::BackupDelete(name) => {
                 let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
                 backups_http::remove(Path::new(&path_str), name).map_err(|e| e.to_string().into())
@@ -971,14 +971,6 @@ impl AdminWrite {
             Self::BackupImport => {
                 let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
                 backups_http::import_backup(Path::new(&path_str), body).map_err(|e| e.to_string().into())
-            }
-            Self::BackupRestore => {
-                let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
-                backups_http::restore(Path::new(&path_str), conn, &input).map_err(|e| e.to_string().into())
-            }
-            Self::MaintenancePrune => {
-                let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
-                backups_http::prune(Path::new(&path_str), conn, &input).map_err(|e| e.to_string().into())
             }
             Self::UpdateRequest => {
                 let path_str: String = conn.query_row("PRAGMA database_list", [], |r| r.get(2))?;
@@ -1041,6 +1033,27 @@ fn admin_on_copy(state: Snapshot, headers: HeaderMap, body: Bytes, operation: Ad
     } else if matches!(operation, AdminWrite::BackupCreate) {
         tx.rollback()?;
         backups_http::create(&state.path).map_err(|e| e as Box<dyn Error>)?
+    } else if matches!(
+        operation,
+        AdminWrite::BackupRestore | AdminWrite::MaintenancePrune
+    ) {
+        let input = match room_object(&body) {
+            Ok(m) => serde_json::Value::Object(m),
+            Err(e) => {
+                tx.rollback()?;
+                return Ok(invalid(e));
+            }
+        };
+        tx.rollback()?;
+        drop(conn);
+        let resp = if matches!(operation, AdminWrite::BackupRestore) {
+            backups_http::restore(&state.path, &input).map_err(|e| e as Box<dyn Error>)?
+        } else {
+            backups_http::prune(&state.path, &input).map_err(|e| e as Box<dyn Error>)?
+        };
+        conn = Connection::open_with_flags(&state.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.busy_timeout(Duration::from_secs(15))?;
+        resp
     } else {
         let response = operation.response(&tx,&body,now,state.tls_runtime.as_deref())?;
         if response.status().is_success() { tx.commit()?; } else { tx.rollback()?; }
