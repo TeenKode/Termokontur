@@ -1041,6 +1041,11 @@ fn admin_on_copy(state: Snapshot, headers: HeaderMap, body: Bytes, operation: Ad
     } else if matches!(operation, AdminWrite::BackupCreate) {
         tx.rollback()?;
         backups_http::create(&state.path).map_err(|e| e as Box<dyn Error>)?
+    } else if matches!(operation, AdminWrite::BackupRestore) {
+        // The live router holds the exclusive write gate. SQLite's backup API
+        // needs to own its destination transaction, not contend with this one.
+        tx.rollback()?;
+        operation.response(&conn, &body, now, state.tls_runtime.as_deref())?
     } else {
         let response = operation.response(&tx,&body,now,state.tls_runtime.as_deref())?;
         if response.status().is_success() { tx.commit()?; } else { tx.rollback()?; }

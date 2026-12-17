@@ -1,12 +1,11 @@
 //! Background workers for scheduled maintenance, MQTT sync, and firmware fetching.
-use crate::offline_http::{local_time, net_ops, reports_http, updates_http};
+use crate::offline_http::{backups_http, local_time, net_ops, reports_http, updates_http};
 use crate::{sensor_mqtt, write_gate};
 use ring::digest::{digest, SHA256};
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::Value;
 use std::{
     error::Error,
-    fs,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -16,7 +15,7 @@ fn utc_now_iso() -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
-    crate::offline_http::updates_http::unix_to_iso(secs)
+    updates_http::unix_to_iso(secs)
 }
 
 fn utc_offset_iso(offset_secs: i64) -> String {
@@ -25,7 +24,7 @@ fn utc_offset_iso(offset_secs: i64) -> String {
         .unwrap_or_default()
         .as_secs() as i64
         + offset_secs;
-    crate::offline_http::updates_http::unix_to_iso(secs)
+    updates_http::unix_to_iso(secs)
 }
 
 fn sha256_hex(input: &str) -> String {
@@ -61,77 +60,17 @@ pub fn run_retention_and_maintenance(db_path: &Path) -> Result<(), Box<dyn Error
         .unwrap_or(1)
         .clamp(0, 30);
 
-    // Automatic backup if interval elapsed
-    if backup_interval_days > 0 {
-        let dir = db_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("backups");
-        let _ = fs::create_dir_all(&dir);
-        let mut auto_files: Vec<PathBuf> = fs::read_dir(&dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.ok().map(|x| x.path()))
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("termokontur-auto-") && n.ends_with(".sqlite3"))
-            })
-            .collect();
-        auto_files.sort();
-        auto_files.reverse();
-
-        let should_create = match auto_files.first().and_then(|p| fs::metadata(p).ok()).and_then(|m| m.modified().ok()) {
-            None => true,
-            Some(mtime) => SystemTime::now()
-                .duration_since(mtime)
-                .map(|d| d >= Duration::from_secs((backup_interval_days * 86400) as u64))
-                .unwrap_or(false),
-        };
-        if should_create {
-            let now_secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let stamp = utc_now_iso().replace(['-', ':'], "").replace("+0000", "Z");
-            let name = format!("termokontur-auto-{}-{:012x}.sqlite3", &stamp[..15.min(stamp.len())], now_secs);
-            let target = dir.join(name);
-            let mut dst = Connection::open(&target)?;
-            let backup = rusqlite::backup::Backup::new(&conn, &mut dst)?;
-            backup.run_to_completion(200, Duration::from_millis(10), None)?;
-            auto_files.insert(0, target);
-        }
-        for old in auto_files.into_iter().skip(backup_keep) {
-            let _ = fs::remove_file(old);
-        }
-    }
-
-    // Prune old readings/records if retention_days in 30..=3650
+    backups_http::rotate(db_path, backup_interval_days, backup_keep)?;
     if (30..=3650).contains(&retention_days) {
-        let cutoff_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64
-            - retention_days * 86400;
-        let cutoff_iso = updates_http::unix_to_iso(cutoff_secs);
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM readings WHERE observed_at < ?", [cutoff_iso])?;
-        tx.execute(
-            "INSERT OR IGNORE INTO sensor_record_receipts SELECT device_id, seq, fingerprint FROM sensor_records WHERE COALESCE(measured_at, received_at) < ?",
-            [cutoff_secs],
-        )?;
-        tx.execute(
-            "DELETE FROM sensor_records WHERE COALESCE(measured_at, received_at) < ?",
-            [cutoff_secs],
-        )?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        backups_http::prune_rows(&tx, retention_days)?;
         tx.commit()?;
     }
 
     // Prune transient tables (pairing_codes, max_bind_events, reminder_deliveries, old max_outbox)
     let now_iso = utc_now_iso();
     let cutoff_45 = utc_offset_iso(-45 * 86400);
-    let cutoff_max = utc_offset_iso(-(retention_days.clamp(1, 30) * 86400));
+    let cutoff_max = utc_offset_iso(-30 * 86400);
     conn.execute("DELETE FROM pairing_codes WHERE expires_at < ?", [now_iso])?;
     conn.execute("DELETE FROM max_bind_events WHERE recorded_at < ?", [&cutoff_45])?;
     conn.execute("DELETE FROM reminder_deliveries WHERE updated_at < ?", [&cutoff_45])?;
@@ -352,6 +291,7 @@ pub async fn firmware_fetcher(db_path: PathBuf) {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use super::*;
 
     #[test]

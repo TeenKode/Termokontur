@@ -14,6 +14,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal
 tokio-stream = "0.1"
 tz-rs = "=0.7.3"
 serde_json = "1"
+tempfile = "3"
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json"] }
 rust_xlsxwriter = "0.80"
