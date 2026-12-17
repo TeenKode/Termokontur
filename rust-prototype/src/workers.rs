@@ -1,12 +1,11 @@
 //! Background workers for scheduled maintenance, MQTT sync, and firmware fetching.
-use crate::offline_http::{local_time, net_ops, reports_http, updates_http};
+use crate::offline_http::{backups_http, local_time, net_ops, reports_http, updates_http};
 use crate::{sensor_mqtt, write_gate};
 use ring::digest::{digest, SHA256};
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::Value;
 use std::{
     error::Error,
-    fs,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -16,7 +15,7 @@ fn utc_now_iso() -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
-    crate::offline_http::updates_http::unix_to_iso(secs)
+    updates_http::unix_to_iso(secs)
 }
 
 fn utc_offset_iso(offset_secs: i64) -> String {
@@ -25,7 +24,7 @@ fn utc_offset_iso(offset_secs: i64) -> String {
         .unwrap_or_default()
         .as_secs() as i64
         + offset_secs;
-    crate::offline_http::updates_http::unix_to_iso(secs)
+    updates_http::unix_to_iso(secs)
 }
 
 fn sha256_hex(input: &str) -> String {
@@ -39,8 +38,10 @@ fn sha256_hex(input: &str) -> String {
 }
 
 fn get_setting(conn: &Connection, key: &str) -> Option<String> {
-    conn.query_row("SELECT value FROM settings WHERE key=?", [key], |r| r.get(0))
-        .ok()
+    conn.query_row("SELECT value FROM settings WHERE key=?", [key], |r| {
+        r.get(0)
+    })
+    .ok()
 }
 
 pub fn run_retention_and_maintenance(db_path: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -61,87 +62,29 @@ pub fn run_retention_and_maintenance(db_path: &Path) -> Result<(), Box<dyn Error
         .unwrap_or(1)
         .clamp(0, 30);
 
-    // Automatic backup if interval elapsed
-    if backup_interval_days > 0 {
-        let dir = db_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("backups");
-        let _ = fs::create_dir_all(&dir);
-        let mut auto_files: Vec<PathBuf> = fs::read_dir(&dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.ok().map(|x| x.path()))
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("termokontur-auto-") && n.ends_with(".sqlite3"))
-            })
-            .collect();
-        auto_files.sort();
-        auto_files.reverse();
-
-        let should_create = match auto_files.first().and_then(|p| fs::metadata(p).ok()).and_then(|m| m.modified().ok()) {
-            None => true,
-            Some(mtime) => SystemTime::now()
-                .duration_since(mtime)
-                .map(|d| d >= Duration::from_secs((backup_interval_days * 86400) as u64))
-                .unwrap_or(false),
-        };
-        if should_create {
-            let now_secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let stamp = utc_now_iso().replace(['-', ':'], "").replace("+0000", "Z");
-            let name = format!("termokontur-auto-{}-{:012x}.sqlite3", &stamp[..15.min(stamp.len())], now_secs);
-            let target = dir.join(name);
-            let mut dst = Connection::open(&target)?;
-            let backup = rusqlite::backup::Backup::new(&conn, &mut dst)?;
-            backup.run_to_completion(200, Duration::from_millis(10), None)?;
-            auto_files.insert(0, target);
-        }
-        for old in auto_files.into_iter().skip(backup_keep) {
-            let _ = fs::remove_file(old);
-        }
-    }
-
-    // Prune old readings/records if retention_days in 30..=3650
+    backups_http::rotate(db_path, backup_interval_days, backup_keep)?;
     if (30..=3650).contains(&retention_days) {
-        let cutoff_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64
-            - retention_days * 86400;
-        let cutoff_iso = updates_http::unix_to_iso(cutoff_secs);
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM readings WHERE observed_at < ?", [cutoff_iso])?;
-        tx.execute(
-            "INSERT OR IGNORE INTO sensor_record_receipts SELECT device_id, seq, fingerprint FROM sensor_records WHERE COALESCE(measured_at, received_at) < ?",
-            [cutoff_secs],
-        )?;
-        tx.execute(
-            "DELETE FROM sensor_records WHERE COALESCE(measured_at, received_at) < ?",
-            [cutoff_secs],
-        )?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        backups_http::prune_rows(&tx, retention_days)?;
         tx.commit()?;
     }
 
-    // Prune transient tables (pairing_codes, max_bind_events, reminder_deliveries, old max_outbox)
+    // Retain the release branch's MAX audit and history cleanup.
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let now_iso = utc_now_iso();
     let cutoff_45 = utc_offset_iso(-45 * 86400);
-    let cutoff_max = utc_offset_iso(-(retention_days.clamp(1, 30) * 86400));
-    conn.execute("DELETE FROM pairing_codes WHERE expires_at < ?", [now_iso])?;
-    conn.execute("DELETE FROM max_bind_events WHERE recorded_at < ?", [&cutoff_45])?;
-    conn.execute("DELETE FROM reminder_deliveries WHERE updated_at < ?", [&cutoff_45])?;
-    conn.execute(
-        "DELETE FROM max_outbox WHERE delivered_at IS NOT NULL AND delivered_at < ?",
-        [&cutoff_max],
+    tx.execute("DELETE FROM pairing_codes WHERE expires_at < ?", [now_iso])?;
+    tx.execute(
+        "DELETE FROM max_bind_events WHERE recorded_at < ?",
+        [&cutoff_45],
     )?;
+    tx.execute(
+        "DELETE FROM reminder_deliveries WHERE updated_at < ?",
+        [&cutoff_45],
+    )?;
+    backups_http::prune_max_delivery(&tx, 30)?;
+    tx.commit()?;
 
-    drop(conn);
-    let _ = queue_due_reports(db_path);
     Ok(())
 }
 
@@ -196,118 +139,200 @@ fn shift_iso_date(date: &str, delta_days: i64) -> Option<String> {
 
 fn format_report_summary(report: &Value) -> String {
     let s = &report["summary"];
-    let period = report["period"].as_str().unwrap_or("");
-    let total = s["total_rooms"].as_i64().unwrap_or(0);
-    let cold = s["cold_rooms"].as_i64().unwrap_or(0);
-    let norm = s["normal_rooms"].as_i64().unwrap_or(0);
-    let hot = s["hot_rooms"].as_i64().unwrap_or(0);
-    let missed = s["missed_rooms"].as_i64().unwrap_or(0);
-    format!(
-        "📊 Отчёт за {period}\nКабинетов: {total}\n❄️ Ниже нормы: {cold} · ✅ Норма: {norm} · 🔥 Выше нормы: {hot}\n⏳ Без замеров: {missed}"
-    )
+    let building = report["building"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Все здания");
+    let mut lines = vec![
+        "📊 Термоконтур · Сводка по температуре".to_string(),
+        format!(
+            "Период: {} — {}",
+            report["from"].as_str().unwrap_or(""),
+            report["to"].as_str().unwrap_or("")
+        ),
+        format!("Корпус: {building}"),
+    ];
+    if s["rooms_total"].as_i64().unwrap_or(0) > 0 {
+        lines.push(format!(
+            "Кабинето-дней с измерениями: {} из {} ({}%).",
+            s["rooms_measured"], s["rooms_total"], s["coverage"]
+        ));
+        lines.push(format!("Без измерений: {}.", s["missing"]));
+        if s["awaiting"].as_i64().unwrap_or(0) > 0 {
+            lines.push(format!("Ожидают выгрузку: {}.", s["awaiting"]));
+        }
+    } else {
+        lines.push("По школьному календарю замеры за этот период не требовались.".into());
+    }
+    lines.push(format!("Отклонений по среднему: {}.", s["out_of_range"]));
+    if let Some(average) = s["average"].as_f64() {
+        lines.push(format!("Средняя температура: {average} °C."));
+    }
+    for row in report["building_summary"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(8)
+    {
+        if let Some(coverage) = row["coverage"].as_f64() {
+            lines.push(format!(
+                "• {}: {coverage}% охват, {} пропусков",
+                row["building"].as_str().unwrap_or(""),
+                row["missing"]
+            ));
+        }
+    }
+    lines.push("Подробный отчёт и выгрузки Excel/PDF доступны администратору в панели.".into());
+    lines.join("\n").chars().take(1950).collect()
 }
 
-pub fn queue_due_reports(db_path: &Path) -> Result<usize, Box<dyn Error + Send + Sync>> {
-    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    let token = get_setting(&conn, "max_token").unwrap_or_default();
-    if token.is_empty() {
+fn queue_due_reports(db_path: &Path, now: i64) -> Result<usize, Box<dyn Error + Send + Sync>> {
+    let _guard = write_gate::activity(db_path)?;
+    let mut conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.busy_timeout(Duration::from_secs(15))?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    let active = crate::max_ui::current_connection(&conn)?;
+    if active.token.is_empty() {
         return Ok(0);
     }
-    let tz_name = get_setting(&conn, "timezone").unwrap_or_else(|| "Asia/Vladivostok".to_owned());
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-    let (local_date, local_hhmm, local_weekday) =
-        local_time::local_date_hhmm_weekday(&tz_name, now_secs)
-            .unwrap_or_else(|_| ("1970-01-01".to_owned(), "00:00".to_owned(), 0));
-
+    let tz = get_setting(&conn, "timezone").unwrap_or_else(|| "Asia/Vladivostok".to_owned());
+    let (date, hhmm, day) = local_time::local_date_hhmm_weekday(&tz, now)?;
     let mut stmt = conn.prepare(
-        "SELECT id, user_id, building, frequency, send_time, weekday FROM report_subscriptions WHERE enabled=1",
+        "SELECT id,user_id,building,frequency,send_time,weekday FROM report_subscriptions WHERE enabled=1",
     )?;
-    let subs: Vec<(i64, String, String, String, String, i64)> = stmt
+    let subs = stmt
         .query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
         })?
-        .filter_map(|r| r.ok())
-        .collect();
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
 
-    let bot_scope = conn
-        .query_row("SELECT value FROM app_state WHERE key='max_bot_id'", [], |r| r.get::<_, String>(0))
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "legacy".to_owned());
-
-    let mut queued = 0usize;
-    for (sid, user_id, building, freq, send_time, weekday) in subs {
-        let Some((start, end, period_key)) = due_period_for_subscription(
-            &freq,
-            &send_time,
-            weekday,
-            &local_date,
-            &local_hhmm,
-            local_weekday,
-        ) else {
-            continue;
-        };
-        let already: bool = conn
-            .query_row(
+    let mut queued = 0;
+    for (sid, user, building, freq, send_time, weekday) in subs {
+        let mut stmt = conn.prepare(
+            "SELECT first_day,last_day,period_key FROM report_waiting WHERE subscription_id=? AND last_day<?",
+        )?;
+        let mut periods = stmt
+            .query_map(params![sid, date], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
+        drop(stmt);
+        periods.extend(due_period_for_subscription(
+            &freq, &send_time, weekday, &date, &hhmm, day,
+        ));
+        for (start, end, key) in periods {
+            if conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM report_dispatches WHERE subscription_id=? AND period_key=?)",
-                params![sid, period_key],
-                |r| r.get(0),
-            )
-            .unwrap_or(false);
-        if already {
-            continue;
+                params![sid,key], |r| r.get::<_,bool>(0)
+            )? { continue; }
+            let query = std::collections::HashMap::from([
+                ("start".to_owned(), start.clone()),
+                ("end".to_owned(), end.clone()),
+            ]);
+            let Ok(report) = reports_http::build_report(&conn, &building, now, &query)? else {
+                continue;
+            };
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if crate::max_ui::current_connection(&tx)? != active {
+                break;
+            }
+            if !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM report_subscriptions
+                WHERE id=? AND enabled=1 AND user_id=? AND building=?)",
+                params![sid, user, building],
+                |r| r.get::<_, bool>(0),
+            )? {
+                continue;
+            }
+            if report["summary"]["sync_pending"].as_i64().unwrap_or(0) > 0 {
+                tx.execute("INSERT OR IGNORE INTO report_waiting(subscription_id,period_key,first_day,last_day)
+                    SELECT ?,?,?,? WHERE NOT EXISTS (
+                    SELECT 1 FROM report_dispatches WHERE subscription_id=? AND period_key=?)",
+                    params![sid,key,start,end,sid,key])?;
+                tx.commit()?;
+                continue;
+            }
+            let event = sha256_hex(&format!("report:{sid}:{key}"));
+            if tx.execute(
+                "INSERT OR IGNORE INTO report_dispatches(subscription_id,period_key,event_id)
+                VALUES(?,?,?)",
+                params![sid, key, event],
+            )? == 0
+            {
+                continue;
+            }
+            if !crate::max_ui::queue_notice_conn(
+                &tx,
+                &event,
+                &user,
+                &format_report_summary(&report),
+                &updates_http::unix_to_iso(now),
+                true,
+            )? {
+                continue;
+            }
+            tx.execute(
+                "DELETE FROM report_waiting WHERE subscription_id=? AND period_key=?",
+                params![sid, key],
+            )?;
+            tx.commit()?;
+            queued += 1;
         }
-        let mut q = std::collections::HashMap::new();
-        q.insert("start".to_owned(), start.clone());
-        q.insert("end".to_owned(), end.clone());
-        if !building.is_empty() {
-            q.insert("building".to_owned(), building.clone());
-        }
-        let Ok(Ok(report)) = reports_http::build_report(&conn, &tz_name, now_secs, &q) else {
-            continue;
-        };
-        if report["summary"]["sync_pending"].as_bool() == Some(true) {
-            continue;
-        }
-        let msg = format_report_summary(&report);
-        let event_id = sha256_hex(&format!("report:{sid}:{period_key}"));
-        let stamp = utc_now_iso();
-
-        let claim = conn.execute(
-            "INSERT OR IGNORE INTO report_dispatches(subscription_id, period_key, event_id) VALUES(?, ?, ?)",
-            params![sid, period_key, event_id],
-        )?;
-        if claim == 0 {
-            continue;
-        }
-        conn.execute(
-            "INSERT OR IGNORE INTO max_inbox(event_id, state, updated_at, bot_scope) VALUES(?1, 'complete', ?2, ?3)",
-            params![event_id, stamp, bot_scope],
-        )?;
-        conn.execute(
-            "INSERT OR IGNORE INTO max_outbox(event_id, user_id, text, attempts, next_retry_at) VALUES(?1, ?2, ?3, 0, ?4)",
-            params![event_id, user_id, msg, stamp],
-        )?;
-        conn.execute(
-            "INSERT OR IGNORE INTO max_outbox_ui(event_id, delivery_mode, notify) VALUES(?1, 'notice', 1)",
-            params![event_id],
-        )?;
-        queued += 1;
     }
     Ok(queued)
 }
 
 pub async fn scheduled_maintenance(db_path: PathBuf) {
     tokio::time::sleep(Duration::from_secs(30)).await;
-    loop {
-        let p = db_path.clone();
-        let _ = tokio::task::spawn_blocking(move || run_retention_and_maintenance(&p)).await;
-        tokio::time::sleep(Duration::from_secs(3600)).await;
-    }
+    let housekeeping = async {
+        loop {
+            let p = db_path.clone();
+            if !matches!(
+                tokio::task::spawn_blocking(move || run_retention_and_maintenance(&p)).await,
+                Ok(Ok(()))
+            ) {
+                eprintln!("Scheduled maintenance failed or paused");
+            }
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+    };
+    let reports = async {
+        let mut timer = tokio::time::interval(Duration::from_secs(60));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            timer.tick().await;
+            let p = db_path.clone();
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            let alerts_db = db_path.clone();
+            if !matches!(
+                tokio::task::spawn_blocking(move || {
+                    crate::offline_http::scheduled_alerts::queue_due_alerts(&alerts_db, now)
+                })
+                .await,
+                Ok(Ok(_))
+            ) {
+                eprintln!("Scheduled alert queue failed or paused");
+            }
+            if !matches!(
+                tokio::task::spawn_blocking(move || queue_due_reports(&p, now)).await,
+                Ok(Ok(_))
+            ) {
+                eprintln!("Scheduled report queue failed or paused");
+            }
+        }
+    };
+    tokio::join!(housekeeping, reports);
 }
 
 pub async fn sensor_mqtt_worker(db_path: PathBuf) {
@@ -318,7 +343,8 @@ pub async fn sensor_mqtt_worker(db_path: PathBuf) {
             let Ok(_guard) = write_gate::activity(&p) else {
                 return;
             };
-            let Ok(mut conn) = Connection::open_with_flags(&p, OpenFlags::SQLITE_OPEN_READ_WRITE) else {
+            let Ok(mut conn) = Connection::open_with_flags(&p, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            else {
                 return;
             };
             let _ = conn.busy_timeout(Duration::from_secs(15));
@@ -329,21 +355,30 @@ pub async fn sensor_mqtt_worker(db_path: PathBuf) {
 }
 
 pub async fn firmware_fetcher(db_path: PathBuf) {
-    let version = env!("CARGO_PKG_VERSION");
     let mut backoff = Duration::from_secs(900);
     loop {
-        let zip_path = db_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("firmware")
-            .join(format!("{version}.zip"));
-        if zip_path.is_file() {
+        let p = db_path.clone();
+        if matches!(
+            tokio::task::spawn_blocking(move || {
+                crate::offline_http::firmware_store::cached_release_for_db(&p).is_some()
+            })
+            .await,
+            Ok(true)
+        ) {
             return;
         }
-        if let Ok(resp) = net_ops::firmware_retry(db_path.clone()).await {
-            if resp.status().is_success() {
-                return;
-            }
+        let _ = net_ops::firmware_retry(db_path.clone()).await;
+        // A concurrent manual request can return 200/"loading". Recheck
+        // the validated ZIP rather than treating HTTP success as completion.
+        let p = db_path.clone();
+        if matches!(
+            tokio::task::spawn_blocking(move || {
+                crate::offline_http::firmware_store::cached_release_for_db(&p).is_some()
+            })
+            .await,
+            Ok(true)
+        ) {
+            return;
         }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(21600));
@@ -353,6 +388,56 @@ pub async fn firmware_fetcher(db_path: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduled_reports_wait_and_retry_atomically_in_the_correct_building() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("reports.sqlite3");
+        crate::db_init::initialize(&path).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("INSERT INTO settings VALUES('max_token','fixture'),('timezone','Asia/Vladivostok');
+            INSERT INTO rooms(id,building,name,created_at) VALUES
+                (1,'А','101','2025-01-01T00:00:00+00:00'),(2,'Б','201','2025-01-01T00:00:00+00:00');
+            INSERT INTO readings(room_id,value,source,observed_at) VALUES(1,25,'manual','2026-01-02T02:00:00+00:00');
+            INSERT INTO report_subscriptions(user_id,building,frequency,send_time,created_at)
+                VALUES('123','А','daily','08:00','2025-01-01T00:00:00+00:00');
+            INSERT INTO sensor_devices(id,name,room_id,enrollment_until,token_hash,config,created_at,next_send_hint)
+                VALUES('dev','sensor',1,0,'stub','{}','2025-01-01T00:00:00+00:00',unixepoch('2026-01-03 00:00:00'));").unwrap();
+        let now: i64 = conn
+            .query_row("SELECT unixepoch('2026-01-02 22:00:00')", [], |r| r.get(0))
+            .unwrap();
+        let count = |table: &str| {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(queue_due_reports(&path, now - 60).unwrap(), 0);
+        assert_eq!(queue_due_reports(&path, now).unwrap(), 0);
+        assert_eq!(count("report_waiting"), 1);
+        conn.execute_batch("UPDATE sensor_devices SET last_complete_sync=unixepoch('2026-01-02 22:00:00');
+            CREATE TRIGGER reject_outbox BEFORE INSERT ON max_outbox BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+        let next_morning = now + 20 * 3600;
+        assert!(queue_due_reports(&path, next_morning).is_err());
+        assert_eq!(count("report_dispatches"), 0);
+        assert_eq!(count("max_inbox"), 0);
+        assert_eq!(count("report_waiting"), 1);
+        conn.execute_batch("DROP TRIGGER reject_outbox").unwrap();
+        assert_eq!(queue_due_reports(&path, next_morning).unwrap(), 1);
+        assert_eq!(queue_due_reports(&path, next_morning).unwrap(), 0);
+        assert_eq!(count("report_waiting"), 0);
+        assert_eq!(count("max_outbox"), 1);
+        let text: String = conn
+            .query_row("SELECT text FROM max_outbox", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            text.contains("2026-01-02")
+                && text.contains("Корпус: А")
+                && text.contains("1 из 1")
+                && text.contains("Отклонений по среднему: 1"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn due_period_daily_and_weekly() {
@@ -384,10 +469,8 @@ mod tests {
 
     #[test]
     fn maintenance_prunes_old_readings_with_retention() {
-        let dir = std::env::temp_dir().join(format!("tk_worker_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let db = dir.join("termokontur.sqlite3");
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("termokontur.sqlite3");
         crate::db_init::initialize(&db).unwrap();
 
         let conn = Connection::open(&db).unwrap();
@@ -401,7 +484,9 @@ mod tests {
             [],
         )
         .unwrap();
-        let room_id: i64 = conn.query_row("SELECT id FROM rooms LIMIT 1", [], |r| r.get(0)).unwrap();
+        let room_id: i64 = conn
+            .query_row("SELECT id FROM rooms LIMIT 1", [], |r| r.get(0))
+            .unwrap();
         conn.execute(
             "INSERT INTO readings(room_id, value, observed_at, source, reporter) VALUES(?, 21.5, '2020-01-01T00:00:00+00:00', 'manual', '')",
             [room_id],
@@ -412,9 +497,10 @@ mod tests {
         run_retention_and_maintenance(&db).unwrap();
 
         let conn = Connection::open(&db).unwrap();
-        let cnt: i64 = conn.query_row("SELECT COUNT(*) FROM readings", [], |r| r.get(0)).unwrap();
+        let cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM readings", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(cnt, 0);
         drop(conn);
-        let _ = fs::remove_dir_all(&dir);
     }
 }

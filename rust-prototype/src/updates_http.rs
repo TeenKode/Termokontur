@@ -42,7 +42,7 @@ pub(super) fn installed_revision(db_path: &Path) -> Option<String> {
     let path = parent.join("installed-revision");
     let content = fs::read_to_string(path).ok()?;
     let revision = content.trim();
-    if revision.len() == 40 && revision.chars().all(|c| c.is_ascii_hexdigit() && c.is_ascii_lowercase()) {
+    if super::net_ops::sha_valid(revision) {
         Some(revision.to_owned())
     } else {
         None
@@ -117,8 +117,15 @@ fn parse_iso_to_unix(s: &str) -> Option<i64> {
 }
 
 pub(super) fn status(db_path: &Path) -> Result<Response, Box<dyn Error + Send + Sync>> {
+    Ok(Json(status_value(db_path)).into_response())
+}
+
+pub(super) fn status_value(db_path: &Path) -> Value {
+    status_for(db_path, supported(db_path))
+}
+
+fn status_for(db_path: &Path, is_supported: bool) -> Value {
     let revision = installed_revision(db_path);
-    let is_supported = supported(db_path);
     let version = env!("CARGO_PKG_VERSION");
 
     let mut result = json!({
@@ -137,7 +144,7 @@ pub(super) fn status(db_path: &Path) -> Result<Response, Box<dyn Error + Send + 
     });
 
     if !is_supported {
-        return Ok(Json(result).into_response());
+        return result;
     }
 
     let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
@@ -215,7 +222,7 @@ pub(super) fn status(db_path: &Path) -> Result<Response, Box<dyn Error + Send + 
                 }
 
                 if let Some(target_val) = obj.get("target_revision").and_then(Value::as_str) {
-                    if target_val.len() == 40 && target_val.chars().all(|c| c.is_ascii_hexdigit() && c.is_ascii_lowercase()) {
+                    if super::net_ops::sha_valid(target_val) {
                         result["target_revision"] = json!(target_val);
                     }
                 }
@@ -257,32 +264,22 @@ pub(super) fn status(db_path: &Path) -> Result<Response, Box<dyn Error + Send + 
         result["message"] = json!("Можно проверить наличие новой версии.");
     }
 
-    Ok(Json(result).into_response())
+    result
 }
 
 pub(super) fn request_update(db_path: &Path) -> Result<Response, Box<dyn Error + Send + Sync>> {
-    if !supported(db_path) {
+    let status = status_value(db_path);
+    if status["supported"] != true {
         return Ok(error(StatusCode::CONFLICT, "Автообновление на сервере не настроено"));
+    }
+    if matches!(status["state"].as_str(), Some("installing" | "queued")) {
+        return Ok(error(StatusCode::CONFLICT, "Обновление уже запущено"));
     }
 
     let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
     let marker_path = parent.join("update-request");
     if marker_path.is_file() {
         return Ok(error(StatusCode::CONFLICT, "Обновление уже ожидает выполнения"));
-    }
-
-    let status_path = parent.join("update-status.json");
-    if let Some(slice) = read_status_prefix(&status_path, 12000) {
-        if let Ok(event) = serde_json::from_str::<Value>(&slice) {
-            if let Some(state_val) = event.get("state").and_then(Value::as_str) {
-                if state_val == "installing" {
-                    return Ok(error(StatusCode::CONFLICT, "Обновление уже запущено"));
-                }
-                if state_val == "queued" {
-                    return Ok(error(StatusCode::CONFLICT, "Обновление уже ожидает выполнения"));
-                }
-            }
-        }
     }
 
     let mut opts = OpenOptions::new();
@@ -318,6 +315,28 @@ pub(super) fn request_update(db_path: &Path) -> Result<Response, Box<dyn Error +
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn numeric_sha_and_target_history_survive_a_stalled_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("fixture.db");
+        let sha = "a87c33168d56f42afd6022297c85601e0ea54fee";
+        let revision = tmp.path().join("installed-revision");
+        fs::write(&revision, format!("{sha}\n")).unwrap();
+        assert_eq!(installed_revision(&db).as_deref(), Some(sha));
+        let path = tmp.path().join("update-status.json");
+        fs::write(&path, json!({"state":"installing","target_revision":sha,
+            "history":[{"phase":"downloading","message":"test"}]}).to_string()).unwrap();
+        let value = status_for(&db,true);
+        assert_eq!(value["state"], "installing");
+        assert_eq!(value["target_revision"], sha);
+        assert_eq!(value["history"][0]["phase"], "downloading");
+        let past = SystemTime::now() - std::time::Duration::from_secs(STALLED_SECONDS+10);
+        fs::File::open(&path).unwrap().set_modified(past).unwrap();
+        assert_eq!(status_for(&db,true)["state"], "failed");
+        fs::write(&revision,sha.to_uppercase()).unwrap();
+        assert!(installed_revision(&db).is_none());
+    }
 
     #[test]
     fn test_not_supported() {

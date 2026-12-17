@@ -1,4 +1,4 @@
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::{error::Error, fs, path::Path, time::Duration};
 
 pub const SCHEMA_VERSION: i64 = 13;
@@ -170,7 +170,7 @@ fn migration_13(conn: &Connection, _: &str) -> Result<(), Box<dyn Error>> {
 
     if let Some(tok) = token {
         if !tok.is_empty() {
-            let scope = credential_scope(&tok);
+            let scope = crate::max_ui::credential_scope(&tok);
             conn.execute("UPDATE max_inbox SET bot_scope=?1 WHERE bot_scope=''", [&scope])?;
             conn.execute(
                 "INSERT OR IGNORE INTO app_state(key,value) SELECT ?1,value FROM app_state WHERE key='max_marker' AND value<>''",
@@ -179,17 +179,6 @@ fn migration_13(conn: &Connection, _: &str) -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
-}
-
-fn credential_scope(token: &str) -> String {
-    use ring::digest;
-    let digest = digest::digest(&digest::SHA256, token.as_bytes());
-    let bytes = digest.as_ref();
-    let mut out = String::with_capacity(16);
-    for b in &bytes[..8] {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
 }
 
 pub fn initialize(path: &Path) -> Result<(), Box<dyn Error>> {
@@ -205,44 +194,67 @@ pub fn initialize(path: &Path) -> Result<(), Box<dyn Error>> {
     conn.busy_timeout(Duration::from_secs(15))?;
     conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
 
-    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if !(0..=SCHEMA_VERSION).contains(&version) {
-        return Err(format!("Unsupported schema version: {}", version).into());
-    }
-    if version == SCHEMA_VERSION {
-        return Ok(());
-    }
+    migrate(&mut conn)
+}
 
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs()
-        .to_string();
+fn repair_legacy_report_timestamps(conn: &Connection) -> rusqlite::Result<()> {
+    // Rust 1.47.1's migration_1 stored integer Unix seconds as text in these
+    // three fields. Repair only that format, not timestamps written by Python
+    // or normal service operation. Keep schema v13 readable after rollback.
+    for (table, column, scope) in [
+        ("room_activity", "changed_at", "active=0"),
+        ("max_binding_periods", "starts_at", "1"),
+        ("app_state", "value", "key='binding_history_since'"),
+    ] {
+        let epoch = format!("CAST({column} AS INTEGER)");
+        let stamp = format!("strftime('%Y-%m-%dT%H:%M:%S+00:00', {epoch}, 'unixepoch')");
+        conn.execute(
+            &format!("UPDATE {table} SET {column}={stamp}
+                      WHERE {scope} AND {column} GLOB '[0-9]*'
+                        AND {column}=CAST({epoch} AS TEXT) AND {stamp} IS NOT NULL"),
+            [],
+        )?;
+    }
+    Ok(())
+}
 
-    let tx = conn.transaction()?;
+pub(crate) fn migrate(conn: &mut Connection) -> Result<(), Box<dyn Error>> {
+    // Web and MAX may start together. Reserve the writer before reading or
+    // repairing the schema to avoid a deferred transaction upgrade race.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let current: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-
-    type MigrationFn = fn(&Connection, &str) -> Result<(), Box<dyn Error>>;
-    let migrations: &[MigrationFn] = &[
-        migration_1,
-        migration_2,
-        migration_3,
-        migration_4,
-        migration_5,
-        migration_6,
-        migration_7,
-        migration_8,
-        migration_9,
-        migration_10,
-        migration_11,
-        migration_12,
-        migration_13,
-    ];
-
-    for (idx, migration) in migrations[current as usize..].iter().enumerate() {
-        let next_ver = current + idx as i64 + 1;
-        migration(&tx, &stamp)?;
-        tx.execute(&format!("PRAGMA user_version = {}", next_ver), [])?;
+    if !(0..=SCHEMA_VERSION).contains(&current) {
+        return Err(format!("Unsupported schema version: {}", current).into());
     }
+
+    if current < SCHEMA_VERSION {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+        let stamp = crate::offline_http::updates_http::unix_to_iso(now.as_secs() as i64);
+
+        type MigrationFn = fn(&Connection, &str) -> Result<(), Box<dyn Error>>;
+        let migrations: &[MigrationFn] = &[
+            migration_1,
+            migration_2,
+            migration_3,
+            migration_4,
+            migration_5,
+            migration_6,
+            migration_7,
+            migration_8,
+            migration_9,
+            migration_10,
+            migration_11,
+            migration_12,
+            migration_13,
+        ];
+
+        for (idx, migration) in migrations[current as usize..].iter().enumerate() {
+            let next_ver = current + idx as i64 + 1;
+            migration(&tx, &stamp)?;
+            tx.execute(&format!("PRAGMA user_version = {}", next_ver), [])?;
+        }
+    }
+    repair_legacy_report_timestamps(&tx)?;
     tx.commit()?;
     Ok(())
 }
@@ -329,6 +341,82 @@ pub fn bootstrap_settings(conn: &Connection) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_room_history_uses_iso_dates_and_survives_restart() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.execute_batch("INSERT INTO rooms(id,building,name,active,created_at)
+            VALUES(1,'A','101',0,'2025-01-01T00:00:00+00:00');
+            INSERT INTO max_bindings VALUES('person',1)").unwrap();
+        migrate(&mut conn).unwrap();
+        migrate(&mut conn).unwrap();
+        let dates: (String,String,String) = conn.query_row(
+            "SELECT changed_at,starts_at,value FROM room_activity,max_binding_periods,app_state
+             WHERE key='binding_history_since'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+        ).unwrap();
+        assert!(dates.0.contains('T') && dates.0.ends_with("+00:00"));
+        assert_eq!(dates.0, dates.1);
+        assert_eq!(dates.0, dates.2);
+        assert_eq!(conn.query_row("SELECT count(*) FROM max_binding_periods", [], |r| r.get::<_,i64>(0)).unwrap(), 1);
+    }
+
+    #[test]
+    fn repairs_existing_v13_report_dates_without_schema_bump_or_repeat_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("fixture.sqlite3");
+        initialize(&db).unwrap();
+        let conn = Connection::open(&db).unwrap();
+        let epoch = "1767830400";
+        let iso = "2026-01-08T00:00:00+00:00";
+        conn.execute_batch(
+            "DELETE FROM app_state WHERE key='binding_history_since';
+             INSERT INTO app_state VALUES('max_marker','1767830400');
+             INSERT INTO settings VALUES('timezone','UTC'),('reminder_days','0,1,2,3,4,5,6');
+             INSERT INTO rooms(id,building,name,active,created_at) VALUES
+                (1,'A','101',0,'2026-01-01T00:00:00+00:00'),
+                (2,'A','102',1,'2026-01-01T00:00:00+00:00');
+             INSERT INTO room_activity(room_id,changed_at,active)
+                VALUES(2,'2026-01-04T00:00:00+00:00',1);
+             INSERT INTO max_bindings VALUES('person',2);",
+        ).unwrap();
+        // Emulate the original v1 data import, which received .as_secs().to_string().
+        migration_1(&conn, epoch).unwrap();
+        let report = || crate::offline_http::reports_http::build_report(
+            &conn, "", 1_768_003_200, &[
+                ("start".to_owned(), "2026-01-07".to_owned()),
+                ("end".to_owned(), "2026-01-09".to_owned()),
+            ].into_iter().collect(),
+        ).unwrap().unwrap();
+
+        let before = report();
+        assert_eq!(before["summary"]["rooms_total"], 3);
+        assert_eq!(before["staff"][0]["assigned_room_days"], 3);
+        assert!(before["staff_history_since"].is_null());
+
+        initialize(&db).unwrap();
+        let after = report();
+        assert_eq!(after["summary"]["rooms_total"], 4);
+        assert_eq!(after["staff"][0]["assigned_room_days"], 2);
+        assert_eq!(after["staff_history_since"], "2026-01-08");
+        assert_eq!(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
+
+        let dates: (String, String, String, String, String) = conn.query_row(
+            "SELECT (SELECT changed_at FROM room_activity WHERE room_id=1),
+                    (SELECT changed_at FROM room_activity WHERE room_id=2),
+                    (SELECT starts_at FROM max_binding_periods),
+                    (SELECT value FROM app_state WHERE key='binding_history_since'),
+                    (SELECT value FROM app_state WHERE key='max_marker')",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        ).unwrap();
+        assert_eq!(dates, (
+            iso.into(), "2026-01-04T00:00:00+00:00".into(), iso.into(), iso.into(), epoch.into(),
+        ));
+        let mut conn = conn;
+        let changed = conn.total_changes();
+        migrate(&mut conn).unwrap();
+        assert_eq!(conn.total_changes(), changed);
+    }
 
     #[test]
     fn test_fresh_db_init_and_bootstrap() {

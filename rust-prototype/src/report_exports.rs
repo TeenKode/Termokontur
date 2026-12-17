@@ -141,6 +141,13 @@ fn build_xlsx(report: &Value) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
                     .unwrap_or_else(|| "—".into()),
             ),
             (
+                "Средняя влажность, %",
+                summary["humidity_average"]
+                    .as_f64()
+                    .map(|v| format!("{v:.2}"))
+                    .unwrap_or_else(|| "—".into()),
+            ),
+            (
                 "Минимум / максимум, °C",
                 match (summary["minimum"].as_f64(), summary["maximum"].as_f64()) {
                     (Some(a), Some(b)) => format!("{a:.2} / {b:.2}"),
@@ -244,8 +251,16 @@ fn build_xlsx(report: &Value) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
             "Отклонение",
             "Источник",
             "Время замера",
+            "Средняя влажность, %",
+            "Мин. влажность, %",
+            "Макс. влажность, %",
+            "Замеров влажности",
         ];
         setup_sheet(ws, &headers, 2)?;
+        ws.set_column_width(11, 23)?;
+        ws.set_column_width(12, 21)?;
+        ws.set_column_width(13, 21)?;
+        ws.set_column_width(14, 22)?;
         if let Some(arr) = report["room_daily"].as_array() {
             for (i, item) in arr.iter().enumerate() {
                 let r = (i + 1) as u32;
@@ -265,6 +280,10 @@ fn build_xlsx(report: &Value) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
                 ws.write_string_with_format(r, 8, report_bool(&item["out_of_range"]), tf)?;
                 write_opt_str(ws, r, 9, &item["reporter_name"], tf)?;
                 write_opt_str(ws, r, 10, &item["measured_at"], tf)?;
+                write_opt_f64(ws, r, 11, &item["humidity_average"], nf)?;
+                write_opt_f64(ws, r, 12, &item["humidity_minimum"], nf)?;
+                write_opt_f64(ws, r, 13, &item["humidity_maximum"], nf)?;
+                write_opt_i64(ws, r, 14, &item["humidity_readings"], inf)?;
             }
             if !arr.is_empty() {
                 ws.autofilter(0, 0, arr.len() as u32, (headers.len() - 1) as u16)?;
@@ -356,18 +375,20 @@ fn build_xlsx(report: &Value) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
         ws.set_name("Влажность")?;
         let headers = [
             "Дата",
-            "Корпус",
-            "Кабинет",
-            "Средняя %",
-            "Мин %",
-            "Макс %",
+            "Здание",
+            "Средняя влажность, %",
+            "Минимум, %",
+            "Максимум, %",
+            "Кабинетов с данными",
             "Замеров",
         ];
         setup_sheet(ws, &headers, 2)?;
-        if let Some(arr) = report["room_daily"].as_array() {
-            let mut r = 1u32;
-            for item in arr.iter().filter(|x| x["humidity_average"].is_number()) {
-                let i = (r - 1) as usize;
+        for (col, width) in [15, 25, 23, 16, 16, 24, 15].into_iter().enumerate() {
+            ws.set_column_width(col as u16, width)?;
+        }
+        if let Some(arr) = report["building_daily"].as_array() {
+            for (i, item) in arr.iter().enumerate() {
+                let r = (i + 1) as u32;
                 let (tf, nf, inf) = if i.is_multiple_of(2) {
                     (&text_even, &num_even, &int_even)
                 } else {
@@ -375,15 +396,14 @@ fn build_xlsx(report: &Value) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
                 };
                 write_opt_str(ws, r, 0, &item["date"], tf)?;
                 write_opt_str(ws, r, 1, &item["building"], tf)?;
-                write_opt_str(ws, r, 2, &item["room"], tf)?;
-                write_opt_f64(ws, r, 3, &item["humidity_average"], nf)?;
-                write_opt_f64(ws, r, 4, &item["humidity_minimum"], nf)?;
-                write_opt_f64(ws, r, 5, &item["humidity_maximum"], nf)?;
+                write_opt_f64(ws, r, 2, &item["humidity_average"], nf)?;
+                write_opt_f64(ws, r, 3, &item["humidity_minimum"], nf)?;
+                write_opt_f64(ws, r, 4, &item["humidity_maximum"], nf)?;
+                write_opt_i64(ws, r, 5, &item["humidity_rooms"], inf)?;
                 write_opt_i64(ws, r, 6, &item["humidity_readings"], inf)?;
-                r += 1;
             }
-            if r > 1 {
-                ws.autofilter(0, 0, r - 1, (headers.len() - 1) as u16)?;
+            if !arr.is_empty() {
+                ws.autofilter(0, 0, arr.len() as u32, (headers.len() - 1) as u16)?;
             }
         }
     }
@@ -428,15 +448,23 @@ fn build_xlsx(report: &Value) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
     {
         let ws = wb.add_worksheet();
         ws.set_name("Пропуски")?;
-        let headers = ["Дата", "Корпус", "Кабинет"];
+        let headers = ["Дата", "Здание", "Кабинет", "ID кабинета"];
         setup_sheet(ws, &headers, 1)?;
+        for (col, width) in [15, 30, 30, 17].into_iter().enumerate() {
+            ws.set_column_width(col as u16, width)?;
+        }
         if let Some(arr) = report["missing"].as_array() {
             for (i, item) in arr.iter().enumerate() {
                 let r = (i + 1) as u32;
-                let tf = if i % 2 == 0 { &text_even } else { &text_odd };
+                let (tf, inf) = if i.is_multiple_of(2) {
+                    (&text_even, &int_even)
+                } else {
+                    (&text_odd, &int_odd)
+                };
                 write_opt_str(ws, r, 0, &item["date"], tf)?;
                 write_opt_str(ws, r, 1, &item["building"], tf)?;
                 write_opt_str(ws, r, 2, &item["room"], tf)?;
+                write_opt_i64(ws, r, 3, &item["room_id"], inf)?;
             }
             if !arr.is_empty() {
                 ws.autofilter(0, 0, arr.len() as u32, (headers.len() - 1) as u16)?;
@@ -518,6 +546,16 @@ fn find_font_family() -> Option<genpdf::fonts::FontFamily<genpdf::fonts::FontDat
         }
     }
     None
+}
+
+const PDF_MISSING_LIMIT: usize = 100;
+
+fn pdf_missing_rows(report: &Value) -> impl Iterator<Item = &Value> {
+    report["missing"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(PDF_MISSING_LIMIT)
 }
 
 fn build_pdf(report: &Value) -> Result<Vec<u8>, Response> {
@@ -613,6 +651,40 @@ fn build_pdf(report: &Value) -> Result<Vec<u8>, Response> {
         doc.push(table);
     }
 
+    let mut missing = pdf_missing_rows(report).peekable();
+    if missing.peek().is_some() {
+        doc.push(elements::Break::new(0.5));
+        doc.push(
+            elements::Paragraph::new(format!(
+                "Пропуски (первые {PDF_MISSING_LIMIT}; полный список в Excel)"
+            ))
+            .styled(style::Style::new().bold()),
+        );
+        let mut table = elements::TableLayout::new(vec![2, 3, 3]);
+        table.set_cell_decorator(elements::FrameCellDecorator::new(true, true, false));
+        let mut header = table.row();
+        for title in ["Дата", "Здание", "Кабинет"] {
+            header.push_element(elements::Paragraph::new(title).styled(style::Style::new().bold()));
+        }
+        header.push().map_err(|_| pdf_generation_error())?;
+        for item in missing {
+            table
+                .row()
+                .element(elements::Paragraph::new(
+                    item["date"].as_str().unwrap_or(""),
+                ))
+                .element(elements::Paragraph::new(
+                    item["building"].as_str().unwrap_or(""),
+                ))
+                .element(elements::Paragraph::new(
+                    item["room"].as_str().unwrap_or(""),
+                ))
+                .push()
+                .map_err(|_| pdf_generation_error())?;
+        }
+        doc.push(table);
+    }
+
     doc.push(elements::Break::new(0.5));
     doc.push(
         elements::Paragraph::new("Термоконтур · Отчёт сформирован из сохранённых данных")
@@ -620,13 +692,15 @@ fn build_pdf(report: &Value) -> Result<Vec<u8>, Response> {
     );
 
     let mut out = Vec::new();
-    doc.render(&mut out).map_err(|_| {
-        error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Не удалось сформировать PDF",
-        )
-    })?;
+    doc.render(&mut out).map_err(|_| pdf_generation_error())?;
     Ok(out)
+}
+
+fn pdf_generation_error() -> Response {
+    error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Не удалось сформировать PDF",
+    )
 }
 
 pub(super) fn export_xlsx(
@@ -715,6 +789,160 @@ mod tests {
             "staff": [],
             "missing": []
         })
+    }
+
+    use std::io::{Cursor, Read, Write};
+    use std::process::{Command, Stdio};
+
+    fn read_xlsx_file(archive: &mut zip::ZipArchive<Cursor<Vec<u8>>>, name: &str) -> String {
+        let mut xml = String::new();
+        archive
+            .by_name(name)
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        xml
+    }
+
+    fn cell_value<'a>(xml: &'a str, cell: &str) -> Option<&'a str> {
+        let (_, start) = xml.split_once(&format!("<c r=\"{cell}\""))?;
+        let (attrs, body) = start.split_once('>')?;
+        if attrs.ends_with('/') {
+            return None;
+        }
+        let (body, _) = body.split_once("</c>")?;
+        let (_, value) = body.split_once("<v>")?;
+        value.split_once("</v>").map(|(v, _)| v)
+    }
+
+    fn text_cell<'a>(shared: &'a str, xml: &str, cell: &str) -> &'a str {
+        let index: usize = cell_value(xml, cell).unwrap().parse().unwrap();
+        let entry = shared.split("<si>").nth(index + 1).unwrap();
+        entry
+            .split_once("<t>")
+            .unwrap()
+            .1
+            .split_once("</t>")
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn xlsx_humidity_uses_building_days_and_preserves_room_detail() {
+        let mut report = sample_report();
+        report["summary"]["humidity_average"] = json!(45.25);
+        report["building_daily"] = json!([
+            {"date": "2026-01-01", "building": "Школа", "humidity_average": 45.25,
+             "humidity_minimum": 40.5, "humidity_maximum": 50.0,
+             "humidity_rooms": 2, "humidity_readings": 7},
+            {"date": "2026-01-02", "building": "Школа", "humidity_average": null,
+             "humidity_minimum": null, "humidity_maximum": null,
+             "humidity_rooms": 0, "humidity_readings": 0},
+            {"date": "2026-01-01", "building": "Сад", "humidity_average": 61.0,
+             "humidity_minimum": 61.0, "humidity_maximum": 61.0,
+             "humidity_rooms": 1, "humidity_readings": 3}
+        ]);
+        report["room_daily"] = json!([
+            {"date": "2026-01-01", "building": "Школа", "room": "101",
+             "humidity_average": 40.5, "humidity_minimum": 40.5,
+             "humidity_maximum": 40.5, "humidity_readings": 4},
+            {"date": "2026-01-01", "building": "Школа", "room": "102",
+             "humidity_average": 50.0, "humidity_minimum": 50.0,
+             "humidity_maximum": 50.0, "humidity_readings": 3}
+        ]);
+
+        let mut archive = zip::ZipArchive::new(Cursor::new(build_xlsx(&report).unwrap())).unwrap();
+        let workbook = read_xlsx_file(&mut archive, "xl/workbook.xml");
+        assert!(workbook.contains("<sheet name=\"Влажность\" sheetId=\"6\""));
+        let shared = read_xlsx_file(&mut archive, "xl/sharedStrings.xml");
+        let overview = read_xlsx_file(&mut archive, "xl/worksheets/sheet1.xml");
+        assert_eq!(text_cell(&shared, &overview, "A10"), "Средняя влажность, %");
+        assert_eq!(text_cell(&shared, &overview, "B10"), "45.25");
+
+        let wet = read_xlsx_file(&mut archive, "xl/worksheets/sheet6.xml");
+        assert_eq!(text_cell(&shared, &wet, "F1"), "Кабинетов с данными");
+        assert_eq!(text_cell(&shared, &wet, "A2"), "2026-01-01");
+        assert_eq!(text_cell(&shared, &wet, "B2"), "Школа");
+        for (cell, value) in [
+            ("C2", "45.25"),
+            ("D2", "40.5"),
+            ("E2", "50"),
+            ("F2", "2"),
+            ("G2", "7"),
+            ("F3", "0"),
+            ("G3", "0"),
+            ("C4", "61"),
+        ] {
+            assert_eq!(cell_value(&wet, cell), Some(value), "cell {cell}");
+        }
+        assert_eq!(text_cell(&shared, &wet, "A3"), "2026-01-02");
+        for cell in ["C3", "D3", "E3"] {
+            assert_eq!(cell_value(&wet, cell), None, "cell {cell}");
+        }
+        assert_eq!(text_cell(&shared, &wet, "B4"), "Сад");
+        assert!(!wet.contains("<row r=\"5\""));
+
+        let rooms = read_xlsx_file(&mut archive, "xl/worksheets/sheet3.xml");
+        assert_eq!(text_cell(&shared, &rooms, "C2"), "101");
+        assert_eq!(cell_value(&rooms, "L2"), Some("40.5"));
+        assert_eq!(cell_value(&rooms, "O2"), Some("4"));
+        assert_eq!(text_cell(&shared, &rooms, "C3"), "102");
+        assert_eq!(cell_value(&rooms, "L3"), Some("50"));
+    }
+
+    #[test]
+    fn missing_rooms_are_capped_in_pdf_and_complete_in_xlsx() {
+        let mut report = sample_report();
+        assert!(pdf_missing_rows(&report).next().is_none());
+        report["missing"] = json!((1..=101)
+            .map(|i| json!({
+                "date": "2026-01-02",
+                "building": "Школа",
+                "room": format!("Метка{i:03}"),
+                "room_id": i,
+            }))
+            .collect::<Vec<_>>());
+        let selected: Vec<_> = pdf_missing_rows(&report).collect();
+        assert_eq!(selected.len(), 100);
+        assert_eq!(selected[0]["room_id"], 1);
+        assert_eq!(selected[99]["room_id"], 100);
+
+        let mut archive = zip::ZipArchive::new(Cursor::new(build_xlsx(&report).unwrap())).unwrap();
+        let workbook = read_xlsx_file(&mut archive, "xl/workbook.xml");
+        assert!(workbook.contains("<sheet name=\"Пропуски\" sheetId=\"8\""));
+        let shared = read_xlsx_file(&mut archive, "xl/sharedStrings.xml");
+        let missing = read_xlsx_file(&mut archive, "xl/worksheets/sheet8.xml");
+        assert_eq!(text_cell(&shared, &missing, "D1"), "ID кабинета");
+        assert_eq!(text_cell(&shared, &missing, "C2"), "Метка001");
+        assert_eq!(text_cell(&shared, &missing, "C102"), "Метка101");
+        assert_eq!(cell_value(&missing, "D102"), Some("101"));
+
+        // Where Poppler is installed, also verify the actual rendered text across pages.
+        let pdf = build_pdf(&report).unwrap();
+        let mut reader = match Command::new("pdftotext")
+            .args(["-enc", "UTF-8", "-", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+        {
+            Ok(reader) => reader,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) => panic!("Failed to start pdftotext: {err}"),
+        };
+        reader.stdin.take().unwrap().write_all(&pdf).unwrap();
+        let output = reader.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let extracted = String::from_utf8(output.stdout).unwrap();
+        let text = extracted.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            text.contains("Пропуски (первые 100; полный список в Excel)"),
+            "{text}"
+        );
+        assert!(text.contains("2026-01-02 Школа Метка001"), "{text}");
+        for i in 1..=100 {
+            assert_eq!(text.matches(&format!("Метка{i:03}")).count(), 1, "{i}");
+        }
+        assert!(!text.contains("Метка101"));
     }
 
     #[test]

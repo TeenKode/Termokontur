@@ -44,7 +44,9 @@ jobs:
       - name: Check installers and browser script
         if: matrix.python-version == '3.11'
         run: |
-          bash -n scripts/install-debian.sh scripts/termokontur-apply-update scripts/termokontur-run-service
+          bash -n scripts/install-debian.sh
+          bash -n scripts/termokontur-apply-update
+          bash -n scripts/termokontur-run-service
           node --check termokontur/static/app.js
           node --check termokontur/static/charts.js
           node --check termokontur/static/reports.js

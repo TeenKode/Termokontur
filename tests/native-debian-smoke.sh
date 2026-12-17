@@ -99,6 +99,12 @@ if [[ "${1:-}" == "clone" ]]; then
     fi
   done
   cp -r /src/. "$destination/"
+  if [[ "${TEST_BROKEN_UPDATER:-0}" == "1" ]]; then
+    printf '\nif true; then\n' >> "$destination/scripts/termokontur-apply-update"
+  fi
+  if [[ "${TEST_BROKEN_BRIDGE:-0}" == "1" ]]; then
+    printf '\nif true; then\n' >> "$destination/scripts/termokontur-run-service"
+  fi
   if [[ "${TEST_DOWNGRADE:-0}" == "1" ]]; then
     printf '__version__ = "0.0.1"\n' > "$destination/termokontur/__init__.py"
   fi
@@ -195,7 +201,7 @@ fi
 
 # The updater must keep the live installation when the candidate is older
 # or the firmware is missing or points to another source revision.
-for broken in TEST_NO_BUNDLE TEST_WRONG_BUNDLE TEST_DOWNGRADE; do
+for broken in TEST_NO_BUNDLE TEST_WRONG_BUNDLE TEST_DOWNGRADE TEST_BROKEN_UPDATER TEST_BROKEN_BRIDGE; do
   runuser -u termokontur -- sh -c 'umask 077; printf "%040d\n" 0 > /var/lib/termokontur/installed-revision'
   runuser -u termokontur -- touch /var/lib/termokontur/update-request
   before_pid="$(cat /run/termokontur-test.pid)"
@@ -206,6 +212,9 @@ for broken in TEST_NO_BUNDLE TEST_WRONG_BUNDLE TEST_DOWNGRADE; do
   grep -q '"state": "failed"' /var/lib/termokontur/update-status.json
   if [[ "$broken" == "TEST_DOWNGRADE" ]]; then
     grep -q 'Понижение версии заблокировано' /var/lib/termokontur/update-status.json
+  elif [[ "$broken" == TEST_BROKEN_* ]]; then
+    cmp /src/scripts/termokontur-apply-update /usr/local/sbin/termokontur-apply-update
+    cmp /src/scripts/termokontur-run-service /opt/termokontur/scripts/termokontur-run-service
   else
     grep -q 'Не удалось загрузить или сохранить проверенный комплект прошивки' /var/lib/termokontur/update-status.json
   fi
@@ -227,9 +236,18 @@ cmp /tmp/tk-firmware.zip "/var/lib/termokontur/firmware/$release_version.zip"
 grep -q 'Предсобранный Rust-бинарник загружен и проверен' /var/lib/termokontur/update-status.json
 test -x /opt/termokontur/bin/termokontur-server
 test -x /opt/termokontur/scripts/termokontur-run-service
-# Exercise reuse_rust_binary on subsequent updates without rebuilding or re-downloading.
+# Request the next update through the same authenticated endpoint as the panel.
+# The fixture owns systemctl and runs its updater explicitly, so it can assert
+# the UI state between the two steps.
 runuser -u termokontur -- sh -c 'umask 077; printf "%040d\n" 0 > /var/lib/termokontur/installed-revision'
-runuser -u termokontur -- touch /var/lib/termokontur/update-request
+curl --silent --show-error --fail -c /tmp/termokontur-ci-cookies \
+  -H 'Content-Type: application/json' \
+  -d "{\"password\":\"$TERMOKONTUR_ADMIN_PASSWORD\"}" \
+  http://127.0.0.1:8092/api/login >/dev/null
+curl --silent --show-error --fail -b /tmp/termokontur-ci-cookies \
+  -H 'Content-Type: application/json' -d '{}' \
+  http://127.0.0.1:8092/api/update/request | grep -q '"state":"queued"'
+test "$(stat -c '%a' /var/lib/termokontur/update-request)" = 600
 env -u TERMOKONTUR_PREBUILT_BIN TEST_NO_BUNDLE=1 TERMOKONTUR_RELEASE_BASE_URL="http://127.0.0.1:18999" /usr/local/sbin/termokontur-apply-update
 grep -q '"state": "success"' /var/lib/termokontur/update-status.json
 grep -q 'Готовый Rust-бинарник проверен и скопирован' /var/lib/termokontur/update-status.json

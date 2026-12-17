@@ -1,55 +1,8 @@
 //! Sensor bootstrap metadata (certificate CA and sync capabilities).
 use super::*;
 
-pub(super) fn sensor_certificate(conn: &Connection) -> Result<String, Box<dyn Error + Send + Sync>> {
-    let saved: Option<String> = conn
-        .query_row(
-            "SELECT value FROM settings WHERE key = 'sensor_ca_pem'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if let Some(saved) = saved {
-        if !saved.is_empty() {
-            if saved.len() > 8000 {
-                return Err("Цепочка сертификатов превышает 8000 байт".into());
-            }
-            let raw = saved.as_bytes();
-            if raw.windows(12).any(|w| w == b"PRIVATE KEY") {
-                return Err("Invalid sensor CA chain".into());
-            }
-            let certs = if raw.windows(25).any(|w| w == b"-----BEGIN CERTIFICATE-----") {
-                openssl::x509::X509::stack_from_pem(raw)?
-            } else {
-                vec![openssl::x509::X509::from_der(raw)?]
-            };
-            if certs.is_empty() {
-                return Err("Сертификаты не найдены.".into());
-            }
-            return Ok(saved);
-        }
-    }
-    let path = std::env::var("TERMOKONTUR_SENSOR_CA_FILE").unwrap_or_default();
-    if !path.is_empty() {
-        let raw = std::fs::read(&path)?;
-        if raw.len() > 8000 || raw.windows(12).any(|w| w == b"PRIVATE KEY") {
-            return Err("Invalid sensor CA chain".into());
-        }
-        let certs = if raw.windows(25).any(|w| w == b"-----BEGIN CERTIFICATE-----") {
-            openssl::x509::X509::stack_from_pem(&raw)?
-        } else {
-            vec![openssl::x509::X509::from_der(&raw)?]
-        };
-        if certs.is_empty() {
-            return Err("Missing sensor CA certificate".into());
-        }
-        return Ok(String::from_utf8(raw)?);
-    }
-    Ok(String::new())
-}
-
-pub(super) fn bootstrap(conn: &Connection) -> Result<Response, Box<dyn Error + Send + Sync>> {
-    let certificate = match sensor_certificate(conn) {
+pub(super) fn bootstrap(conn: &Connection, runtime: Option<&TlsRuntime>) -> Result<Response, Box<dyn Error + Send + Sync>> {
+    let certificate = match tls_http::sensor_certificate(conn, runtime) {
         Ok(c) => c,
         Err(_) => {
             return Ok((
@@ -98,7 +51,7 @@ mod tests {
         )
         .unwrap();
 
-        let resp = bootstrap(&conn).unwrap();
+        let resp = bootstrap(&conn, None).unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
         assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");

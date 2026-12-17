@@ -136,7 +136,10 @@ def test_release_pointer_advances_only_after_firmware_publication():
     assert 'test "$conclusion" = success' in workflow
     assert 'gh release download "firmware-v$VERSION"' in workflow
     assert 'cmp "$download_dir/termokontur-firmware.zip" termokontur-firmware.zip' in workflow
-    assert "needs: [firmware, server-binary, browser, bundle-browser]" in workflow
+    assert "needs: [firmware, server-binary, browser, bundle-browser, rust-validation]" in workflow
+    assert "uses: ./.github/workflows/rust-prototype.yml" in workflow
+    rust = (root / ".github/workflows/rust-prototype.yml").read_text()
+    assert "  workflow_call:" in rust and "cargo test --locked" in rust
     stable_push = workflow.index('git push origin "$GITHUB_SHA:refs/heads/stable"')
     assert workflow.index("Publish the same archive over Git") < stable_push
     assert workflow.index('cmp "$download_dir/termokontur-firmware.zip" termokontur-firmware.zip') < stable_push

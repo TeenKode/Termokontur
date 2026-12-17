@@ -54,6 +54,7 @@ using sensor::Record;
 using sensor::Config;
 using sensor::State;
 using sensor::PartitionFlash;
+using sensor::ProvisionStatus;
 using sensor::valid_config;
 static constexpr gpio_num_t CHARGE_PIN = GPIO_NUM_4;
 static constexpr gpio_num_t BOOT_PIN = GPIO_NUM_9;
@@ -79,17 +80,18 @@ static std::string battery_error;
 static Config cfg{.version = 0};
 static State state;
 static sensor::StateCheckpoint state_checkpoint;
-static bool boot_count_pending = false;
 static std::string ssid, password, server, device, code, token, ca,
     sensor_type = "sht4x", setup_password, factory_ticket, dns_primary, dns_secondary;
 static std::string journal_device, journal_sensor_type;
 static bool journal_binding_corrupt = false;
+static bool journal_recovery_required = false;
 struct Runtime {
   uint32_t magic;
   uint64_t boot, uptime, next_measure;
   uint64_t next_send_uptime;
   int64_t cool_until, sleep_started_us;
   uint32_t failures;
+  sensor::WakeCounter wake_count;
   bool charging;
   bool clock_valid;
   bool pending;
@@ -99,7 +101,7 @@ struct Runtime {
 };
 // ESP-IDF runs global constructors on every wake, including Deep Sleep.
 RTC_DATA_ATTR static constinit Runtime rt{};
-static constexpr uint32_t RTC_MAGIC = 0x544b5236;
+static constexpr uint32_t RTC_MAGIC = 0x544b5237;
 static const char *rtc_state = "uninitialized";
 static const char *wake_source(esp_sleep_wakeup_cause_t cause) {
   switch (cause) {
@@ -170,7 +172,7 @@ static bool persist_state(const State &candidate) {
   const bool ok = state_checkpoint.save(candidate, [](const State &value) {
     return save_blob("state", &value, sizeof value);
   });
-  if (ok) boot_count_pending = false;
+  if (ok) rt.wake_count.committed(candidate);
   return ok;
 }
 static bool save_state() { return persist_state(state); }
@@ -206,7 +208,8 @@ static bool journal_matches(const std::string &id) {
 }
 
 static bool journal_needs_existing_device() {
-  return journal_device.empty() && (state.ack > 1 || journal_binding_corrupt);
+  return journal_device.empty() &&
+         (state.ack > 1 || journal_binding_corrupt || journal_recovery_required);
 }
 
 static bool save_journal_binding(const std::string &id, const std::string &kind,
@@ -330,10 +333,8 @@ static void stop_network() {
 }
 [[noreturn]] static void sleep_for(uint32_t seconds) {
   stop_network();
-  // Preserve the wake counter even when no measurement or sync was due.
-  // Flash sequence recovery remains mandatory before normal operation.
-  if (boot_count_pending && !save_state())
-    puts("NVS: deferred wake counter checkpoint failed");
+  // Idle wakes retain their diagnostic count in RTC; do not wear NVS
+  // solely for this counter. Sequence and ACK writes remain synchronous.
   seconds = std::max<uint32_t>(1, seconds);
   const bool charger_present = charging();
   rt.charging = rt.charging || charger_present;
@@ -532,15 +533,19 @@ static int timeout_ms() {
 }
 // ESP-IDF 5.3 supplies the transport TLS error handle through these
 // synchronous callbacks, including on failure of esp_http_client_open().
-struct HttpDiagnostic { int verify_flags = 0; };
+struct HttpDiagnostic { int verify_flags = 0; bool closing = false; };
 static esp_err_t http_diagnostic(esp_http_client_event_t *event) {
+  auto *diagnostic = static_cast<HttpDiagnostic *>(event->user_data);
+  if (diagnostic && (event->event_id == HTTP_EVENT_DISCONNECTED ||
+      (event->event_id == HTTP_EVENT_ON_HEADER && event->header_key && event->header_value &&
+       sensor::http_connection_close(event->header_key, event->header_value))))
+    diagnostic->closing = true;
   if ((event->event_id == HTTP_EVENT_ERROR ||
        event->event_id == HTTP_EVENT_DISCONNECTED) && event->data) {
     int tls_code = 0, tls_flags = 0;
     const auto error = esp_tls_get_and_clear_last_error(
         static_cast<esp_tls_error_handle_t>(event->data), &tls_code, &tls_flags);
-    if (event->user_data)
-      static_cast<HttpDiagnostic *>(event->user_data)->verify_flags |= tls_flags;
+    if (diagnostic) diagnostic->verify_flags |= tls_flags;
     if (error != ESP_OK || tls_code || tls_flags) {
       printf("TLS: transport=%s error=0x%x verify_flags=0x%x\n",
              esp_err_to_name(error), (unsigned)tls_code, (unsigned)tls_flags);
@@ -581,7 +586,8 @@ static void reset_post_client() {
 }
 static std::string post_once(const std::string &path, const std::string &body,
                              bool auth, bool replay_safe, bool &retryable,
-                             bool &transport_failed, std::string &failure) {
+                             bool &transport_failed, std::string &failure,
+                             bool *auth_rejected) {
   retryable = false;
   transport_failed = false;
   failure.clear();
@@ -678,11 +684,15 @@ static std::string post_once(const std::string &path, const std::string &body,
   const int verify_flags = post_diagnostic.verify_flags;
   const bool within_budget = request_window.remaining_us() > 0;
   if (!sensor::http_accept_response(status, complete, !result.empty(),
-                                     within_budget, verify_flags != 0)) {
+                                     within_budget, verify_flags != 0))
     result.clear();
+  // The IDF manual open/write/read path does not apply Connection: close.
+  // Keep a complete body, but do not pass a closed socket to enrollment.
+  if (!sensor::http_keep_connection(status, complete, !result.empty(), within_budget,
+                                    verify_flags != 0, post_diagnostic.closing))
     reset_post_client();
-  }
-  if (auth && status == 401 && within_budget && !verify_flags) { token.clear(); save_provision(); }
+  if (auth_rejected)
+    *auth_rejected = auth && status == 401 && within_budget && !verify_flags;
   if (result.empty()) {
     transport_failed = status <= 0;
     retryable = sensor::http_retryable(status, !body_attempted, replay_safe, verify_flags != 0);
@@ -701,7 +711,8 @@ static std::string post_once(const std::string &path, const std::string &body,
   return result;
 }
 static std::string post(const std::string &path, const std::string &body,
-                        bool auth = true) {
+                        bool auth = true, bool *auth_rejected = nullptr) {
+  if (auth_rejected) *auth_rejected = false;
   // Bootstrap is read-only; sync deduplicates immutable records by device+seq.
   // Never replay an ambiguous enrollment/proof after the body could be sent.
   const bool replay_safe = path == "/api/sensors/bootstrap" ||
@@ -722,7 +733,7 @@ static std::string post(const std::string &path, const std::string &body,
       printf("HTTPS: retry %u/3 for %s, remaining=%lld ms\n", attempt, path.c_str(),
              (long long)((deadline - esp_timer_get_time()) / 1000));
     bool retryable = false;
-    auto response = post_once(path, body, auth, replay_safe, retryable, transport_failed, failure);
+    auto response = post_once(path, body, auth, replay_safe, retryable, transport_failed, failure, auth_rejected);
     if (!response.empty()) return response;
     if (!retryable || attempt == 3) break;
     if (deadline - esp_timer_get_time() < 2000000 || charging()) break;
@@ -867,19 +878,16 @@ static bool parse_config(cJSON *j, Config &c, bool local = false) {
     c.enabled = cJSON_IsTrue(en);
   return local ? sensor::valid_local_config(c) : valid_config(c);
 }
-static bool config_from(cJSON *j) {
-  Config c = cfg;
-  if (parse_config(j, c) && c.version >= cfg.version && !sensor::same_config(c, cfg)) {
+static bool apply_server_config(const Config &candidate) {
+  return sensor::accept_config(cfg, candidate, [](const Config &c) {
     if (!save_blob("config", &c, sizeof c)) {
       last_error = "config_save_failed";
       return false;
     }
     rt.next_measure = sensor::reschedule_measurement(rt.next_measure, uptime_now(),
         cfg.measure_s, c.measure_s, cfg.enabled, c.enabled);
-    cfg = c;
     return true;
-  }
-  return false;
+  });
 }
 // A provisioning intent is stored inside the existing CRC-protected
 // provision blob, avoiding an extra copy of the potentially large CA chain.
@@ -912,22 +920,22 @@ static bool finish_provision_intent(cJSON *j) {
   if (ok) { cfg = candidate; state = next; }
   return ok;
 }
-static bool recover_provision_intent() {
+static ProvisionStatus recover_provision_intent() {
   size_t size = 0;
   const auto err = nvs_get_blob(nv, "provision", nullptr, &size);
-  if (err == ESP_ERR_NVS_NOT_FOUND) return true;
-  if (err != ESP_OK || size < 9 || size > 12000) return false;
+  if (err == ESP_ERR_NVS_NOT_FOUND) return ProvisionStatus::absent;
+  if (err != ESP_OK || size < 9 || size > 12000) return ProvisionStatus::invalid;
   std::vector<char> payload(size - 8);
   const int result = load_blob("provision", payload.data(), payload.size());
-  if (result != 1 || payload.back() != '\0') return false;
+  if (result != 1 || payload.back() != '\0') return ProvisionStatus::invalid;
   auto *j = cJSON_ParseWithLengthOpts(payload.data(), payload.size(), nullptr, true);
   if (!sensor::provision_recovery_allowed(false, true, result, cJSON_IsObject(j))) {
     cJSON_Delete(j);
-    return false;
+    return ProvisionStatus::invalid;
   }
   const bool ok = finish_provision_intent(j);
   cJSON_Delete(j);
-  return ok;
+  return ok ? ProvisionStatus::ready : ProvisionStatus::invalid;
 }
 static void add_config_json(cJSON *j, const Config &c) {
 #define PUT(field) num(j, #field, c.field)
@@ -979,14 +987,17 @@ static bool identity_authenticate() {
     last_error = journal_matches(id) ? "journal_owner_save_failed" : "journal_owner_mismatch";
     return false;
   }
-  device = id; token = credential;
+  const auto previous_device = device;
+  device = id;
   auto ticket = factory_ticket; factory_ticket.clear();
-  if (save_provision()) return true;
-  factory_ticket = ticket; token.clear();
+  if (sensor::commit_credential(token, credential, save_provision)) return true;
+  factory_ticket = ticket;
+  device = previous_device;
+  last_error = "credential_save_failed";
   return false;
 }
-static bool enroll() {
-  if (!token.empty())
+static bool enroll(bool renew = false) {
+  if (!renew && !token.empty())
     return true;
   if (code.empty()) return identity_authenticate();
   if (device.empty() || !save_journal_binding(device, sensor_type)) {
@@ -1012,12 +1023,9 @@ static bool enroll() {
   cJSON_Delete(j);
   if (!sensor::serial::lower_hex(t, 64))
     return false;
-  token = t;
-  if (!save_provision()) {
-    token.clear();
-    return false;
-  }
-  return true;
+  if (sensor::commit_credential(token, t, save_provision)) return true;
+  last_error = "credential_save_failed";
+  return false;
 }
 // Return true when the assignment should get another full radio window.
 static bool ota(cJSON *meta, uint16_t mv) {
@@ -1220,6 +1228,7 @@ static bool accept_remote_boot(cJSON *command, double server_now) {
 struct SyncProgress {
   bool advanced = false;
   bool ota_deferred = false;
+  bool config_failed = false;
 };
 
 static bool sync(sensor::Journal &journal, uint16_t mv, bool time_prepared,
@@ -1243,7 +1252,7 @@ static bool sync(sensor::Journal &journal, uint16_t mv, bool time_prepared,
     return false;
   }
   uint64_t cursor = state.ack;
-  bool replaying = false;
+  bool replaying = false, renewed = false;
   // The journal is scanned before measurement and maintained by its sole
   // writer. Each transmitted record is still checked against its Flash CRC.
   for (int page = 0; page < 64 && available(); page++) {
@@ -1311,7 +1320,12 @@ static bool sync(sensor::Journal &journal, uint16_t mv, bool time_prepared,
     if (journal_end) cJSON_AddBoolToObject(j, "journal_end", true);
     auto body = stringify(j);
     cJSON_Delete(j);
-    auto response = post("/api/sensors/devices/" + device + "/sync", body);
+    const auto path = "/api/sensors/devices/" + device + "/sync";
+    const auto prior_error = last_error;
+    auto response = sensor::sync_with_renewal(renewed,
+        [&](bool &rejected) { return post(path, body, true, &rejected); },
+        [] { return available() && enroll(true); });
+    if (!response.empty()) last_error = prior_error;
     j = parse_server_json(response);
     if (!j) {
       if (!response.empty()) last_error = "invalid_sync_response";
@@ -1375,7 +1389,11 @@ static bool sync(sensor::Journal &journal, uint16_t mv, bool time_prepared,
       cJSON_Delete(j);
       return false;
     }
-    config_from(config_node);
+    if (!apply_server_config(candidate)) {
+      progress.config_failed = true;
+      cJSON_Delete(j);
+      return false; // The ACK is durable; retry from the updated cursor.
+    }
     if (!code.empty()) {
       code.clear();
       save_provision();
@@ -1799,6 +1817,7 @@ static void serial_command(const CommandSpec &spec, cJSON *request, cJSON *out,
       break;
     }
     num(out, "protocol", 1);
+    add(out, "mode", session.setup ? "setup" : "wake");
     add(out, "public_key", sensor::identity::public_key());
     add(out, "fingerprint", sensor::identity::fingerprint());
     add(out, "hardware_id", sensor::identity::hardware_id());
@@ -2363,39 +2382,50 @@ extern "C" void app_main() {
     sleep_for(3600);
   }
   if (loaded == 1) state_checkpoint.loaded(state);
-  int config_loaded = load_blob("config", &cfg, sizeof cfg);
-  if (config_loaded < 0 || !sensor::valid_local_config(cfg)) {
+  const int config_loaded = load_blob("config", &cfg, sizeof cfg);
+  const bool config_ok = config_loaded >= 0 && sensor::valid_local_config(cfg);
+  if (!config_ok) {
     printf("Config invalid; using defaults\n");
     cfg = Config{.version = 0};
   }
   load_journal_binding();
-  setup_repair_mode = !recover_provision_intent();
+  // Do not let a pending image overwrite an unreadable owner during recovery.
+  const auto provision = pending && journal_binding_corrupt
+      ? ProvisionStatus::invalid : recover_provision_intent();
+  setup_repair_mode = provision == ProvisionStatus::invalid;
   if (setup_repair_mode) puts("SETUP: configuration unreadable; use USB recovery");
+  bool provisioned = false;
   if (pending) {
-    const auto *datalog = esp_partition_find_first(
-        ESP_PARTITION_TYPE_DATA, (esp_partition_subtype_t)0x40, "datalog");
-    bool storage_ok = false;
-    if (datalog) {
+    const auto check_storage = [&] {
+      if (setup_repair_mode) return false;
+      Config stored{};
+      const int final_read = load_blob("config", &stored, sizeof stored);
+      if (!sensor::ota_config_ready(config_loaded, final_read, stored, cfg)) return false;
+      if (provision == ProvisionStatus::ready) {
+        provisioned = load_provision();
+        if (!provisioned || !sensor::serial::provision_device_id(device)) return false;
+      }
+      const auto *datalog = esp_partition_find_first(
+          ESP_PARTITION_TYPE_DATA, (esp_partition_subtype_t)0x40, "datalog");
+      if (!datalog) return false;
       PartitionFlash flash(datalog);
       sensor::Journal journal(flash);
+      if (!journal.scan()) return false;
       uint64_t next = state.next;
-      if (journal.scan()) {
-        const auto newest = journal.entries().empty() ? 0 : journal.entries().back().seq;
-        storage_ok = sensor::recover_next(state.ack, next, newest);
-        if (storage_ok && next != state.next) storage_ok = save_next_sequence(next);
-      }
-    }
-    if (!storage_ok) {
-      puts("OTA: local storage self-test failed; requesting rollback");
-      const auto err = esp_ota_mark_app_invalid_rollback_and_reboot();
-      printf("OTA: rollback returned %s\n", esp_err_to_name(err));
+      const auto newest = journal.entries().empty() ? 0 : journal.entries().back().seq;
+      if (!sensor::recover_next(state.ack, next, newest) ||
+          !sensor::ota_setup_ready(provision, journal_binding_corrupt,
+                                   journal_device, device, state.ack, next))
+        return false;
+      return next == state.next || save_next_sequence(next);
+    };
+    const auto confirm = [] {
+      const auto err = esp_ota_mark_app_valid_cancel_rollback();
+      if (err != ESP_OK) printf("OTA: confirmation failed: %s\n", esp_err_to_name(err));
+      return err == ESP_OK;
+    };
+    if (!sensor::verify_pending_image(check_storage, confirm, rollback_pending))
       sleep_for(3600);
-    }
-    const auto err = esp_ota_mark_app_valid_cancel_rollback();
-    if (err != ESP_OK) {
-      printf("OTA: confirmation failed: %s\n", esp_err_to_name(err));
-      sleep_for(3600);
-    }
     puts("OTA: local storage self-test passed; image confirmed");
     State confirmed = state;
     confirmed.ota_failures = 0;
@@ -2416,7 +2446,14 @@ extern "C" void app_main() {
                             std::max<int64_t>(0, rt.cool_until)))
     sleep_for(
         std::min((int64_t)cfg.measure_s, rt.cool_until - (int64_t)rt.uptime));
-  bool provisioned = !setup_repair_mode && load_provision();
+  if (!pending && !setup_repair_mode) provisioned = load_provision();
+  // Before importing a seed or offering automatic onboarding, recover any
+  // committed Flash tail. An unreadable journal must not look like a new board.
+  if (!provisioned && journal_device.empty()) {
+    const bool readable = setup_journal_is_current();
+    journal_recovery_required = sensor::orphaned_archive(provisioned, false, readable,
+                                                         state.next, rt.pending);
+  }
   if (provisioned && (!device.empty() || !journal_needs_existing_device())) {
     if (!save_journal_binding(device, sensor_type)) setup_repair_mode = true;
   } else if (journal_needs_existing_device()) setup_repair_mode = true;
@@ -2540,10 +2577,7 @@ extern "C" void app_main() {
   if (state.next != previous_next)
     printf("Recovered next sequence from committed journal: %llu -> %llu\n",
            (unsigned long long)previous_next, (unsigned long long)state.next);
-  if (state.boots != UINT32_MAX) {
-    ++state.boots;
-    boot_count_pending = true;
-  }
+  rt.wake_count.advance(state);
   // A recovered cursor must be made durable immediately. Otherwise fold
   // the diagnostic wake counter into the next measurement/ACK checkpoint.
   if (state.next != previous_next && !save_state())
@@ -2564,7 +2598,7 @@ extern "C" void app_main() {
   if (charging()) sleep_for(cfg.measure_s);
   if (console.action == ConsoleAction::reboot) {
     stop_network();
-    if (boot_count_pending && !save_state())
+    if (rt.wake_count.pending && !save_state())
       puts("NVS: deferred wake counter checkpoint failed");
     sensor::serial::flush();
     if (usb_serial_jtag_is_connected()) vTaskDelay(pdMS_TO_TICKS(100));
@@ -2721,9 +2755,12 @@ extern "C" void app_main() {
         next_interval = std::min<uint32_t>(next_interval, 300);
       rt.ota_followup = progress.ota_deferred;
     }
-    const auto updated = sensor::after_send({rt.next_send_uptime, rt.failures}, advance_send,
-        ok || progress.advanced,
-        uptime_now(), cfg.send_s, next_interval, last_error == "authorization_pending" || !factory_ticket.empty(), esp_random());
+    const sensor::SendSchedule prior{rt.next_send_uptime, rt.failures};
+    const auto updated = progress.config_failed
+        ? sensor::after_config_failure(prior, advance_send, uptime_now(), cfg.send_s, esp_random())
+        : sensor::after_send(prior, advance_send, ok || progress.advanced,
+            uptime_now(), cfg.send_s, next_interval,
+            last_error == "authorization_pending" || !factory_ticket.empty(), esp_random());
     rt.next_send_uptime = updated.next;
     rt.failures = updated.failures;
     printf("TK SYNC result=%s ack_seq=%llu next_seq=%llu next_send=%llu error=%s\n",

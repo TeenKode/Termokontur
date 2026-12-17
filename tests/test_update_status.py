@@ -104,3 +104,23 @@ def test_availability_requires_a_version_at_least_as_new_as_installed(
     assert result["latest_version"] == stable_version
     if available is False:
         assert "новее стабильной" in result["message"]
+
+
+def test_immediately_consumed_update_request_is_still_queued(admin, monkeypatch, tmp_path):
+    marker = enable_updater(monkeypatch, tmp_path) / "update-request"
+    real_open = os.open
+    consumed = []
+
+    def consume(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if path == marker and flags & os.O_CREAT:
+            consumed.append(os.fstat(fd).st_mode & 0o777)
+            marker.unlink()
+        return fd
+
+    monkeypatch.setattr(os, "open", consume)
+    result = admin.post("/api/update/request", json={})
+    assert result.status_code == 200
+    assert result.json()["state"] == "queued"
+    assert consumed == [0o600]
+    assert not marker.exists()

@@ -157,7 +157,7 @@ test("service USB rejects wrong board, wrong layout, corrupt bundle and failed w
   [{tableHash:"wrong"}, "0123456789ab", /Разметка/, ["layout","disconnect"]],
   [{chip:"ESP32-S3"}, "0123456789ab", /ESP32-C3/, ["disconnect"]],
   [{size:2048}, "0123456789ab", /Flash/, ["disconnect"]],
-  [{fail:true}, "0123456789ab", /write failed/, ["layout","write","disconnect"]]
+  [{fail:true}, "0123456789ab", /повторной записи по USB.*write failed/, ["layout","write","disconnect"]]
  ]){
   const lib=serviceSdk(options);
   await assert.rejects(flashExisting({},image,metadata,{sdk:lib,expectedHardware:hardware}),pattern);
@@ -168,4 +168,72 @@ test("service USB rejects wrong board, wrong layout, corrupt bundle and failed w
  const bad=bytes.slice();bad[0x8000+5]=0;
  await assert.rejects(flashExisting({},bad.buffer,await metadataFor(bad.buffer),{sdk:lib,expectedHardware:"0123456789ab"}),/таблица разделов/);
  assert.deepEqual(lib.calls,[]);
+});
+
+test('a stuck USB write is bounded, releases the port, and permits a fresh connection',async()=>{
+ const {SensorSerial}=await module_();
+ for(const how of ['silent','early-reply','disconnect','close']){
+  let receive,locked=false,aborts=0,releases=0,opens=0,closed=0,started;
+  const active=new Promise(resolve=>started=resolve);
+  const p={
+   async open(){
+    ++opens;
+    if(opens>1){
+     const fresh=port((req,send)=>send({id:req.id,protocol:1}));
+     this.readable=fresh.readable;this.writable=fresh.writable;return;
+    }
+    this.readable=new ReadableStream({start(c){receive=c;}});
+    this.writable={getWriter(){
+     assert.equal(locked,false);locked=true;
+     return {
+      write(bytes){
+       if(how==='early-reply'){
+        const request=JSON.parse(new TextDecoder().decode(bytes).trim().slice(6));
+        receive.enqueue(enc.encode('TKRPC '+JSON.stringify({id:request.id})+'\n'));
+       }
+       started();
+       return new Promise(()=>{});
+      },
+      abort(){aborts++;return new Promise(()=>{});},
+      releaseLock(){assert.equal(locked,true);releases++;locked=false;}
+     };
+    }};
+   },
+   async setSignals(){},
+   async close(){if(locked||this.readable.locked)throw Error('locked');closed++;}
+  };
+  let serial=new SensorSerial(p,30);await serial.open();
+  const failure=assert.rejects(serial.request('hello'),/Нет ответа платы|USB-соединение закрыто/);
+  await active;
+  if(how==='disconnect')receive.close();
+  if(how==='close')await serial.close();
+  await failure;
+  assert.equal(serial.pending.size,0);
+  await serial.close();
+  assert.deepEqual([aborts,releases,closed],[1,1,1]);
+  serial=new SensorSerial(p,100);await serial.open();
+  assert.equal((await serial.request('hello')).protocol,1);
+  await serial.close();assert.equal(closed,2);
+ }
+});
+
+test('onboarding retries wake-mode hello before setup; legacy no-mode still works',async()=>{
+ const {connectSensor}=await module_();
+ const bytes=Uint8Array.from({length:65},(_,i)=>i===0?4:i);
+ const hex=b=>Array.from(b,x=>x.toString(16).padStart(2,'0')).join('');
+ const hello={protocol:1,public_key:hex(bytes),hardware_id:'0123456789ab',
+  fingerprint:hex(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)))};
+ for(const modes of [[{mode:'wake'},{mode:'setup'}],[{delivery_test:true},{verified_setup:true}],[{}]]){
+  let opens=0,closed=0;
+  const commands=[];
+  const p={async open(){
+   const mode=modes[opens++];
+   const transport=port((req,send)=>{commands.push(req.cmd);send({...hello,...mode,id:req.id});});
+   this.readable=transport.readable;this.writable=transport.writable;
+  },async setSignals(){},async close(){closed++;}};
+  const {serial}=await connectSensor(p,{requireSetup:true,attempts:2,timeout:100,delay:1});
+  assert.equal(opens,modes.length);
+  assert.deepEqual(commands,modes.map(()=>'hello'));
+  await serial.close();assert.equal(closed,opens);
+ }
 });

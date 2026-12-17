@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cmath>
 #include <string>
+#include <string_view>
 namespace sensor {
 // Public-key computation uses the bootloader entropy source, which must
 // not be enabled while RF or ADC is active. Cache success only.
@@ -80,9 +81,43 @@ inline bool http_accept_response(int status, bool complete, bool nonempty,
                                  bool radio_available, bool certificate_error) {
   return status == 200 && complete && nonempty && radio_available && !certificate_error;
 }
+inline bool http_token_equal(std::string_view token, std::string_view lower) {
+  if (token.size() != lower.size()) return false;
+  for (size_t i = 0; i < token.size(); ++i) {
+    char c = token[i];
+    if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    if (c != lower[i]) return false;
+  }
+  return true;
+}
+inline bool http_connection_close(std::string_view name, std::string_view value) {
+  if (!http_token_equal(name, "connection")) return false;
+  while (!value.empty()) {
+    auto comma = value.find(',');
+    auto option = value.substr(0, comma);
+    while (!option.empty() && (option.front() == ' ' || option.front() == '\t')) option.remove_prefix(1);
+    while (!option.empty() && (option.back() == ' ' || option.back() == '\t')) option.remove_suffix(1);
+    if (http_token_equal(option, "close")) return true;
+    if (comma == std::string_view::npos) break;
+    value.remove_prefix(comma + 1);
+  }
+  return false;
+}
 inline bool http_keep_connection(int status, bool complete, bool nonempty,
-                                 bool radio_available, bool certificate_error) {
-  return http_accept_response(status, complete, nonempty, radio_available, certificate_error);
+                                 bool radio_available, bool certificate_error,
+                                 bool closing = false) {
+  return !closing && http_accept_response(status, complete, nonempty, radio_available, certificate_error);
+}
+// Only the idempotent sync request can be retried after an explicit rejection.
+// A proxy 401 is not proof that the last saved registration is invalid.
+template<class Send, class Renew>
+std::string sync_with_renewal(bool &renewed, Send send, Renew renew) {
+  bool rejected = false;
+  auto response = send(rejected);
+  if (!response.empty() || !rejected || renewed) return response;
+  renewed = true;
+  if (!renew()) return {};
+  return send(rejected);
 }
 inline bool http_retryable(int status, bool body_not_attempted, bool replay_safe,
                            bool certificate_error) {
@@ -124,6 +159,15 @@ inline SendSchedule after_send(SendSchedule previous, bool scheduled, bool ok,
   const uint32_t nominal = waiting_for_authorization ? 300 : retry_delay(send_s, previous.failures);
   const uint32_t delay = retry_with_jitter(nominal, waiting_for_authorization ? 300 : send_s, entropy);
   return {radio_next_send(uptime, delay), std::min<uint32_t>(previous.failures + 1, 4)};
+}
+// A durable ACK can coexist with a failed config checkpoint. Retry only on
+// scheduled sends, with bounded backoff instead of a full daily/weekly wait.
+inline SendSchedule after_config_failure(SendSchedule previous, bool scheduled,
+                                         uint64_t uptime, uint32_t send_s, uint32_t entropy) {
+  if (!scheduled) return previous;
+  const auto delay = std::min<uint32_t>({send_s, 3600u, 300u << std::min<uint32_t>(previous.failures, 4)});
+  return {radio_next_send(uptime, retry_with_jitter(delay, delay, entropy)),
+          std::min<uint32_t>(previous.failures + 1, 4)};
 }
 // The optional Wi-Fi threshold can be disabled (0), but never bypass the
 // configured battery cutoff when operating from a battery.

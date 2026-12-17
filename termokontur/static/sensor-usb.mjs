@@ -26,7 +26,6 @@ export class SensorSerial {
           const frame=line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").trimStart();
           if(!frame.startsWith("TKRPC ")){this.onLine?.(line);continue;}
           try {const reply=JSON.parse(frame.slice(6));const pending=this.pending.get(reply.id);if(!pending)continue;
-            this.pending.delete(reply.id);clearTimeout(pending.timer);
             if(reply.error)pending.reject(Error(reply.error));else pending.resolve(reply);
           }catch{/* Ignore unrelated firmware logs. */}
         }
@@ -34,23 +33,46 @@ export class SensorSerial {
     } catch(error) {if(!this.closed)this.failure=error;}
     finally {if(!this.closed)this.failure=this.failure||Error("USB-соединение закрыто");this.failAll(this.failure||Error("USB-соединение закрыто"));this.reader.releaseLock();}
   }
-  failAll(error) {for(const item of this.pending.values()){clearTimeout(item.timer);item.reject(error);}this.pending.clear();}
+  failAll(error) {for(const item of this.pending.values())item.reject(error);this.pending.clear();}
+  releaseWriter(writer,error=null) {
+    if(!writer||this.writer!==writer)return;
+    this.writer=null;
+    // abort() can wait for the same stuck driver write. Never wait on it
+    // before releasing our lock; a late completion cannot unlock a new writer.
+    if(error)try{Promise.resolve(writer.abort(error)).catch(()=>{});}catch{}
+    writer.releaseLock();
+  }
   async request(cmd,data={}) {
     if(this.closed||this.failure)throw this.failure||Error("USB-соединение закрыто");
     const id=crypto.randomUUID();
-    const writer=this.port.writable.getWriter();
-    const response=new Promise((resolve,reject)=>{
-      const timer=setTimeout(()=>{this.pending.delete(id);const error=Error("Нет ответа платы по USB за "+(this.timeout/1000)+" с. Проверьте порт и режим настройки.");error.name="USBTimeoutError";reject(error);},this.timeout);
-      this.pending.set(id,{resolve,reject,timer});
-    });
-    const writing=writer.write(new TextEncoder().encode("\nTKRPC "+JSON.stringify({...data,id,cmd})+"\n"))
-      .catch(error=>this.failAll(error)).finally(()=>writer.releaseLock());
-    const [reply]=await Promise.all([response,writing]);
-    return reply;
+    const frame=new TextEncoder().encode("\nTKRPC "+JSON.stringify({...data,id,cmd})+"\n");
+    const writer=this.writer=this.port.writable.getWriter();
+    let timer;
+    try {
+      return await new Promise((resolve,reject)=>{
+        timer=setTimeout(()=>{
+          const error=Error("Нет ответа платы по USB за "+(this.timeout/1000)+" с. Проверьте порт и режим настройки.");
+          error.name="USBTimeoutError";reject(error);
+        },this.timeout);
+        const writing=Promise.resolve().then(()=>writer.write(frame)).finally(()=>this.releaseWriter(writer));
+        writing.catch(reject);
+        // A reply can arrive before the write is drained. The deadline and
+        // disconnect handling cover both halves of the operation.
+        this.pending.set(id,{resolve:reply=>writing.then(()=>resolve(reply),reject),reject});
+      });
+    } catch(error) {
+      this.releaseWriter(writer,error);
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      this.pending.delete(id);
+    }
   }
   async close() {
     if(this.closed)return;
-    this.closed=true;this.failAll(Error("USB-соединение закрыто"));
+    const error=Error("USB-соединение закрыто");
+    this.closed=true;this.failAll(error);
+    this.releaseWriter(this.writer,error);
     try{await this.reader?.cancel();await this.reading;}catch{}
     try{if(this.opened)await this.port.close();}catch{}
   }
@@ -80,7 +102,7 @@ export async function verifyIdentity(hello,expectedHardware=null) {
 
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 
-export async function connectSensor(port,{expectedHardware=null,getPorts=async()=>[],onAttempt=()=>{},attempts=5,timeout=2200,delay=400}={}){
+export async function connectSensor(port,{expectedHardware=null,requireSetup=false,getPorts=async()=>[],onAttempt=()=>{},attempts=5,timeout=2200,delay=400}={}){
   let lastError;
   for(let attempt=1;attempt<=attempts;attempt++){
     onAttempt(attempt,attempts);
@@ -94,6 +116,10 @@ export async function connectSensor(port,{expectedHardware=null,getPorts=async()
         await serial.open();
         const hello=await serial.request("hello");
         const fingerprint=await verifyIdentity(hello,expectedHardware);
+        // Pre-mode firmware already advertises the wake-only delivery test.
+        // Older replies without either capability remain compatible.
+        if(requireSetup&&(hello.mode!==undefined?hello.mode!=="setup":hello.delivery_test===true))
+          throw Error("Плата ещё не в режиме настройки");
         serial.timeout=20000;
         return {serial,hello,fingerprint};
       }catch(error){lastError=error;await serial.close();}
@@ -210,11 +236,15 @@ export async function flashExisting(port,image,metadata,{expectedHardware,progre
       throw Error("Разметка Flash платы отличается от комплекта. Запись не начата.");
     // Write and verify OTA0 first, then select it via the initial OTA metadata.
     // NVS, bootloader, partition table, factory seed, OTA1 and datalog are untouched.
-    await loader.writeFlash({fileArray:[
-      {address:0x20000,data:binaryString(bytes.subarray(0x20000))},
-      {address:0xf000,data:binaryString(bytes.subarray(0xf000,0x11000))}
-    ],flashMode:"keep",flashFreq:"keep",flashSize:"keep",eraseAll:false,compress:true,
-      reportProgress:(index,written,total)=>progress(Math.round((index===0?95:5)*written/total+(index===0?0:95))),calculateMD5Hash:md5});
+    try {
+      await loader.writeFlash({fileArray:[
+        {address:0x20000,data:binaryString(bytes.subarray(0x20000))},
+        {address:0xf000,data:binaryString(bytes.subarray(0xf000,0x11000))}
+      ],flashMode:"keep",flashFreq:"keep",flashSize:"keep",eraseAll:false,compress:true,
+        reportProgress:(index,written,total)=>progress(Math.round((index===0?95:5)*written/total+(index===0?0:95))),calculateMD5Hash:md5});
+    } catch(error) {
+      throw Error("Сервисная запись не завершена. Датчик может не запуститься до повторной записи по USB. "+error.message);
+    }
     try{await loader.after("hard_reset");}catch{log("Запись проверена; при необходимости нажмите RESET.");}
     return hardware;
   } finally {try{await transport.disconnect();}catch{}}

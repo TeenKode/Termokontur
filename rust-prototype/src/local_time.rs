@@ -103,6 +103,40 @@ pub(crate) fn day_bounds(zone: &str, now: i64) -> TimeResult<(i64, i64)> {
     ))
 }
 
+pub(crate) fn local_time_unix(
+    zone: &str,
+    day_start: i64,
+    day_end: i64,
+    hour: u8,
+    minute: u8,
+) -> TimeResult<i64> {
+    with_zone(zone, |tz| {
+        let target = (hour, minute);
+        let mut prev = day_start;
+        let mut cursor = day_start;
+        while cursor < day_end {
+            let dt = DateTime::from_timespec(cursor, 0, tz.as_ref())?;
+            if (dt.hour(), dt.minute()) >= target {
+                break;
+            }
+            prev = cursor;
+            cursor = (cursor + 900).min(day_end);
+        }
+        let mut left = prev;
+        let mut right = cursor;
+        while left < right {
+            let mid = left + (right - left) / 2;
+            let dt = DateTime::from_timespec(mid, 0, tz.as_ref())?;
+            if (dt.hour(), dt.minute()) < target {
+                left = mid + 1;
+            } else {
+                right = mid;
+            }
+        }
+        Ok(left)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,5 +155,26 @@ mod tests {
             assert_eq!(end - start, hours * 3600);
         }
         assert!(local_day("../UTC", 0).is_err());
+    }
+
+    #[test]
+    fn local_time_unix_respects_zone_and_dst() {
+        let (start, end) = day_bounds("Asia/Vladivostok", 1_767_189_600).unwrap();
+        let nine = local_time_unix("Asia/Vladivostok", start, end, 9, 0).unwrap();
+        assert_eq!(nine - start, 9 * 3600);
+
+        // Europe/Berlin autumn fallback (2025-10-26, 25h day): fold=0 is the first 02:05/02:30 (UTC+2).
+        let (dst_start, dst_end) = day_bounds("Europe/Berlin", 1_761_480_000).unwrap();
+        let t_0205 = local_time_unix("Europe/Berlin", dst_start, dst_end, 2, 5).unwrap();
+        assert_eq!(t_0205 - dst_start, 2 * 3600 + 300);
+        let t_0230 = local_time_unix("Europe/Berlin", dst_start, dst_end, 2, 30).unwrap();
+        assert_eq!(t_0230 - dst_start, 2 * 3600 + 1800);
+        let t_0900 = local_time_unix("Europe/Berlin", dst_start, dst_end, 9, 0).unwrap();
+        assert_eq!(t_0900 - dst_start, 10 * 3600);
+
+        // Europe/Berlin spring forward (2025-03-30, 23h day): skipped 02:30 moves to 03:00 (2h after midnight).
+        let (sp_start, sp_end) = day_bounds("Europe/Berlin", 1_743_336_000).unwrap();
+        let t_skipped = local_time_unix("Europe/Berlin", sp_start, sp_end, 2, 30).unwrap();
+        assert_eq!(t_skipped - sp_start, 2 * 3600);
     }
 }

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -201,9 +202,10 @@ def request() -> dict:
         raise RuntimeError("Обновление уже запущено")
     marker = directory() / "update-request"
     try:
-        with marker.open("x", encoding="ascii") as fp:
+        # systemd can consume the marker as soon as the directory entry exists.
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as fp:
             fp.write("stable\n")
-        marker.chmod(0o600)
     except FileExistsError as exc:
         raise RuntimeError("Обновление уже ожидает выполнения") from exc
     return {"ok": True, "state": "queued",

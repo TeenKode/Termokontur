@@ -12,7 +12,7 @@ on:
       - 'termokontur/static/**'
       - 'termokontur/firmware-debug.html'
   push:
-    branches: ['next/rust', 'main']
+    branches: ['next/rust']
     paths:
       - 'rust-prototype/**'
       - '.github/workflows/rust-prototype.yml'
@@ -23,6 +23,8 @@ on:
       - 'termokontur/schema_v1.sql'
       - 'termokontur/static/**'
       - 'termokontur/firmware-debug.html'
+  # Merged main revisions call this exact job from Sensors before publication.
+  workflow_call:
   workflow_dispatch:
 permissions:
   contents: read

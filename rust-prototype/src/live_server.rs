@@ -109,6 +109,7 @@ pub async fn serve(db_path: &Path) -> Result<(), Box<dyn Error>> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(HTTP_PORT);
 
+    let mut previous_pair = None;
     loop {
         let pair = {
             let conn = Connection::open_with_flags(&canonical_db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -116,6 +117,7 @@ pub async fn serve(db_path: &Path) -> Result<(), Box<dyn Error>> {
             offline_http::tls_http::current_pair(&conn)
         };
 
+        let disabling_tls = pair.0.is_empty() && pair.1.is_empty();
         let (acceptor, running_pair) = if !pair.0.is_empty() || !pair.1.is_empty() {
             let err = offline_http::tls_http::check_pair(&pair.0, &pair.1, &pair.2);
             if !err.is_empty() {
@@ -134,6 +136,12 @@ pub async fn serve(db_path: &Path) -> Result<(), Box<dyn Error>> {
             (None, (String::new(), String::new(), String::new()))
         };
 
+        if acceptor.is_some() || disabling_tls {
+            if let Some(old) = previous_pair.take() {
+                offline_http::tls_http::cleanup_replaced(&canonical_db, &old, &running_pair, None);
+            }
+            previous_pair = Some(running_pair.clone());
+        }
         let (restart_tx, mut restart_rx) = tokio::sync::watch::channel(false);
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let tls_runtime = Arc::new(offline_http::TlsRuntime {
