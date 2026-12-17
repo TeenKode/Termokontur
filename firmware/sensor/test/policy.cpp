@@ -322,6 +322,13 @@ int main() {
   }
   const auto delivered = sensor::after_send(planned, true, true, 86400, 86400, 86400, false);
   assert(delivered.next == 172800 && delivered.failures == 0);
+  auto retry = sensor::after_config_failure({0, 0}, true, 100, 604800, 0);
+  assert(retry.next == 400 && retry.failures == 1);
+  for (int i = 0; i < 10; ++i)
+    retry = sensor::after_config_failure(retry, true, 100, 604800, 0);
+  assert(retry.next == 3700 && retry.failures == 4);
+  assert(sensor::after_config_failure(retry, true, 100, 60, 0).next == 160);
+  assert(sensor::after_config_failure(planned, false, 100, 604800, 0).next == planned.next);
   const auto failed = sensor::after_send(planned, true, false, 86400, 86400, 86400, false);
   assert(failed.next == 93600 && failed.failures == 2);
   assert(sensor::radio_next_send(10, 0) == 11);
@@ -406,6 +413,21 @@ int main() {
   assert(!sensor::http_accept_response(200, true, false, true, false));
   assert(!sensor::http_accept_response(401, true, true, true, false));
   assert(sensor::http_keep_connection(200, true, true, true, false));
+  assert(sensor::http_connection_close("Connection", "close"));
+  assert(sensor::http_connection_close("CONNECTION", " keep-alive, \tCloSe\t, upgrade "));
+  assert(!sensor::http_connection_close("Connection", "keep-alive,close-next"));
+  assert(!sensor::http_connection_close("Other", "close"));
+  for (bool close : {true, false}) {
+    bool connected = false;
+    unsigned opens = 0;
+    for (int request = 0; request < 3; ++request) { // bootstrap, challenge, proof
+      if (!connected) ++opens;
+      bool closing = sensor::http_connection_close("connection", close ? "close" : "keep-alive");
+      assert(sensor::http_accept_response(200, true, true, true, false));
+      connected = sensor::http_keep_connection(200, true, true, true, false, closing);
+    }
+    assert(opens == (close ? 3u : 1u));
+  }
   assert(!sensor::http_keep_connection(401, true, true, true, false));
   assert(!sensor::http_keep_connection(200, false, true, true, false));
   assert(!sensor::http_keep_connection(200, true, false, true, false));

@@ -56,6 +56,7 @@ SIMULATED_USB=r'''(() => {
    const publicBytes=new Uint8Array(await crypto.subtle.exportKey('raw',pair.publicKey));const fp=hex(new Uint8Array(await crypto.subtle.digest('SHA-256',publicBytes)));
    if(req.cmd==='hello'){
     Object.assign(response,{protocol:1,public_key:hex(publicBytes),fingerprint:window.simWrongFingerprint?'0'.repeat(64):fp,hardware_id:'0123456789ab',sensor_type:'sht4x',firmware:window.simDebugFirmware||'0.1.5',pending_records:false,verified_setup:true});
+    if(window.simSetupModes?.length)response.mode=window.simSetupModes.shift();
     if(!window.simOmitProvisioned)response.provisioned=Boolean(window.savedUSB);
     if(window.simDelivery)Object.assign(response,{hardware_id:'4423456789ab',delivery_test:true,delivery_stats:true,provisioned:true});
    }
@@ -401,9 +402,10 @@ with tempfile.TemporaryDirectory(prefix='sensor-onboard-ui-') as tmp:
                 page.locator('#sensor-usb-dialog').evaluate('el=>el.scrollTop=0');page.screenshot(path=SCREENSHOTS/'termokontur-usb-setup-desktop.png')
                 if '--screenshots' in sys.argv:
                     page.screenshot(path=str(ROOT/'docs/sensors/images/10-usb-setup.jpg'),type='jpeg',quality=85)
-                page.evaluate('window.simSaveFailure=true')
+                page.evaluate('window.simSaveFailure=true;window.simSetupModes=["wake","setup"]')
                 page.click('#usb-configure')
                 expect(page.locator('#usb-status')).to_contain_text('NVS test failure')
+                assert page.evaluate('window.simSerialCommands') == ['hello','hello','configure']
                 assert api.get('/api/sensors/devices').json()==[]
                 page.evaluate('window.simSaveFailure=false')
                 page.evaluate('window.originalDateNow=Date.now;Date.now=()=>window.originalDateNow()+315360000000')

@@ -1,8 +1,10 @@
 #include "device_config.hpp"
 #include "blob_codec.hpp"
+#include "policy.hpp"
 #include <cassert>
 #include <cstring>
 #include <iostream>
+#include <string>
 
 int main() {
   sensor::Config config{};
@@ -12,6 +14,17 @@ int main() {
   unconfirmed.version = 0;
   assert(!sensor::valid_config(unconfirmed) && sensor::valid_local_config(unconfirmed));
   assert(!sensor::same_config(unconfirmed, config));
+  assert(sensor::ota_config_ready(0, 0, config, unconfirmed));
+  assert(sensor::ota_config_ready(-1, 1, config, config)); // intent repaired config
+  assert(!sensor::ota_config_ready(-1, -1, config, unconfirmed));
+  assert(!sensor::ota_config_ready(1, 0, config, unconfirmed));
+  assert(!sensor::ota_config_ready(-1, 1, config, unconfirmed));
+  assert(!sensor::orphaned_archive(false, false, true, 1, false)); // factory
+  assert(!sensor::orphaned_archive(true, false, true, 9, false)); // pending approval
+  assert(!sensor::orphaned_archive(false, true, true, 9, false)); // known card
+  assert(sensor::orphaned_archive(false, false, true, 9, false)); // unacked legacy
+  assert(sensor::orphaned_archive(false, false, true, 1, true)); // retained sample
+  assert(sensor::orphaned_archive(false, false, false, 1, false)); // scan failed
   auto server_v1 = config;
   server_v1.enabled = false;
   assert(!sensor::same_config(config, server_v1));
@@ -28,6 +41,46 @@ int main() {
   config.measure_s = 0;
   assert(!sensor::valid_config(config));
 
+  {
+    // A transient proxy 401 must not erase the previous registration.
+    std::string saved = "old", live = saved;
+    int writes = 0, attempts = 0;
+    bool renewed = false;
+    auto send = [&](bool &rejected) -> std::string {
+      ++attempts;
+      rejected = live == "old";
+      return rejected ? "" : "ack";
+    };
+    auto replace = [&] {
+      return sensor::commit_credential(live, "new", [&] { ++writes; saved = live; return true; });
+    };
+    assert(sensor::sync_with_renewal(renewed, send, [] { return false; }).empty());
+    assert(renewed && writes == 0 && saved == "old" && live == saved);
+    assert(sensor::sync_with_renewal(renewed, send, replace).empty());
+    assert(attempts == 2 && writes == 0);
+    assert(!sensor::commit_credential(live, "new", [] { return false; }));
+    assert(saved == "old" && live == saved);
+    live = saved; // deep sleep
+    renewed = false;
+    assert(sensor::sync_with_renewal(renewed, send, replace) == "ack");
+    assert(attempts == 4 && writes == 1 && saved == "new" && live == saved);
+    assert(sensor::sync_with_renewal(renewed, send, replace) == "ack");
+    assert(writes == 1 && attempts == 5);
+  }
+  {
+    sensor::Config current{}, update{};
+    update.version = 2;
+    update.measure_s = 60;
+    int attempts = 0;
+    auto fail = [&](const sensor::Config &) { ++attempts; return false; };
+    assert(sensor::accept_config(current, current, fail));
+    assert(sensor::accept_config(current, unconfirmed, fail));
+    assert(attempts == 0);
+    assert(!sensor::accept_config(current, update, fail));
+    assert(attempts == 1 && current.version == 1 && current.measure_s == 1800);
+    assert(sensor::accept_config(current, update, [](const auto &) { return true; }));
+    assert(sensor::same_config(current, update));
+  }
   sensor::State state{};
   state.next = 197;
   state.ack = 180;
@@ -61,6 +114,31 @@ int main() {
     assert(!sensor::provision_recovery_allowed(false, true, result, false));
     if (result != 1)
       assert(!sensor::provision_recovery_allowed(false, true, result, true));
+  }
+  {
+    using sensor::ProvisionStatus;
+    using sensor::ota_setup_ready;
+    const auto id = "tk-0000000000000001", other = "tk-0000000000000002";
+    const auto ready = ProvisionStatus::ready, absent = ProvisionStatus::absent;
+    assert(ota_setup_ready(absent, false, "", "", 1, 1));
+    assert(!ota_setup_ready(absent, false, "", "", 1, 2));
+    assert(!ota_setup_ready(absent, false, id, "", 1, 1));
+    assert(!ota_setup_ready(ready, false, "", "", 2, 2));
+    assert(ota_setup_ready(ready, false, "", id, 2, 2));
+    const auto boot = [](bool storage_ok, bool confirm_ok) {
+      std::string calls;
+      const bool confirmed = sensor::verify_pending_image(
+          [&] { calls += 'S'; return storage_ok; },
+          [&] { calls += 'C'; return confirm_ok; },
+          [&](const char *) { calls += 'R'; });
+      assert(confirmed == (storage_ok && confirm_ok));
+      return calls;
+    };
+    assert(boot(ota_setup_ready(ProvisionStatus::invalid, false, id, id, 2, 3), true) == "SR");
+    assert(boot(ota_setup_ready(ready, true, "", id, 2, 3), true) == "SR");
+    assert(boot(ota_setup_ready(ready, false, id, other, 2, 3), true) == "SR");
+    assert(boot(ota_setup_ready(ready, false, id, id, 2, 3), false) == "SCR");
+    assert(boot(ota_setup_ready(ready, false, id, id, 2, 3), true) == "SC");
   }
   // Model a reboot after each component commit: the intent stays durable
   // until every component has been applied. Reapplying is idempotent.
@@ -115,11 +193,42 @@ int main() {
     assert(checkpoint.save(candidate, write) && writes == 6);
     candidate.lost_base = 1;
     assert(checkpoint.save(candidate, write) && writes == 7);
-    ++candidate.boots; // wake with no sample: checkpoint on sleep
+    ++candidate.boots; // explicit reboot: checkpoint before RTC resets
     assert(checkpoint.save(candidate, write) && writes == 8);
     // A genuinely absent NVS state must be written, even when all default.
     sensor::StateCheckpoint absent;
     assert(absent.save(sensor::State{}, write) && writes == 9);
+  }
+  {
+    // Deep sleep without work: RTC survives but NVS is read afresh.
+    sensor::WakeCounter rtc{};
+    sensor::State nvs{}, live{};
+    sensor::StateCheckpoint checkpoint;
+    unsigned writes = 0;
+    auto save = [&](const sensor::State &value) {
+      ++writes;
+      nvs = value;
+      return true;
+    };
+    for (unsigned i = 1; i <= 100; ++i) {
+      live = nvs;
+      checkpoint.loaded(live);
+      rtc.advance(live);
+      assert(live.boots == i && writes == 0);
+    }
+    ++live.next; // mandatory journal checkpoint includes every idle wake
+    assert(checkpoint.save(live, save));
+    rtc.committed(live);
+    assert(rtc.pending == 0 && nvs.boots == 100 && nvs.next == 2 && writes == 1);
+    rtc.advance(live);
+    ++live.ack;
+    assert(!checkpoint.save(live, [&](const auto &value) { save(value); return false; }));
+    live = nvs; // failed commit was visible: do not double-count
+    rtc.advance(live);
+    assert(live.boots == 102 && live.ack == 2 && writes == 2);
+    live.boots = UINT32_MAX;
+    rtc.advance(live);
+    assert(live.boots == UINT32_MAX);
   }
   {
     // A commit error is ambiguous: the new bytes may already be visible.

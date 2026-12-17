@@ -1,6 +1,8 @@
 #pragma once
 #include <algorithm>
 #include <cstdint>
+#include <string>
+#include <string_view>
 
 namespace sensor {
 // Persistent NVS structures: preserve field order, types and defaults.
@@ -26,12 +28,47 @@ inline bool same_config(const Config &a, const Config &b) {
          a.adc_scale_ppm == b.adc_scale_ppm && a.enabled == b.enabled;
 }
 
+// Publish a replacement only after its complete provision blob is committed.
+// A failed proof never reaches this function; a failed save restores RAM too.
+template<class Save>
+bool commit_credential(std::string &current, std::string replacement, Save save) {
+  if (replacement.empty()) return false;
+  current.swap(replacement);
+  if (save()) return true;
+  current.swap(replacement);
+  return false;
+}
+
+// An absent config is represented by the current candidate unchanged.
+// Never advance the in-memory version ahead of the durable one.
+template<class Save>
+bool accept_config(Config &current, const Config &candidate, Save save) {
+  if (candidate.version < current.version || same_config(candidate, current)) return true;
+  if (!save(candidate)) return false;
+  current = candidate;
+  return true;
+}
+
 // Compare logical fields, not padding bytes in the legacy native envelope.
 inline bool same_state(const State &a, const State &b) {
   return a.next == b.next && a.ack == b.ack && a.lost_base == b.lost_base &&
          a.boots == b.boots && a.ota_failures == b.ota_failures &&
          a.ota_generation == b.ota_generation && a.saved_time == b.saved_time;
 }
+// RTC only. Retain the absolute high-water mark rather than adding a delta
+// twice if a failed NVS commit actually became visible on the next wake.
+struct WakeCounter {
+  uint32_t pending = 0;
+  void advance(State &state) {
+    state.boots = std::max(state.boots, pending);
+    if (state.boots != UINT32_MAX) ++state.boots;
+    pending = state.boots;
+  }
+  void committed(const State &stored) {
+    if (stored.boots >= pending) pending = 0;
+  }
+};
+
 class StateCheckpoint {
   State persisted{};
   bool known = false;
@@ -71,6 +108,45 @@ inline bool provision_recovery_allowed(bool absent, bool valid_size,
                                        int read_result, bool valid_json) {
   return absent || (valid_size && read_result == 1 && valid_json);
 }
+// An interrupted setup can have an invalid old config but a complete new
+// intent. Judge the actual durable bytes *after* replay, not the stale read.
+inline bool ota_config_ready(int initial_read, int final_read,
+                             const Config &stored, const Config &active) {
+  if (final_read == 0) return initial_read == 0 && active.version == 0;
+  return final_read == 1 && valid_local_config(stored) && same_config(stored, active);
+}
+
+// A missing/failed setup cannot establish whether a legacy journal was
+// registered, even at ack=1. A working anonymous setup is not a recovery.
+inline bool orphaned_archive(bool provisioned, bool has_owner, bool readable,
+                             uint64_t next, bool pending) {
+  return !provisioned && !has_owner && (!readable || next > 1 || pending);
+}
+
+enum class ProvisionStatus { absent, invalid, ready };
+
+// Pending OTA validation is local only. Missing factory settings are normal on
+// a new board, but not when an existing journal needs its original registration.
+inline bool ota_setup_ready(ProvisionStatus provision, bool owner_corrupt,
+                            std::string_view owner, std::string_view device,
+                            uint64_t ack, uint64_t next) {
+  if (provision == ProvisionStatus::invalid || owner_corrupt ||
+      (!owner.empty() && !device.empty() && owner != device))
+    return false;
+  if (provision == ProvisionStatus::absent)
+    return owner.empty() && ack == 1 && next == 1;
+  // Older boards can restore a missing owner from the saved registration.
+  return !owner.empty() || !device.empty() || ack == 1;
+}
+
+template<class Check, class Confirm, class Rollback>
+bool verify_pending_image(Check check, Confirm confirm, Rollback rollback) {
+  if (!check()) rollback("local storage self-test failed");
+  else if (!confirm()) rollback("confirmation failed");
+  else return true;
+  return false; // A failed rollback must not fall through to normal work.
+}
+
 // The intent contains the complete new provisioning JSON, Config and clock.
 // A caller must not begin normal work until all three idempotent steps succeed.
 template<class SaveConfig, class SaveState, class ClearIntent>
