@@ -6,472 +6,290 @@ use rust_xlsxwriter::{Color, Format, FormatAlign, FormatBorder, Workbook};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-fn report_bool(v: &Value) -> &'static str {
-    if v.as_bool() == Some(true) {
-        "Да"
-    } else {
-        "Нет"
-    }
-}
+type Columns = &'static [(&'static str, &'static str, u16)];
+// Keep the original order and types: workbook templates and formulas address these cells.
+const SHEETS: &[(&str, &str, Columns)] = &[
+    (
+        "Сдача",
+        "daily",
+        &[
+            ("Дата", "date", 14),
+            ("Кабинето-дней", "rooms_total", 19),
+            ("С измерениями", "rooms_measured", 18),
+            ("Пропуски", "missing", 16),
+            ("Ожидают выгрузку", "awaiting", 20),
+            ("Охват, %", "coverage", 14),
+            ("Средняя, °C", "average", 16),
+            ("Вне диапазона", "out_of_range", 19),
+            ("Измерений", "readings", 16),
+            ("Мин., °C", "minimum", 16),
+            ("Макс., °C", "maximum", 16),
+        ],
+    ),
+    (
+        "Температура",
+        "rooms",
+        &[
+            ("Здание", "building", 24),
+            ("Кабинет", "room", 26),
+            ("Дней", "days_total", 12),
+            ("Дней с данными", "days_measured", 19),
+            ("Пропуски", "days_missing", 14),
+            ("Охват, %", "coverage", 14),
+            ("Средняя, °C", "average", 17),
+            ("Мин., °C", "minimum", 14),
+            ("Макс., °C", "maximum", 14),
+            ("Дней вне диапазона", "out_of_range_days", 22),
+            ("Замеров вне диапазона", "deviations", 23),
+        ],
+    ),
+    (
+        "По кабинетам",
+        "room_daily",
+        &[
+            ("Дата", "date", 14),
+            ("Здание", "building", 22),
+            ("Кабинет", "room", 26),
+            ("Средняя, °C", "average", 16),
+            ("Мин., °C", "minimum", 16),
+            ("Макс., °C", "maximum", 16),
+            ("Измерений", "readings", 16),
+            ("Отклонений", "deviations", 17),
+            ("Вне нормы по среднему", "out_of_range", 25),
+            ("Последнее измерение", "measured_at", 30),
+            ("Кто передал", "reporter_name", 34),
+            ("Средняя влажность, %", "humidity_average", 23),
+            ("Мин. влажность, %", "humidity_minimum", 21),
+            ("Макс. влажность, %", "humidity_maximum", 21),
+            ("Замеров влажности", "humidity_readings", 22),
+            ("Ожидается по календарю", "expected", 24),
+        ],
+    ),
+    (
+        "Здания",
+        "building_daily",
+        &[
+            ("Дата", "date", 15),
+            ("Здание", "building", 25),
+            ("Кабинетов", "rooms_total", 16),
+            ("С измерениями", "rooms_measured", 19),
+            ("Пропуски", "missing", 14),
+            ("Охват, %", "coverage", 14),
+            ("Средняя, °C", "average", 17),
+            ("Минимум, °C", "minimum", 17),
+            ("Максимум, °C", "maximum", 17),
+            ("Вне нормы", "out_of_range", 16),
+            ("Ожидают выгрузку", "awaiting", 20),
+        ],
+    ),
+    (
+        "Влажность",
+        "building_daily",
+        &[
+            ("Дата", "date", 15),
+            ("Здание", "building", 25),
+            ("Средняя влажность, %", "humidity_average", 23),
+            ("Минимум, %", "humidity_minimum", 16),
+            ("Максимум, %", "humidity_maximum", 16),
+            ("Кабинетов с данными", "humidity_rooms", 23),
+            ("Замеров", "humidity_readings", 15),
+        ],
+    ),
+    (
+        "Сотрудники",
+        "staff",
+        &[
+            ("Сотрудник MAX", "name", 29),
+            ("MAX ID", "user_id", 20),
+            ("Кабинеты", "rooms", 55),
+            ("Закреплено кабинетов", "rooms_count", 23),
+            ("Кабинето-дней", "assigned_room_days", 18),
+            ("Измерено кабинето-дней", "measured_room_days", 25),
+            ("Пропусков в кабинетах", "missing_room_days", 25),
+            ("Охват, %", "coverage", 14),
+            ("Личных показаний", "authored_readings", 21),
+            ("Дней с личным вводом", "days_with_submission", 25),
+        ],
+    ),
+    (
+        "Пропуски",
+        "missing",
+        &[
+            ("Дата", "date", 15),
+            ("Здание", "building", 30),
+            ("Кабинет", "room", 30),
+            ("ID кабинета", "room_id", 17),
+        ],
+    ),
+];
 
-fn write_opt_f64(
-    sheet: &mut rust_xlsxwriter::Worksheet,
+fn write_value(
+    ws: &mut rust_xlsxwriter::Worksheet,
     row: u32,
     col: u16,
-    val: &Value,
-    fmt: &Format,
+    value: &Value,
+    format: &Format,
 ) -> Result<(), rust_xlsxwriter::XlsxError> {
-    if let Some(n) = val.as_f64() {
-        sheet.write_number_with_format(row, col, n, fmt)?;
-    } else {
-        sheet.write_blank(row, col, fmt)?;
-    }
-    Ok(())
-}
-
-fn write_opt_i64(
-    sheet: &mut rust_xlsxwriter::Worksheet,
-    row: u32,
-    col: u16,
-    val: &Value,
-    fmt: &Format,
-) -> Result<(), rust_xlsxwriter::XlsxError> {
-    if let Some(n) = val.as_i64() {
-        sheet.write_number_with_format(row, col, n as f64, fmt)?;
-    } else {
-        sheet.write_blank(row, col, fmt)?;
-    }
-    Ok(())
-}
-
-fn write_opt_str(
-    sheet: &mut rust_xlsxwriter::Worksheet,
-    row: u32,
-    col: u16,
-    val: &Value,
-    fmt: &Format,
-) -> Result<(), rust_xlsxwriter::XlsxError> {
-    if let Some(s) = val.as_str() {
-        sheet.write_string_with_format(row, col, s, fmt)?;
-    } else {
-        sheet.write_blank(row, col, fmt)?;
-    }
+    match value {
+        Value::String(s) => {
+            ws.write_string_with_format(row, col, s, format)?;
+        }
+        Value::Bool(b) => {
+            ws.write_string_with_format(row, col, if *b { "Да" } else { "Нет" }, format)?;
+        }
+        Value::Number(n) => {
+            ws.write_number_with_format(
+                row,
+                col,
+                n.as_f64().expect("finite report number"),
+                format,
+            )?;
+        }
+        _ => {
+            ws.write_blank(row, col, format)?;
+        }
+    };
     Ok(())
 }
 
 fn build_xlsx(report: &Value) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
     let mut wb = Workbook::new();
-    let head_fmt = Format::new()
+    let header = Format::new()
         .set_bold()
+        .set_text_wrap()
         .set_font_color(Color::White)
         .set_background_color(Color::RGB(0x176F72))
-        .set_border_bottom(FormatBorder::Medium)
-        .set_border_bottom_color(Color::RGB(0x114C4E))
-        .set_align(FormatAlign::VerticalCenter);
-    let text_even = Format::new().set_background_color(Color::RGB(0xF0F7F7));
-    let text_odd = Format::new();
-    let num_even = Format::new()
-        .set_num_format("0.00")
-        .set_background_color(Color::RGB(0xF0F7F7));
-    let num_odd = Format::new().set_num_format("0.00");
-    let pct_even = Format::new()
-        .set_num_format("0.0\"%\"")
-        .set_background_color(Color::RGB(0xF0F7F7));
-    let pct_odd = Format::new().set_num_format("0.0\"%\"");
-    let int_even = Format::new()
-        .set_num_format("0")
-        .set_background_color(Color::RGB(0xF0F7F7));
-    let int_odd = Format::new().set_num_format("0");
-
-    // 1. Сводка
-    {
-        let ws = wb.add_worksheet();
-        ws.set_name("Сводка")?;
-        ws.set_zoom(90);
-        let summary = &report["summary"];
-        let rows: Vec<(&str, String)> = vec![
-            (
-                "Период",
-                format!(
-                    "{} — {}",
-                    report["from"].as_str().unwrap_or(""),
-                    report["to"].as_str().unwrap_or("")
-                ),
-            ),
-            (
-                "Корпус",
-                report["building"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Все здания")
-                    .to_owned(),
-            ),
-            (
-                "Часовой пояс",
-                report["timezone"].as_str().unwrap_or("UTC").to_owned(),
-            ),
-            (
-                "Охват",
-                summary["coverage"]
-                    .as_f64()
-                    .map(|v| format!("{v:.1}%"))
-                    .unwrap_or_else(|| "—".into()),
-            ),
-            (
-                "Измерено / ожидалось",
-                format!(
-                    "{} / {}",
-                    summary["rooms_measured"].as_i64().unwrap_or(0),
-                    summary["rooms_total"].as_i64().unwrap_or(0)
-                ),
-            ),
-            (
-                "Пропуски",
-                summary["missing"].as_i64().unwrap_or(0).to_string(),
-            ),
-            (
-                "Ожидают выгрузку",
-                summary["awaiting"].as_i64().unwrap_or(0).to_string(),
-            ),
-            (
-                "Средняя температура, °C",
-                summary["average"]
-                    .as_f64()
-                    .map(|v| format!("{v:.2}"))
-                    .unwrap_or_else(|| "—".into()),
-            ),
-            (
-                "Средняя влажность, %",
-                summary["humidity_average"]
-                    .as_f64()
-                    .map(|v| format!("{v:.2}"))
-                    .unwrap_or_else(|| "—".into()),
-            ),
-            (
-                "Минимум / максимум, °C",
-                match (summary["minimum"].as_f64(), summary["maximum"].as_f64()) {
-                    (Some(a), Some(b)) => format!("{a:.2} / {b:.2}"),
-                    _ => "—".into(),
-                },
-            ),
-            (
-                "Отклонения (дней / замеров)",
-                format!(
-                    "{} / {}",
-                    summary["out_of_range"].as_i64().unwrap_or(0),
-                    summary["deviations"].as_i64().unwrap_or(0)
-                ),
-            ),
-            (
-                "Примечание",
-                report["note"].as_str().unwrap_or("").to_owned(),
-            ),
-        ];
-        ws.write_string_with_format(0, 0, "Показатель", &head_fmt)?;
-        ws.write_string_with_format(0, 1, "Значение", &head_fmt)?;
-        ws.set_row_height(0, 34)?;
-        for (i, (k, v)) in rows.iter().enumerate() {
-            let r = (i + 1) as u32;
-            let fmt = if i % 2 == 0 { &text_even } else { &text_odd };
-            ws.write_string_with_format(r, 0, *k, fmt)?;
-            ws.write_string_with_format(r, 1, v, fmt)?;
-        }
-        ws.set_column_width(0, 32)?;
-        ws.set_column_width(1, 64)?;
-    }
-
-    let setup_sheet = |ws: &mut rust_xlsxwriter::Worksheet,
-                       headers: &[&str],
-                       freeze_cols: u16|
-     -> Result<(), rust_xlsxwriter::XlsxError> {
-        ws.set_zoom(90);
-        ws.set_freeze_panes(1, freeze_cols)?;
-        ws.set_row_height(0, 34)?;
-        for (c, h) in headers.iter().enumerate() {
-            ws.write_string_with_format(0, c as u16, *h, &head_fmt)?;
-        }
-        Ok(())
+        .set_align(FormatAlign::VerticalCenter)
+        .set_border_bottom(FormatBorder::Thin);
+    let row_fmt = [
+        Format::new(),
+        Format::new().set_background_color(Color::RGB(0xF0F7F7)),
+    ];
+    let decimal = row_fmt.clone().map(|f| f.set_num_format("0.00"));
+    let percent = row_fmt.clone().map(|f| f.set_num_format("0.0\"%\""));
+    let ws = wb.add_worksheet();
+    ws.set_name("Сводка")?;
+    ws.set_column_width(0, 38)?.set_column_width(1, 28)?;
+    let title = Format::new()
+        .set_bold()
+        .set_font_size(16)
+        .set_font_color(Color::RGB(0x174C50));
+    ws.merge_range(0, 0, 1, 1, "Термоконтур · Отчёт", &title)?;
+    let summary = &report["summary"];
+    let all_buildings = json!("Все здания");
+    let building = if report["building"].as_str().is_some_and(|s| !s.is_empty()) {
+        &report["building"]
+    } else {
+        &all_buildings
     };
-
-    // 2. Сдача
+    let empty = json!("—");
+    let rows = [
+        ("Начало периода", &report["from"]),
+        ("Конец периода", &report["to"]),
+        ("Часовой пояс", &report["timezone"]),
+        ("Корпус", building),
+        ("Количество кабинетов", &report["rooms_count"]),
+        ("Кабинето-дней за период", &summary["rooms_total"]),
+        ("Кабинето-дней с измерениями", &summary["rooms_measured"]),
+        ("Без показаний", &summary["missing"]),
+        ("Ожидают выгрузку", &summary["awaiting"]),
+        ("Сдача показаний, %", &summary["coverage"]),
+        ("Средняя температура, °C", &summary["average"]),
+        ("Средняя влажность, %", &summary["humidity_average"]),
+        ("Отклонений по среднесуточной", &summary["out_of_range"]),
+        ("Измерений вне порогов", &summary["deviations"]),
+    ];
+    for (i, (label, value)) in rows.iter().enumerate() {
+        let row = i as u32 + 3;
+        ws.write_string(row, 0, *label)?;
+        write_value(
+            ws,
+            row,
+            1,
+            if value.is_null() { &empty } else { value },
+            &row_fmt[0],
+        )?;
+    }
+    let note = Format::new()
+        .set_text_wrap()
+        .set_font_color(Color::RGB(0x53657A));
+    ws.merge_range(18, 0, 22, 1, report["note"].as_str().unwrap_or(""), &note)?;
+    for (i, key, label) in [
+        (24, "minimum", "Минимум за период, °C"),
+        (25, "maximum", "Максимум за период, °C"),
+    ] {
+        ws.write_string(i, 0, label)?;
+        write_value(ws, i, 1, &summary[key], &decimal[0])?;
+    }
+    // Retain the Rust period totals alongside the baseline summary without mixing them
+    // into the building-per-day data table.
+    for (c, (label, key)) in [
+        ("Здание за период", "building"),
+        ("Кабинетов", "rooms"),
+        ("Средняя, °C", "average"),
+        ("Охват, %", "coverage"),
+        ("Пропуски", "missing"),
+        ("Ожидают выгрузку", "awaiting"),
+        ("Вне нормы", "out_of_range"),
+    ]
+    .iter()
+    .enumerate()
     {
-        let ws = wb.add_worksheet();
-        ws.set_name("Сдача")?;
-        let headers = [
-            "Дата",
-            "План",
-            "Сдано",
-            "Пропуски",
-            "Ожидают",
-            "Охват",
-            "Средняя °C",
-            "Мин °C",
-            "Макс °C",
-            "Отклонения",
-        ];
-        setup_sheet(ws, &headers, 1)?;
-        if let Some(arr) = report["daily"].as_array() {
-            for (i, item) in arr.iter().enumerate() {
-                let r = (i + 1) as u32;
-                let (tf, nf, pf, inf) = if i % 2 == 0 {
-                    (&text_even, &num_even, &pct_even, &int_even)
-                } else {
-                    (&text_odd, &num_odd, &pct_odd, &int_odd)
-                };
-                write_opt_str(ws, r, 0, &item["date"], tf)?;
-                write_opt_i64(ws, r, 1, &item["rooms_total"], inf)?;
-                write_opt_i64(ws, r, 2, &item["rooms_measured"], inf)?;
-                write_opt_i64(ws, r, 3, &item["missing"], inf)?;
-                write_opt_i64(ws, r, 4, &item["awaiting"], inf)?;
-                write_opt_f64(ws, r, 5, &item["coverage"], pf)?;
-                write_opt_f64(ws, r, 6, &item["average"], nf)?;
-                write_opt_f64(ws, r, 7, &item["minimum"], nf)?;
-                write_opt_f64(ws, r, 8, &item["maximum"], nf)?;
-                write_opt_i64(ws, r, 9, &item["out_of_range"], inf)?;
-            }
-            if !arr.is_empty() {
-                ws.autofilter(0, 0, arr.len() as u32, (headers.len() - 1) as u16)?;
-            }
+        let col = c as u16 + 3;
+        ws.set_column_width(col, if c == 0 { 25 } else { 20 })?;
+        ws.write_string_with_format(0, col, *label, &header)?;
+        for (i, entry) in report["building_summary"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            write_value(ws, i as u32 + 1, col, &entry[*key], &row_fmt[i % 2])?;
         }
     }
-
-    // 3. Температура
-    {
+    let zone = report["timezone"].as_str().unwrap_or("UTC");
+    for &(name, source, columns) in SHEETS {
         let ws = wb.add_worksheet();
-        ws.set_name("Температура")?;
-        let headers = [
-            "Дата",
-            "Корпус",
-            "Кабинет",
-            "Средняя °C",
-            "Мин °C",
-            "Макс °C",
-            "Замеров",
-            "План",
-            "Отклонение",
-            "Источник",
-            "Время замера",
-            "Средняя влажность, %",
-            "Мин. влажность, %",
-            "Макс. влажность, %",
-            "Замеров влажности",
-        ];
-        setup_sheet(ws, &headers, 2)?;
-        ws.set_column_width(11, 23)?;
-        ws.set_column_width(12, 21)?;
-        ws.set_column_width(13, 21)?;
-        ws.set_column_width(14, 22)?;
-        if let Some(arr) = report["room_daily"].as_array() {
-            for (i, item) in arr.iter().enumerate() {
-                let r = (i + 1) as u32;
-                let (tf, nf, inf) = if i.is_multiple_of(2) {
-                    (&text_even, &num_even, &int_even)
-                } else {
-                    (&text_odd, &num_odd, &int_odd)
+        ws.set_name(name)?
+            .set_zoom(90)
+            .set_freeze_panes(1, 2)?
+            .set_row_height(0, 34)?;
+        for (j, &(label, _, width)) in columns.iter().enumerate() {
+            ws.set_column_width(j as u16, width)?;
+            ws.write_string_with_format(0, j as u16, label, &header)?;
+        }
+        let items = report[source].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        for (i, entry) in items.iter().enumerate() {
+            for (j, &(_, key, _)) in columns.iter().enumerate() {
+                let value = &entry[key];
+                let converted;
+                let cell = match (key, value) {
+                    ("rooms", Value::Array(names)) => {
+                        converted = json!(names
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join("; "));
+                        &converted
+                    }
+                    ("measured_at", Value::String(s)) => {
+                        converted = json!(super::local_time::report_timestamp(zone, s)?);
+                        &converted
+                    }
+                    _ => value,
                 };
-                write_opt_str(ws, r, 0, &item["date"], tf)?;
-                write_opt_str(ws, r, 1, &item["building"], tf)?;
-                write_opt_str(ws, r, 2, &item["room"], tf)?;
-                write_opt_f64(ws, r, 3, &item["average"], nf)?;
-                write_opt_f64(ws, r, 4, &item["minimum"], nf)?;
-                write_opt_f64(ws, r, 5, &item["maximum"], nf)?;
-                write_opt_i64(ws, r, 6, &item["readings"], inf)?;
-                ws.write_string_with_format(r, 7, report_bool(&item["expected"]), tf)?;
-                ws.write_string_with_format(r, 8, report_bool(&item["out_of_range"]), tf)?;
-                write_opt_str(ws, r, 9, &item["reporter_name"], tf)?;
-                write_opt_str(ws, r, 10, &item["measured_at"], tf)?;
-                write_opt_f64(ws, r, 11, &item["humidity_average"], nf)?;
-                write_opt_f64(ws, r, 12, &item["humidity_minimum"], nf)?;
-                write_opt_f64(ws, r, 13, &item["humidity_maximum"], nf)?;
-                write_opt_i64(ws, r, 14, &item["humidity_readings"], inf)?;
-            }
-            if !arr.is_empty() {
-                ws.autofilter(0, 0, arr.len() as u32, (headers.len() - 1) as u16)?;
-            }
-        }
-    }
-
-    // 4. По кабинетам
-    {
-        let ws = wb.add_worksheet();
-        ws.set_name("По кабинетам")?;
-        let headers = [
-            "Корпус",
-            "Кабинет",
-            "Ожидалось дней",
-            "Сдано дней",
-            "Пропусков",
-            "Охват",
-            "Средняя °C",
-            "Мин °C",
-            "Макс °C",
-            "Дней вне нормы",
-        ];
-        setup_sheet(ws, &headers, 2)?;
-        if let Some(arr) = report["rooms"].as_array() {
-            for (i, item) in arr.iter().enumerate() {
-                let r = (i + 1) as u32;
-                let (tf, nf, pf, inf) = if i % 2 == 0 {
-                    (&text_even, &num_even, &pct_even, &int_even)
+                let fmt = if key == "coverage" {
+                    &percent
+                } else if cell.is_f64() {
+                    &decimal
                 } else {
-                    (&text_odd, &num_odd, &pct_odd, &int_odd)
+                    &row_fmt
                 };
-                write_opt_str(ws, r, 0, &item["building"], tf)?;
-                write_opt_str(ws, r, 1, &item["room"], tf)?;
-                write_opt_i64(ws, r, 2, &item["days_total"], inf)?;
-                write_opt_i64(ws, r, 3, &item["days_measured"], inf)?;
-                write_opt_i64(ws, r, 4, &item["days_missing"], inf)?;
-                write_opt_f64(ws, r, 5, &item["coverage"], pf)?;
-                write_opt_f64(ws, r, 6, &item["average"], nf)?;
-                write_opt_f64(ws, r, 7, &item["minimum"], nf)?;
-                write_opt_f64(ws, r, 8, &item["maximum"], nf)?;
-                write_opt_i64(ws, r, 9, &item["out_of_range_days"], inf)?;
-            }
-            if !arr.is_empty() {
-                ws.autofilter(0, 0, arr.len() as u32, (headers.len() - 1) as u16)?;
+                write_value(ws, i as u32 + 1, j as u16, cell, &fmt[i % 2])?;
             }
         }
+        ws.autofilter(0, 0, items.len().max(1) as u32, columns.len() as u16 - 1)?;
     }
-
-    // 5. Здания
-    {
-        let ws = wb.add_worksheet();
-        ws.set_name("Здания")?;
-        let headers = [
-            "Корпус",
-            "Кабинетов",
-            "Средняя °C",
-            "Охват",
-            "Пропусков",
-            "Ожидают",
-            "Вне нормы",
-        ];
-        setup_sheet(ws, &headers, 1)?;
-        if let Some(arr) = report["building_summary"].as_array() {
-            for (i, item) in arr.iter().enumerate() {
-                let r = (i + 1) as u32;
-                let (tf, nf, pf, inf) = if i % 2 == 0 {
-                    (&text_even, &num_even, &pct_even, &int_even)
-                } else {
-                    (&text_odd, &num_odd, &pct_odd, &int_odd)
-                };
-                write_opt_str(ws, r, 0, &item["building"], tf)?;
-                write_opt_i64(ws, r, 1, &item["rooms"], inf)?;
-                write_opt_f64(ws, r, 2, &item["average"], nf)?;
-                write_opt_f64(ws, r, 3, &item["coverage"], pf)?;
-                write_opt_i64(ws, r, 4, &item["missing"], inf)?;
-                write_opt_i64(ws, r, 5, &item["awaiting"], inf)?;
-                write_opt_i64(ws, r, 6, &item["out_of_range"], inf)?;
-            }
-            if !arr.is_empty() {
-                ws.autofilter(0, 0, arr.len() as u32, (headers.len() - 1) as u16)?;
-            }
-        }
-    }
-
-    // 6. Влажность
-    {
-        let ws = wb.add_worksheet();
-        ws.set_name("Влажность")?;
-        let headers = [
-            "Дата",
-            "Здание",
-            "Средняя влажность, %",
-            "Минимум, %",
-            "Максимум, %",
-            "Кабинетов с данными",
-            "Замеров",
-        ];
-        setup_sheet(ws, &headers, 2)?;
-        for (col, width) in [15, 25, 23, 16, 16, 24, 15].into_iter().enumerate() {
-            ws.set_column_width(col as u16, width)?;
-        }
-        if let Some(arr) = report["building_daily"].as_array() {
-            for (i, item) in arr.iter().enumerate() {
-                let r = (i + 1) as u32;
-                let (tf, nf, inf) = if i.is_multiple_of(2) {
-                    (&text_even, &num_even, &int_even)
-                } else {
-                    (&text_odd, &num_odd, &int_odd)
-                };
-                write_opt_str(ws, r, 0, &item["date"], tf)?;
-                write_opt_str(ws, r, 1, &item["building"], tf)?;
-                write_opt_f64(ws, r, 2, &item["humidity_average"], nf)?;
-                write_opt_f64(ws, r, 3, &item["humidity_minimum"], nf)?;
-                write_opt_f64(ws, r, 4, &item["humidity_maximum"], nf)?;
-                write_opt_i64(ws, r, 5, &item["humidity_rooms"], inf)?;
-                write_opt_i64(ws, r, 6, &item["humidity_readings"], inf)?;
-            }
-            if !arr.is_empty() {
-                ws.autofilter(0, 0, arr.len() as u32, (headers.len() - 1) as u16)?;
-            }
-        }
-    }
-
-    // 7. Сотрудники
-    {
-        let ws = wb.add_worksheet();
-        ws.set_name("Сотрудники")?;
-        let headers = [
-            "Сотрудник",
-            "Кабинетов",
-            "Назначено дней",
-            "Сдано",
-            "Пропусков",
-            "Охват",
-            "Передано замеров",
-        ];
-        setup_sheet(ws, &headers, 1)?;
-        if let Some(arr) = report["staff"].as_array() {
-            for (i, item) in arr.iter().enumerate() {
-                let r = (i + 1) as u32;
-                let (tf, pf, inf) = if i % 2 == 0 {
-                    (&text_even, &pct_even, &int_even)
-                } else {
-                    (&text_odd, &pct_odd, &int_odd)
-                };
-                write_opt_str(ws, r, 0, &item["name"], tf)?;
-                write_opt_i64(ws, r, 1, &item["rooms_count"], inf)?;
-                write_opt_i64(ws, r, 2, &item["assigned_room_days"], inf)?;
-                write_opt_i64(ws, r, 3, &item["measured_room_days"], inf)?;
-                write_opt_i64(ws, r, 4, &item["missing_room_days"], inf)?;
-                write_opt_f64(ws, r, 5, &item["coverage"], pf)?;
-                write_opt_i64(ws, r, 6, &item["authored_readings"], inf)?;
-            }
-            if !arr.is_empty() {
-                ws.autofilter(0, 0, arr.len() as u32, (headers.len() - 1) as u16)?;
-            }
-        }
-    }
-
-    // 8. Пропуски
-    {
-        let ws = wb.add_worksheet();
-        ws.set_name("Пропуски")?;
-        let headers = ["Дата", "Здание", "Кабинет", "ID кабинета"];
-        setup_sheet(ws, &headers, 1)?;
-        for (col, width) in [15, 30, 30, 17].into_iter().enumerate() {
-            ws.set_column_width(col as u16, width)?;
-        }
-        if let Some(arr) = report["missing"].as_array() {
-            for (i, item) in arr.iter().enumerate() {
-                let r = (i + 1) as u32;
-                let (tf, inf) = if i.is_multiple_of(2) {
-                    (&text_even, &int_even)
-                } else {
-                    (&text_odd, &int_odd)
-                };
-                write_opt_str(ws, r, 0, &item["date"], tf)?;
-                write_opt_str(ws, r, 1, &item["building"], tf)?;
-                write_opt_str(ws, r, 2, &item["room"], tf)?;
-                write_opt_i64(ws, r, 3, &item["room_id"], inf)?;
-            }
-            if !arr.is_empty() {
-                ws.autofilter(0, 0, arr.len() as u32, (headers.len() - 1) as u16)?;
-            }
-        }
-    }
-
     Ok(wb.save_to_buffer()?)
 }
 
@@ -558,6 +376,80 @@ fn pdf_missing_rows(report: &Value) -> impl Iterator<Item = &Value> {
         .take(PDF_MISSING_LIMIT)
 }
 
+fn pdf_metric(value: &Value, suffix: &str) -> String {
+    if let Some(n) = value.as_f64() {
+        format!("{n}{suffix}")
+    } else {
+        value.as_str().unwrap_or("—").to_owned()
+    }
+}
+
+const PDF_PAGE_WIDTH: f64 = 210.0;
+const PDF_MARGIN: f64 = 12.0;
+const PDF_BODY_WIDTH: f64 = PDF_PAGE_WIDTH - 2.0 * PDF_MARGIN;
+
+// genpdf drops an unbreakable word wider than its column, even on a successful render.
+// Add wrap opportunities only where the actual font metrics require them.
+fn wrap_pdf_words(doc: &Document, value: &str, style: style::Style, width: f64) -> String {
+    let font = doc.font_cache();
+    let limit = genpdf::Mm::from(width) - style.char_width(font, ' ');
+    let mut used = genpdf::Mm::from(0);
+    let mut text = String::with_capacity(value.len());
+    for c in value.chars() {
+        if c.is_whitespace() {
+            text.push(' ');
+            used = genpdf::Mm::from(0);
+        } else {
+            let advance = style.char_width(font, c);
+            if used + advance > limit {
+                text.push(' ');
+                used = genpdf::Mm::from(0);
+            }
+            text.push(c);
+            used += advance;
+        }
+    }
+    text
+}
+
+fn pdf_table<const N: usize>(
+    doc: &mut Document,
+    title: &str,
+    columns: [(&str, usize); N],
+    rows: impl IntoIterator<Item = [String; N]>,
+) -> Result<(), Response> {
+    doc.push(elements::Break::new(0.5));
+    doc.push(elements::Paragraph::new(title).styled(style::Style::new().bold().with_font_size(11)));
+    let mut table = elements::TableLayout::new(columns.iter().map(|c| c.1).collect());
+    table.set_cell_decorator(elements::FrameCellDecorator::new(true, true, false));
+    let total = columns.iter().map(|c| c.1).sum::<usize>() as f64;
+    let widths = columns.map(|(_, weight)| PDF_BODY_WIDTH * weight as f64 / total - 2.0);
+    let body = style::Style::new().with_font_size(9);
+    let bold = body.bold();
+    let mut header = table.row();
+    for ((label, _), width) in columns.into_iter().zip(widths) {
+        header.push_element(
+            elements::Paragraph::new(wrap_pdf_words(doc, label, bold, width))
+                .styled(bold)
+                .padded(1),
+        );
+    }
+    header.push().map_err(|_| pdf_generation_error())?;
+    for row in rows {
+        let mut output = table.row();
+        for (text, width) in row.into_iter().zip(widths) {
+            output.push_element(
+                elements::Paragraph::new(wrap_pdf_words(doc, &text, body, width))
+                    .styled(body)
+                    .padded(1),
+            );
+        }
+        output.push().map_err(|_| pdf_generation_error())?;
+    }
+    doc.push(table);
+    Ok(())
+}
+
 fn build_pdf(report: &Value) -> Result<Vec<u8>, Response> {
     let Some(family) = find_font_family() else {
         return Err(error(
@@ -567,9 +459,9 @@ fn build_pdf(report: &Value) -> Result<Vec<u8>, Response> {
     };
     let mut doc = Document::new(family);
     doc.set_title("Термоконтур · Отчёт");
-    doc.set_paper_size(genpdf::Size::new(210, 297));
+    doc.set_paper_size(genpdf::Size::new(PDF_PAGE_WIDTH, 297));
     let mut decorator = genpdf::SimplePageDecorator::new();
-    decorator.set_margins(12);
+    decorator.set_margins(PDF_MARGIN);
     doc.set_page_decorator(decorator);
 
     doc.push(
@@ -585,106 +477,119 @@ fn build_pdf(report: &Value) -> Result<Vec<u8>, Response> {
         "Период: {} — {} · Корпус: {} · Пояс: {}",
         report["from"].as_str().unwrap_or(""),
         report["to"].as_str().unwrap_or(""),
-        building,
+        wrap_pdf_words(&doc, building, style::Style::new(), PDF_BODY_WIDTH),
         report["timezone"].as_str().unwrap_or("UTC"),
     )));
     doc.push(elements::Break::new(0.5));
 
     let s = &report["summary"];
-    doc.push(elements::Paragraph::new(format!(
-        "Охват: {} · Измерено: {}/{} · Пропусков: {} · Отклонений: {}",
-        s["coverage"]
-            .as_f64()
-            .map(|v| format!("{v:.1}%"))
-            .unwrap_or_else(|| "—".into()),
-        s["rooms_measured"].as_i64().unwrap_or(0),
-        s["rooms_total"].as_i64().unwrap_or(0),
-        s["missing"].as_i64().unwrap_or(0),
-        s["out_of_range"].as_i64().unwrap_or(0),
-    )));
-    if let Some(avg) = s["average"].as_f64() {
-        doc.push(elements::Paragraph::new(format!(
-            "Средняя температура: {avg:.2} °C"
-        )));
-    }
-    doc.push(elements::Break::new(0.5));
-
-    if let Some(rooms) = report["rooms"].as_array() {
-        let mut table = elements::TableLayout::new(vec![2, 2, 1, 1, 1, 1]);
-        table.set_cell_decorator(elements::FrameCellDecorator::new(true, true, false));
-        let _ = table
-            .row()
-            .element(elements::Paragraph::new("Корпус").styled(style::Style::new().bold()))
-            .element(elements::Paragraph::new("Кабинет").styled(style::Style::new().bold()))
-            .element(elements::Paragraph::new("План").styled(style::Style::new().bold()))
-            .element(elements::Paragraph::new("Сдано").styled(style::Style::new().bold()))
-            .element(elements::Paragraph::new("Охват").styled(style::Style::new().bold()))
-            .element(elements::Paragraph::new("Средняя").styled(style::Style::new().bold()))
-            .push();
-        for item in rooms {
-            let cov = item["coverage"]
-                .as_f64()
-                .map(|v| format!("{v:.1}%"))
-                .unwrap_or_else(|| "—".into());
-            let avg = item["average"]
-                .as_f64()
-                .map(|v| format!("{v:.2}"))
-                .unwrap_or_else(|| "—".into());
-            let _ = table
-                .row()
-                .element(elements::Paragraph::new(
-                    item["building"].as_str().unwrap_or(""),
-                ))
-                .element(elements::Paragraph::new(
-                    item["room"].as_str().unwrap_or(""),
-                ))
-                .element(elements::Paragraph::new(
-                    item["days_total"].as_i64().unwrap_or(0).to_string(),
-                ))
-                .element(elements::Paragraph::new(
-                    item["days_measured"].as_i64().unwrap_or(0).to_string(),
-                ))
-                .element(elements::Paragraph::new(cov))
-                .element(elements::Paragraph::new(avg))
-                .push();
-        }
-        doc.push(table);
+    pdf_table(
+        &mut doc,
+        "Общие показатели",
+        [("Показатель", 2), ("Значение", 1)],
+        [
+            ("Кабинето-дней", "rooms_total", ""),
+            ("С измерениями", "rooms_measured", ""),
+            ("Не измерено", "missing", ""),
+            ("Ожидают выгрузку", "awaiting", ""),
+            ("Охват", "coverage", "%"),
+            ("Средняя температура", "average", " °C"),
+            ("Средняя влажность", "humidity_average", " %"),
+            ("Дней кабинетов вне порогов", "out_of_range", ""),
+            ("Отдельных измерений вне порогов", "deviations", ""),
+        ]
+        .map(|(label, key, suffix)| [label.to_owned(), pdf_metric(&s[key], suffix)]),
+    )?;
+    pdf_table(
+        &mut doc,
+        "Сравнение зданий",
+        [
+            ("Здание", 4),
+            ("Охват", 2),
+            ("Средняя", 2),
+            ("Пропуски", 2),
+            ("Откл.", 1),
+        ],
+        report["building_summary"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| {
+                [
+                    pdf_metric(&r["building"], ""),
+                    pdf_metric(&r["coverage"], "%"),
+                    pdf_metric(&r["average"], " °C"),
+                    pdf_metric(&r["missing"], ""),
+                    pdf_metric(&r["out_of_range"], ""),
+                ]
+            }),
+    )?;
+    pdf_table(
+        &mut doc,
+        "Температура и сдача по кабинетам",
+        [
+            ("Здание / кабинет", 8),
+            ("План", 3),
+            ("Сдано", 3),
+            ("Охват", 4),
+            ("Средняя", 4),
+            ("Пропуски", 5),
+            ("Откл.", 3),
+        ],
+        report["rooms"].as_array().into_iter().flatten().map(|r| {
+            [
+                format!(
+                    "{} / {}",
+                    pdf_metric(&r["building"], ""),
+                    pdf_metric(&r["room"], "")
+                ),
+                pdf_metric(&r["days_total"], ""),
+                pdf_metric(&r["days_measured"], ""),
+                pdf_metric(&r["coverage"], "%"),
+                pdf_metric(&r["average"], " °C"),
+                pdf_metric(&r["days_missing"], ""),
+                pdf_metric(&r["out_of_range_days"], ""),
+            ]
+        }),
+    )?;
+    if let Some(staff) = report["staff"].as_array().filter(|s| !s.is_empty()) {
+        pdf_table(
+            &mut doc,
+            "Сотрудники MAX",
+            [
+                ("Сотрудник", 4),
+                ("Кабинетов", 2),
+                ("Измерено", 2),
+                ("Лично", 2),
+                ("Пропуски", 2),
+            ],
+            staff.iter().map(|r| {
+                [
+                    "name",
+                    "rooms_count",
+                    "measured_room_days",
+                    "authored_readings",
+                    "missing_room_days",
+                ]
+                .map(|key| pdf_metric(&r[key], ""))
+            }),
+        )?;
     }
 
     let mut missing = pdf_missing_rows(report).peekable();
     if missing.peek().is_some() {
-        doc.push(elements::Break::new(0.5));
-        doc.push(
-            elements::Paragraph::new(format!(
-                "Пропуски (первые {PDF_MISSING_LIMIT}; полный список в Excel)"
-            ))
-            .styled(style::Style::new().bold()),
-        );
-        let mut table = elements::TableLayout::new(vec![2, 3, 3]);
-        table.set_cell_decorator(elements::FrameCellDecorator::new(true, true, false));
-        let mut header = table.row();
-        for title in ["Дата", "Здание", "Кабинет"] {
-            header.push_element(elements::Paragraph::new(title).styled(style::Style::new().bold()));
-        }
-        header.push().map_err(|_| pdf_generation_error())?;
-        for item in missing {
-            table
-                .row()
-                .element(elements::Paragraph::new(
-                    item["date"].as_str().unwrap_or(""),
-                ))
-                .element(elements::Paragraph::new(
-                    item["building"].as_str().unwrap_or(""),
-                ))
-                .element(elements::Paragraph::new(
-                    item["room"].as_str().unwrap_or(""),
-                ))
-                .push()
-                .map_err(|_| pdf_generation_error())?;
-        }
-        doc.push(table);
+        pdf_table(
+            &mut doc,
+            &format!("Пропуски (первые {PDF_MISSING_LIMIT}; полный список в Excel)"),
+            [("Дата", 2), ("Здание", 3), ("Кабинет", 3)],
+            missing.map(|r| ["date", "building", "room"].map(|key| pdf_metric(&r[key], ""))),
+        )?;
     }
 
+    if let Some(note) = report["note"].as_str() {
+        doc.push(elements::Break::new(0.5));
+        doc.push(elements::Paragraph::new(note).styled(style::Style::new().with_font_size(9)));
+    }
     doc.push(elements::Break::new(0.5));
     doc.push(
         elements::Paragraph::new("Термоконтур · Отчёт сформирован из сохранённых данных")
@@ -856,8 +761,8 @@ mod tests {
         assert!(workbook.contains("<sheet name=\"Влажность\" sheetId=\"6\""));
         let shared = read_xlsx_file(&mut archive, "xl/sharedStrings.xml");
         let overview = read_xlsx_file(&mut archive, "xl/worksheets/sheet1.xml");
-        assert_eq!(text_cell(&shared, &overview, "A10"), "Средняя влажность, %");
-        assert_eq!(text_cell(&shared, &overview, "B10"), "45.25");
+        assert_eq!(text_cell(&shared, &overview, "A15"), "Средняя влажность, %");
+        assert_eq!(cell_value(&overview, "B15"), Some("45.25"));
 
         let wet = read_xlsx_file(&mut archive, "xl/worksheets/sheet6.xml");
         assert_eq!(text_cell(&shared, &wet, "F1"), "Кабинетов с данными");
@@ -882,7 +787,7 @@ mod tests {
         assert_eq!(text_cell(&shared, &wet, "B4"), "Сад");
         assert!(!wet.contains("<row r=\"5\""));
 
-        let rooms = read_xlsx_file(&mut archive, "xl/worksheets/sheet3.xml");
+        let rooms = read_xlsx_file(&mut archive, "xl/worksheets/sheet4.xml");
         assert_eq!(text_cell(&shared, &rooms, "C2"), "101");
         assert_eq!(cell_value(&rooms, "L2"), Some("40.5"));
         assert_eq!(cell_value(&rooms, "O2"), Some("4"));
@@ -891,8 +796,63 @@ mod tests {
     }
 
     #[test]
+    fn historical_excel_coordinates_types_staff_and_local_instant() {
+        let mut r = sample_report();
+        r["rooms_count"] = json!(2);
+        r["timezone"] = json!("Asia/Vladivostok");
+        r["daily"] = json!([{"readings":3,"out_of_range":1}]);
+        r["rooms"][0]["deviations"] = json!(2);
+        r["room_daily"] = json!([{"date":"2026-01-02","deviations":1,"out_of_range":true,
+            "measured_at":"2026-01-02T20:30:00+00:00","reporter_name":"Тест"}]);
+        r["staff"] = json!([{"name":"Тест","user_id":"000101","rooms":["Школа / 101","Школа / 102"],
+                           "authored_readings":3,"days_with_submission":2}]);
+        r["building_daily"] = json!([{"date":"2026-01-01","building":"А"},{"date":"2026-01-02","building":"А"},
+                                    {"date":"2026-01-01","building":"Б"},{"date":"2026-01-02","building":"Б"}]);
+        let mut archive = zip::ZipArchive::new(Cursor::new(build_xlsx(&r).unwrap())).unwrap();
+        let shared = read_xlsx_file(&mut archive, "xl/sharedStrings.xml");
+        let mut sheet = |n| read_xlsx_file(&mut archive, &format!("xl/worksheets/sheet{n}.xml"));
+        let summary = sheet(1);
+        assert_eq!(text_cell(&shared, &summary, "A8"), "Количество кабинетов");
+        assert_eq!(cell_value(&summary, "B8"), Some("2"));
+        let day = sheet(2);
+        assert_eq!(cell_value(&day, "H2"), Some("1"));
+        assert_eq!(cell_value(&day, "I2"), Some("3"));
+        let rooms = sheet(3);
+        assert_eq!(cell_value(&rooms, "K2"), Some("2"));
+        let detail = sheet(4);
+        assert_eq!(cell_value(&detail, "H2"), Some("1"));
+        assert_eq!(text_cell(&shared, &detail, "I2"), "Да");
+        assert_eq!(
+            text_cell(&shared, &detail, "J2"),
+            "2026-01-03 06:30:00+10:00"
+        );
+        assert_eq!(text_cell(&shared, &detail, "K2"), "Тест");
+        let buildings = sheet(5);
+        for (n, date, b) in [
+            (2, "2026-01-01", "А"),
+            (3, "2026-01-02", "А"),
+            (4, "2026-01-01", "Б"),
+            (5, "2026-01-02", "Б"),
+        ] {
+            assert_eq!(text_cell(&shared, &buildings, &format!("A{n}")), date);
+            assert_eq!(text_cell(&shared, &buildings, &format!("B{n}")), b);
+        }
+        let staff = sheet(7);
+        assert_eq!(text_cell(&shared, &staff, "B2"), "000101");
+        assert_eq!(text_cell(&shared, &staff, "C2"), "Школа / 101; Школа / 102");
+        assert_eq!(cell_value(&staff, "I2"), Some("3"));
+        assert_eq!(cell_value(&staff, "J2"), Some("2"));
+    }
+
+    #[test]
     fn missing_rooms_are_capped_in_pdf_and_complete_in_xlsx() {
         let mut report = sample_report();
+        report["summary"]["humidity_average"] = json!(57.5);
+        report["summary"]["awaiting"] = json!(3);
+        report["staff"] = json!([{"name":format!("Тестович {} Конец","Щ".repeat(50)),"rooms_count":2,"measured_room_days":4,
+                                "authored_readings":7,"missing_room_days":1}]);
+        report["building_summary"] =
+            json!([{"building":"Филиал","coverage":75,"average":21,"missing":1,"out_of_range":0}]);
         assert!(pdf_missing_rows(&report).next().is_none());
         report["missing"] = json!((1..=101)
             .map(|i| json!({
@@ -920,7 +880,7 @@ mod tests {
         // Where Poppler is installed, also verify the actual rendered text across pages.
         let pdf = build_pdf(&report).unwrap();
         let mut reader = match Command::new("pdftotext")
-            .args(["-enc", "UTF-8", "-", "-"])
+            .args(["-layout", "-enc", "UTF-8", "-", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -942,6 +902,24 @@ mod tests {
         for i in 1..=100 {
             assert_eq!(text.matches(&format!("Метка{i:03}")).count(), 1, "{i}");
         }
+        for marker in [
+            "Сравнение зданий",
+            "Филиал",
+            "Сотрудники MAX",
+            "Тестович",
+            "Конец",
+            "Средняя влажность",
+            "57.5 %",
+            "Ожидают выгрузку",
+            "Отдельных измерений вне порогов",
+        ] {
+            assert!(text.contains(marker), "Missing {marker}: {text}");
+        }
+        assert_eq!(
+            text.matches('Щ').count(),
+            50,
+            "unbroken staff name truncated"
+        );
         assert!(!text.contains("Метка101"));
     }
 

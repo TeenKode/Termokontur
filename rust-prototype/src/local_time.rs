@@ -73,6 +73,27 @@ pub(crate) fn local_day(zone: &str, timestamp: i64) -> TimeResult<String> {
     })
 }
 
+/// Format an observed instant as Python's astimezone(zone).isoformat(sep=" ").
+/// Historical rows without an offset represent UTC, not local wall time.
+pub(super) fn report_timestamp(zone: &str, value: &str) -> TimeResult<String> {
+    use chrono::{DateTime as ChronoTime, NaiveDateTime};
+    let instant = match ChronoTime::parse_from_rfc3339(value) {
+        Ok(dt) => dt.to_utc(),
+        Err(_) => NaiveDateTime::parse_from_str(&value.replace(' ', "T"), "%Y-%m-%dT%H:%M:%S%.f")?.and_utc(),
+    };
+    with_zone(zone, |tz| {
+        let local = DateTime::from_timespec(instant.timestamp(), instant.timestamp_subsec_nanos(), tz.as_ref())?;
+        let offset = local.local_time_type().ut_offset();
+        let magnitude = offset.unsigned_abs();
+        let micros = instant.timestamp_subsec_micros();
+        let fraction = if micros == 0 { String::new() } else { format!(".{micros:06}") };
+        Ok(format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}{fraction}{}{:02}:{:02}{}",
+            local.year(), local.month(), local.month_day(), local.hour(), local.minute(), local.second(),
+            if offset < 0 { '-' } else { '+' }, magnitude / 3600, magnitude / 60 % 60,
+            if magnitude.is_multiple_of(60) { String::new() } else { format!(":{:02}", magnitude % 60) }))
+    })
+}
+
 pub(crate) fn local_date_hhmm_weekday(zone: &str, timestamp: i64) -> TimeResult<(String, String, i64)> {
     with_zone(zone, |tz| {
         let dt = DateTime::from_timespec(timestamp, 0, tz.as_ref())?;
@@ -140,6 +161,15 @@ pub(crate) fn local_time_unix(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn workbook_local_time_uses_the_instant_including_dst_offset_and_fraction() {
+        for (zone, stamp, expected) in [
+            ("Asia/Vladivostok", "2026-02-02T01:30:00+00:00", "2026-02-02 11:30:00+10:00"),
+            ("America/New_York", "2026-07-01T03:00:05.12Z", "2026-06-30 23:00:05.120000-04:00"),
+            ("America/New_York", "2026-01-01 03:00:05", "2025-12-31 22:00:05-05:00"),
+            ("Asia/Kathmandu", "2026-01-01T06:00:00+05:45", "2026-01-01 06:00:00+05:45"),
+        ] { assert_eq!(report_timestamp(zone, stamp).unwrap(), expected); }
+    }
     #[test]
     fn local_midnight_and_clock_changes() {
         assert_eq!(

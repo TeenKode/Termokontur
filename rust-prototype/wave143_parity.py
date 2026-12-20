@@ -40,6 +40,8 @@ def compare(python, rust, admin, viewer, revoked, source, destination):
         _assert_response(actual, expected)
         assert expected.status_code == 200
 
+    assert rust.get("/openapi.json").json() == python.get("/openapi.json").json()
+
     # 2. GET /sensors/firmware-debug
     for token in (admin, viewer, revoked, None):
         headers = _headers(token)
@@ -108,10 +110,23 @@ def compare(python, rust, admin, viewer, revoked, source, destination):
         headers = _headers(token)
         expected = python.get("/api/update/status", headers=headers)
         actual = rust.get("/api/update/status", headers=headers)
-        _assert_response(actual, expected)
         if token is admin:
-            assert expected.status_code == 200
+            assert actual.status_code == expected.status_code == 200
+            legacy, current = expected.json(), actual.json()
+            # Read-only checking is now independent of native install readiness.
+            # Assert the intentional extension; legacy state and progress stay identical.
+            assert current.pop("can_check") is True
+            codes = current.pop("install_blockers")
+            hint = current.pop("install_hint")
+            assert current["supported"] == (not codes)
+            if codes:
+                assert hint and hint == current["message"]
+                assert "Стабильную версию можно проверить" in hint
+                assert set(codes) <= {"path_unit_unavailable", "revision_missing", "revision_unreadable", "revision_invalid"}
+                assert legacy.pop("message") and current.pop("message")
+            assert current == legacy
         else:
+            _assert_response(actual, expected)
             assert expected.status_code == 401
 
     # 8. DELETE /api/backups/{name} (remove) using an identical filename so admin_audit matches

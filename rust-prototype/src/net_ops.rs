@@ -54,18 +54,32 @@ fn read_source_version(text: &str) -> Result<String, ()> {
     Err(())
 }
 
+// A revision file describes the installed sources, not necessarily the running executable.
+// In particular, never use the local binary's version as the stable channel version.
+fn compare_stable(installed: Option<&str>, stable_sha: &str, local: &str, remote: &str)
+    -> Result<(Option<bool>, String), ()> {
+    use std::cmp::Ordering;
+    let order = version_order(remote)?.cmp(&version_order(local)?);
+    if installed == Some(stable_sha) {
+        return Ok(if order == Ordering::Equal {
+            (Some(false), "Установлена последняя сборка.".into())
+        } else {
+            (None,format!("Номер установленной сборки совпадает со stable, но версия работающего сервера {local} отличается от версии stable {remote}. Проверьте установленный бинарник и installed-revision."))
+        });
+    }
+    Ok(match order {
+        Ordering::Less => (Some(false),format!("Установленная версия {local} новее стабильной {remote}.")),
+        Ordering::Equal if installed.is_none() => (None, "Версии совпадают. Номер установленной сборки неизвестен; сравнить сборки нельзя.".into()),
+        _ => (Some(true), "Доступно обновление.".into()),
+    })
+}
+
 pub(super) async fn update_check(db_path: PathBuf) -> Result<Response, Box<dyn Error + Send + Sync>> {
     let base_json = tokio::task::spawn_blocking(move || updates_http::status_value(&db_path)).await?;
     let mut result_obj = match base_json {
         Value::Object(map) => map,
         _ => return Ok(Json(base_json).into_response()),
     };
-
-    let supported_val = result_obj.get("supported").and_then(Value::as_bool).unwrap_or(false);
-    if !supported_val {
-        result_obj.insert("available".into(), json!(false));
-        return Ok(Json(Value::Object(result_obj)).into_response());
-    }
 
     let client = Client::builder()
         .timeout(Duration::from_secs(8))
@@ -101,62 +115,32 @@ pub(super) async fn update_check(db_path: PathBuf) -> Result<Response, Box<dyn E
     };
 
     result_obj.insert("latest_revision".into(), json!(sha.clone()));
-    let installed_rev = result_obj.get("installed_revision").and_then(Value::as_str);
-
-    if Some(sha.as_str()) == installed_rev {
-        result_obj.insert("available".into(), json!(false));
-        result_obj.insert("latest_version".into(), json!(env!("CARGO_PKG_VERSION")));
-        let state_val = result_obj.get("state").and_then(Value::as_str).unwrap_or("idle");
-        if state_val != "queued" && state_val != "installing" {
-            result_obj.insert("message".into(), json!("Установлена последняя сборка."));
+    let version_url = GITHUB_VERSION.replace("{sha}", &sha);
+    let version_result = async {
+        let response = client.get(version_url)
+            .header("User-Agent", "termokontur").timeout(Duration::from_secs(6)).send().await?
+            .error_for_status()?;
+        let remote = read_source_version(&response.text().await?).map_err(|_| "Invalid version")?;
+        let installed = result_obj.get("installed_revision").and_then(Value::as_str);
+        let (available, message) = compare_stable(installed, &sha, env!("CARGO_PKG_VERSION"), &remote)
+            .map_err(|_| "Invalid version order")?;
+        Ok::<_, Box<dyn Error + Send + Sync>>((remote, available, message))
+    }.await;
+    let message = match version_result {
+        Ok((remote, available, message)) => {
+            result_obj.insert("latest_version".into(), json!(remote));
+            result_obj.insert("available".into(), json!(available));
+            message
         }
-    } else {
-        result_obj.insert("available".into(), json!(null));
-        result_obj.insert("latest_version".into(), json!(null));
-
-        let version_client = Client::builder()
-            .timeout(Duration::from_secs(6))
-            .build()?;
-        let version_url = GITHUB_VERSION.replace("{sha}", &sha);
-
-        let version_result = async {
-            let resp = version_client.get(&version_url)
-                .header("User-Agent", "termokontur")
-                .send()
-                .await?;
-            if !resp.status().is_success() {
-                return Err("Version fetch error".into());
-            }
-            let text = resp.text().await?;
-            let source_ver = read_source_version(&text).map_err(|_| "Invalid source version")?;
-            let current_ver = env!("CARGO_PKG_VERSION");
-            let v_src = version_order(&source_ver).map_err(|_| "Invalid source version order")?;
-            let v_cur = version_order(current_ver).map_err(|_| "Invalid current version order")?;
-            let older = v_src < v_cur;
-            Ok::<(bool, String), Box<dyn Error + Send + Sync>>((older, source_ver))
-        }.await;
-
-        let message = match version_result {
-            Ok((older, version)) => {
-                result_obj.insert("available".into(), json!(!older));
-                result_obj.insert("latest_version".into(), json!(version.clone()));
-                if older {
-                    format!("Установленная версия {} новее стабильной {}.", env!("CARGO_PKG_VERSION"), version)
-                } else {
-                    "Доступно обновление.".to_owned()
-                }
-            }
-            Err(_) => {
-                "Не удалось определить версию в стабильном канале. Повторите проверку.".to_owned()
-            }
-        };
-
-        let state_val = result_obj.get("state").and_then(Value::as_str).unwrap_or("idle");
-        if state_val != "queued" && state_val != "installing" {
-            result_obj.insert("message".into(), json!(message));
+        Err(_) => {
+            result_obj.insert("latest_version".into(), json!(null));
+            result_obj.insert("available".into(), json!(null));
+            "Не удалось определить версию в стабильном канале. Повторите проверку.".to_owned()
         }
+    };
+    if !matches!(result_obj.get("state").and_then(Value::as_str), Some("queued" | "installing")) {
+        result_obj.insert("message".into(), json!(message));
     }
-
     Ok(Json(Value::Object(result_obj)).into_response())
 }
 
@@ -374,6 +358,19 @@ pub(crate) async fn firmware_retry(db_path: PathBuf) -> Result<Response, Box<dyn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_version_is_observed_not_assumed_from_local_binary() {
+        for (recorded, local, remote, expected) in [
+            (Some("stable"),"1.47.3","1.47.2",None), (Some("stable"),"1.47.1","1.47.2",None),
+            (Some("stable"),"1.47.2","1.47.2",Some(false)), (None,"1.47.2","1.47.2",None),
+            (Some("older"),"1.47.1","1.47.2",Some(true)), (Some("newer"),"1.47.3","1.47.2",Some(false)),
+            (Some("another"),"1.47.2","1.47.2",Some(true)),
+        ] {
+            assert_eq!(compare_stable(recorded,"stable",local,remote).unwrap().0,expected);
+        }
+        assert!(compare_stable(Some("stable"),"stable","1.47.3","not-a-version").is_err());
+    }
 
     #[test]
     fn test_sha_valid() {
