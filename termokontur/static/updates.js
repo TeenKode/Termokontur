@@ -3,7 +3,7 @@
 let updateAvailable=false, updateLatestRevision=null, updateLatestVersion=null;
 let updateInstalledRevision=null, updateState="idle", updateChecking=false;
 let updateRequesting=false, updatePolling=false, updateStartedHere=false;
-let updateSupported=false,updateActionRevision=0;
+let updateSupported=false,updateCanCheck=false,updateActionRevision=0,updateCheckKnown=false,updateCheckAttempted=false;
 const updatePhases=[
   ["preparing","Подготовка"],["downloading","Загрузка исходного кода"],
   ["dependencies","Установка зависимостей"],["firmware","Загрузка прошивки"],
@@ -24,9 +24,12 @@ const updateStateLabels={
 function renderUpdateStatus(r){
   const state=r.state||"idle", active=state==="queued"||state==="installing";
   updateState=state;
-  updateSupported=r.supported;
+  updateSupported=r.supported===true;
+  updateCanCheck=r.can_check??updateSupported;
   if(!updateInstalledRevision&&r.installed_revision)updateInstalledRevision=r.installed_revision;
   if(Object.prototype.hasOwnProperty.call(r,"available")){
+    updateCheckAttempted=true;
+    updateCheckKnown=typeof r.available==="boolean";
     updateAvailable=r.available===true;
     updateLatestRevision=r.latest_revision||null;
     updateLatestVersion=r.latest_version||null;
@@ -38,18 +41,18 @@ function renderUpdateStatus(r){
   $("settings-summary-build").textContent=r.installed_revision?"Сборка "+r.installed_revision.slice(0,12):"Сборка неизвестна";
   $("update-current-build").textContent=r.installed_revision?"Сборка "+r.installed_revision.slice(0,12):"Номер сборки неизвестен";
   if(updateLatestRevision){
-    const note=updateLatestRevision===r.installed_revision?"установлена":
-      updateAvailable?"доступна новая сборка":updateLatestVersion?"более ранняя версия":"";
+    const note=updateCheckKnown&&updateLatestRevision===r.installed_revision?"установлена":
+      updateAvailable?"доступна новая сборка":updateCheckKnown&&updateLatestVersion?"более ранняя версия":"сравнение недоступно";
     $("update-latest-version").textContent=updateLatestVersion?"v"+updateLatestVersion:"Версия не определена";
     $("update-latest-build").textContent=updateLatestRevision.slice(0,12)+(note?" · "+note:"");
   }else{
-    $("update-latest-version").textContent="Не проверено";
-    $("update-latest-build").textContent="Проверьте наличие обновлений";
+    $("update-latest-version").textContent=updateCheckAttempted?"Не удалось проверить":"Не проверено";
+    $("update-latest-build").textContent=updateCheckAttempted?"Повторите проверку":"Проверьте наличие обновлений";
   }
   $("update-state").dataset.state=state;
-  $("update-state-label").textContent=updateStateLabels[state]||"Состояние обновления";
+  $("update-state-label").textContent=state==="idle"&&!updateSupported?"Установка недоступна":(updateStateLabels[state]||"Состояние обновления");
   $("update-state-symbol").textContent=({idle:"○",queued:"◷",installing:"↻",success:"✓",failed:"!"})[state]||"○";
-  setFeedback("update-status-text",r.message||"Проверьте наличие обновлений на GitHub.");
+  setFeedback("update-status-text",(!updateSupported&&r.install_hint)||r.message||"Проверьте наличие обновлений на GitHub.");
   $("update-status-time").textContent=r.updated_at?"Последнее событие: "+when(r.updated_at):"";
   const stepIndex=updatePhases.findIndex(([phase])=>phase===r.phase);
   const step=state==="queued"?0:Math.max(1,stepIndex+1);
@@ -99,7 +102,7 @@ function renderUpdateStatus(r){
 function renderUpdateControls(){
   const active=updateState==="queued"||updateState==="installing";
   const busy=active||updateRequesting||updateChecking;
-  $("check-update").disabled=!updateSupported||busy;
+  $("check-update").disabled=!updateCanCheck||busy;
   $("install-update").disabled=!updateSupported||!updateAvailable||busy;
 }
 async function loadUpdateStatus(){
@@ -127,7 +130,7 @@ async function loadUpdateStatus(){
 
 function initUpdates(){
   onOperation($("check-update"),"Проверяем обновления на GitHub…",async()=>{
-    if(updateChecking||updateRequesting||["queued","installing"].includes(updateState))return;
+    if(!updateCanCheck||updateChecking||updateRequesting||["queued","installing"].includes(updateState))return;
     updateChecking=true;
     updateActionRevision++;
     renderUpdateControls();
@@ -139,9 +142,11 @@ function initUpdates(){
       setFeedback("update-action-feedback",active?"":r.message,r.available===null?"error":"saved");
     }catch(error){
       updateAvailable=false;
+      updateCheckAttempted=true;
+      updateCheckKnown=false;
       updateLatestRevision=null;
       updateLatestVersion=null;
-      $("update-latest-version").textContent="Не проверено";
+      $("update-latest-version").textContent="Не удалось проверить";
       $("update-latest-build").textContent="Проверьте наличие обновлений";
       setFeedback("update-action-feedback","Проверка не удалась. "+error.message,"error");
     }finally{
@@ -150,7 +155,7 @@ function initUpdates(){
     }
   });
   onOperation($("install-update"),"Отправляем запрос на обновление…",async()=>{
-    if(!updateAvailable||updateRequesting||["queued","installing"].includes(updateState))return;
+    if(!updateSupported||!updateAvailable||updateRequesting||["queued","installing"].includes(updateState))return;
     if(!confirm("Установить обновление с GitHub? Панель временно перезапустится; данные будут сохранены."))return;
     updateRequesting=true;
     updateActionRevision++;

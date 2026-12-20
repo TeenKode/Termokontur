@@ -37,23 +37,18 @@ pub(crate) fn read_status_prefix(path: &Path, max_bytes: usize) -> Option<String
     Some(truncate_utf8(&content, max_bytes).to_owned())
 }
 
-pub(super) fn installed_revision(db_path: &Path) -> Option<String> {
+fn installed_revision(db_path: &Path) -> Result<String, &'static str> {
     let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
-    let path = parent.join("installed-revision");
-    let content = fs::read_to_string(path).ok()?;
+    let content = fs::read_to_string(parent.join("installed-revision")).map_err(|e|
+        if e.kind() == std::io::ErrorKind::NotFound { "revision_missing" } else { "revision_unreadable" })?;
     let revision = content.trim();
-    if super::net_ops::sha_valid(revision) {
-        Some(revision.to_owned())
-    } else {
-        None
-    }
+    if super::net_ops::sha_valid(revision) { Ok(revision.to_owned()) } else { Err("revision_invalid") }
 }
 
-pub(super) fn supported(db_path: &Path) -> bool {
-    let systemd_path = std::env::var("TERMOKONTUR_SYSTEMD_UPDATE_PATH")
+fn update_path_unit() -> PathBuf {
+    std::env::var_os("TERMOKONTUR_SYSTEMD_UPDATE_PATH")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/etc/systemd/system/termokontur-update.path"));
-    systemd_path.is_file() && installed_revision(db_path).is_some()
+        .unwrap_or_else(|| PathBuf::from("/etc/systemd/system/termokontur-update.path"))
 }
 
 pub(crate) fn unix_to_iso(secs: i64) -> String {
@@ -121,21 +116,43 @@ pub(super) fn status(db_path: &Path) -> Result<Response, Box<dyn Error + Send + 
 }
 
 pub(super) fn status_value(db_path: &Path) -> Value {
-    status_for(db_path, supported(db_path))
+    status_for(db_path, update_path_unit().is_file())
 }
 
-fn status_for(db_path: &Path, is_supported: bool) -> Value {
+fn status_for(db_path: &Path, unit_file_present: bool) -> Value {
     let revision = installed_revision(db_path);
+    let mut reasons = Vec::new();
+    let mut messages = Vec::new();
+    // File presence is not evidence that the unit is enabled or running.
+    if !unit_file_present {
+        reasons.push("path_unit_unavailable");
+        messages.push("Файл termokontur-update.path не найден или недоступен. В Docker обновите контейнеры вручную.");
+    }
+    if let Err(reason) = &revision {
+        reasons.push(reason);
+        messages.push(match *reason {
+            "revision_missing" => "Файл installed-revision не найден.",
+            "revision_invalid" => "В installed-revision нет корректного номера сборки.",
+            _ => "Не удалось прочитать installed-revision.",
+        });
+    }
+    let is_supported = reasons.is_empty();
+    if !is_supported {
+        messages.push("Установка из панели недоступна. Стабильную версию можно проверить отдельно.");
+    }
     let version = env!("CARGO_PKG_VERSION");
 
     let mut result = json!({
         "supported": is_supported,
+        "can_check": true,
+        "install_blockers": reasons,
+        "install_hint": messages.join(" "),
         "version": version,
         "installed_version": version,
-        "installed_revision": revision,
+        "installed_revision": revision.ok(),
         "state": "idle",
         "phase": null,
-        "message": if is_supported { "" } else { "Автообновление доступно после установки Debian LXC со службой обновления. Для Docker обновляйте контейнеры вручную." },
+        "message": messages.join(" "),
         "updated_at": null,
         "started_at": null,
         "duration_seconds": null,
@@ -270,7 +287,7 @@ fn status_for(db_path: &Path, is_supported: bool) -> Value {
 pub(super) fn request_update(db_path: &Path) -> Result<Response, Box<dyn Error + Send + Sync>> {
     let status = status_value(db_path);
     if status["supported"] != true {
-        return Ok(error(StatusCode::CONFLICT, "Автообновление на сервере не настроено"));
+        return Ok(error(StatusCode::CONFLICT, status["install_hint"].as_str().unwrap_or("Автообновление на сервере не настроено")));
     }
     if matches!(status["state"].as_str(), Some("installing" | "queued")) {
         return Ok(error(StatusCode::CONFLICT, "Обновление уже запущено"));
@@ -323,7 +340,7 @@ mod tests {
         let sha = "a87c33168d56f42afd6022297c85601e0ea54fee";
         let revision = tmp.path().join("installed-revision");
         fs::write(&revision, format!("{sha}\n")).unwrap();
-        assert_eq!(installed_revision(&db).as_deref(), Some(sha));
+        assert_eq!(installed_revision(&db).as_deref(), Ok(sha));
         let path = tmp.path().join("update-status.json");
         fs::write(&path, json!({"state":"installing","target_revision":sha,
             "history":[{"phase":"downloading","message":"test"}]}).to_string()).unwrap();
@@ -335,7 +352,7 @@ mod tests {
         fs::File::open(&path).unwrap().set_modified(past).unwrap();
         assert_eq!(status_for(&db,true)["state"], "failed");
         fs::write(&revision,sha.to_uppercase()).unwrap();
-        assert!(installed_revision(&db).is_none());
+        assert!(installed_revision(&db).is_err());
     }
 
     #[test]
@@ -343,7 +360,12 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("termokontur_test_{}", crate::auth::random_hex(4).unwrap()));
         let _ = fs::create_dir_all(&tmp);
         let db_path = tmp.join("termokontur.sqlite3");
-        assert!(!supported(&db_path));
+        let state = status_for(&db_path, false);
+        assert_eq!(state["install_blockers"],json!(["path_unit_unavailable","revision_missing"]));
+        assert_eq!(state["can_check"], true);
+        assert_eq!(state["supported"], false);
+        fs::write(tmp.join("installed-revision"), "not-a-sha").unwrap();
+        assert_eq!(status_for(&db_path,true)["install_blockers"],json!(["revision_invalid"]));
         let _ = fs::remove_dir_all(&tmp);
     }
 

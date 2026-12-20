@@ -1771,9 +1771,17 @@ async fn firmware_retry_route(State(state): State<Snapshot>, method: Method, hea
     resp
 }
 
+async fn openapi_contract() -> impl IntoResponse {
+    static DOC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let schema = DOC.get_or_init(|| include_str!("openapi.json").replacen(
+        "__TERMOKONTUR_BUILD_VERSION__", env!("CARGO_PKG_VERSION"), 1));
+    ([(header::CONTENT_TYPE, "application/json")], schema.as_str())
+}
+
 fn build_router(state: Snapshot) -> Router {
     let api = Router::new()
         .route("/", any(index_html))
+        .route("/openapi.json", axum::routing::get(openapi_contract))
         .route("/static/{*path}", any(static_asset))
         .route("/sensors/firmware-debug", any(firmware_debug))
         .route("/api/reports", any(reports))

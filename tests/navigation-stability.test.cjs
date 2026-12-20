@@ -308,7 +308,7 @@ test("update controls prevent duplicate or unavailable installations",()=>{
   const context=vm.createContext({$:id=>fields[id]});
   vm.runInContext(fs.readFileSync(path.join(root,"termokontur/static/updates.js"),"utf8"),context);
   const scenarios=[
-    [false,true,"idle",false,false,true,true],
+    [false,true,"idle",false,false,false,true],
     [true,false,"idle",false,false,false,true],
     [true,true,"idle",false,false,false,false],
     [true,true,"queued",false,false,true,true],
@@ -318,7 +318,7 @@ test("update controls prevent duplicate or unavailable installations",()=>{
     [true,true,"failed",false,false,false,false]
   ];
   for(const [supported,available,state,checking,requesting,check,install] of scenarios){
-    vm.runInContext(`updateSupported=${supported};updateAvailable=${available};updateState=${JSON.stringify(state)};updateChecking=${checking};updateRequesting=${requesting};renderUpdateControls();`,context);
+    vm.runInContext(`updateCanCheck=true;updateSupported=${supported};updateAvailable=${available};updateState=${JSON.stringify(state)};updateChecking=${checking};updateRequesting=${requesting};renderUpdateControls();`,context);
     assert.equal(fields["check-update"].disabled,check);
     assert.equal(fields["install-update"].disabled,install);
   }

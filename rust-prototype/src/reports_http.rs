@@ -95,13 +95,13 @@ impl RoomDailyRecord {
     }
 }
 
-fn round1(value: f64) -> f64 {
-    (value * 10.0).round_ties_even() / 10.0
+// Python round(binary64, ndigits) rounds the original float, not value * 10^n.
+// Fixed-precision formatting rounds directly to nearest decimal, ties to even.
+fn decimal_round(value: f64, places: usize) -> f64 {
+    format!("{value:.places$}").parse().expect("formatted f64")
 }
-
-fn round2(value: f64) -> f64 {
-    (value * 100.0).round_ties_even() / 100.0
-}
+fn round1(value: f64) -> f64 { decimal_round(value, 1) }
+fn round2(value: f64) -> f64 { decimal_round(value, 2) }
 
 fn average(values: &[f64]) -> Option<f64> {
     if values.is_empty() {
@@ -1009,6 +1009,30 @@ mod tests {
         )
         .unwrap();
         conn
+    }
+
+    #[test]
+    fn round_matches_python_at_binary_boundaries() {
+        for (x, expected) in [(18.095, 18.09), (2.675, 2.67), (-2.675, -2.67),
+                              (1.125, 1.12), (1.375, 1.38), (2.685, 2.69)] {
+            assert_eq!(round2(x), expected);
+        }
+        assert_eq!(round1(2.55), 2.5);
+        assert_eq!(round1(2.25), 2.2);
+    }
+    #[test]
+    fn daily_threshold_uses_python_rounded_mean_not_individual_reading_count() {
+        let db = setup_db();
+        db.execute_batch("UPDATE rooms SET min_temp=18.1;
+            DELETE FROM readings;
+            INSERT INTO readings VALUES(1,1,18.09,'2026-01-02T08:00:00+00:00','manual','Тест'),
+                                       (2,1,18.10,'2026-01-02T09:00:00+00:00','manual','Тест');").unwrap();
+        let q=HashMap::from([("start".into(),"2026-01-02".into()),("end".into(),"2026-01-02".into())]);
+        let r=build_report(&db,"",1_767_571_200,&q).unwrap().unwrap();
+        assert_eq!(r["room_daily"][0]["average"],18.09);
+        assert_eq!(r["room_daily"][0]["out_of_range"],true);
+        assert_eq!(r["summary"]["out_of_range"],1);
+        assert_eq!(r["summary"]["deviations"],1);
     }
 
     #[test]
