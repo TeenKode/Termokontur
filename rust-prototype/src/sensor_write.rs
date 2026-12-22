@@ -36,13 +36,19 @@ pub fn config(input:&Map<String,Value>)->Result<Value,Vec<Value>> {
             }
         }
     }
+    match input.get("sleep_led_s") {
+        None=>{result.insert("sleep_led_s".into(),json!(30));},
+        Some(v) if matches!(v.as_i64(),Some(0|10|30))=>{result.insert("sleep_led_s".into(),v.clone());},
+        Some(v) if v.as_i64().is_none()=>errors.push(json!({"type":"int_type","loc":["body","sleep_led_s"],"msg":"Input should be a valid integer","input":v})),
+        Some(v)=>errors.push(json!({"type":"value_error","loc":["body","sleep_led_s"],"msg":"Value error, Выберите 0, 10 или 30 секунд","input":v,"ctx":{"error":{}}})),
+    }
     match input.get("enabled") {
         None=>{result.insert("enabled".into(),json!(true));},
         Some(v) if v.is_boolean()=>{result.insert("enabled".into(),v.clone());},
         Some(v)=>errors.push(json!({"type":"bool_type","loc":["body","enabled"],"msg":"Input should be a valid boolean","input":v})),
     }
     let mut allowed:Vec<&str>=FIELDS.iter().map(|f|f.0).collect();
-    allowed.push("enabled");
+    allowed.extend(["enabled","sleep_led_s"]);
     extra_fields(input,&allowed,&mut errors);
     if !errors.is_empty(){return Err(errors);}
     let mut result=Value::Object(result);
@@ -66,6 +72,10 @@ pub fn configure(conn:&Connection,id:&str,input:&Map<String,Value>)->Result<Outc
     let Some((model,raw,applied))=row else{return Ok(error(404,"Датчик не найден"));};
     if model!="c3-sht40-v1" {return Ok(error(410,"Поддержка модели завершена. История показаний доступна в карточке."));}
     let previous:Value=serde_json::from_str(&raw)?;
+    // A pre-feature client editing an existing device must not enable the LED.
+    if !input.contains_key("sleep_led_s") {
+        value["sleep_led_s"]=previous.get("sleep_led_s").cloned().unwrap_or(json!(0));
+    }
     let old=previous["version"].as_i64().ok_or("invalid config version")?;
     let latest=old.max(applied);
     if latest>=2147483647 {return Ok(error(409,"Исчерпан диапазон версий настроек датчика"));}
@@ -428,6 +438,27 @@ pub fn firmware_image(conn:&Connection,id:&str,firmware_id:i64,authorization:&st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sleep_led_compatibility() {
+        let conn=Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE sensor_devices(id TEXT,model TEXT,config TEXT,config_version INTEGER);
+            CREATE TABLE sensor_config_history(device_id TEXT,version INTEGER,config TEXT,UNIQUE(device_id,version));
+            CREATE TABLE sensor_events(id INTEGER PRIMARY KEY,device_id TEXT,at INTEGER,kind TEXT,detail TEXT);
+            INSERT INTO sensor_devices VALUES('old','c3-sht40-v1','{\"version\":1}',1)").unwrap();
+        let empty=Map::new();
+        assert_eq!(config(&empty).unwrap()["sleep_led_s"],30);
+        assert_eq!(configure(&conn,"old",&empty).unwrap().1["sleep_led_s"],0);
+        for value in [json!(10), json!(30), json!(0)] {
+            let (status,cfg)=configure(&conn,"old",json!({"sleep_led_s":value}).as_object().unwrap()).unwrap();
+            assert_eq!(status,200);
+            assert_eq!(cfg["sleep_led_s"],value);
+            assert_eq!(configure(&conn,"old",&empty).unwrap().1["sleep_led_s"],value);
+        }
+        for value in [json!(-1),json!(11),json!(true),json!("30"),Value::Null] {
+            assert_eq!(configure(&conn,"old",json!({"sleep_led_s":value}).as_object().unwrap()).unwrap().0,422);
+        }
+    }
 
     #[test]
     fn bundled_ota_assigns_cached_factory_and_checks_conflicts() {

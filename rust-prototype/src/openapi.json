@@ -275,6 +275,16 @@
             "title": "Send S",
             "type": "integer"
           },
+          "sleep_led_s": {
+            "default": 30,
+            "enum": [
+              0,
+              10,
+              30
+            ],
+            "title": "Sleep Led S",
+            "type": "integer"
+          },
           "tx_qdbm": {
             "default": 34,
             "maximum": 78.0,

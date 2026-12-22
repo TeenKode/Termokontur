@@ -45,6 +45,30 @@ def sync(admin, d, headers, payload):
     return admin.post("/api/sensors/devices/"+d["device_id"]+"/sync", headers=headers, json=payload)
 
 
+def test_sleep_led_legacy_edit_and_sync(admin):
+    device, _, auth, _ = setup_sensor(admin)
+    route = "/api/sensors/devices/" + device["device_id"]
+    new = next(d["config"] for d in admin.get("/api/sensors/devices").json() if d["id"] == device["device_id"])
+    assert new["sleep_led_s"] == 30
+    del new["sleep_led_s"]
+    with db.connect() as conn:
+        conn.execute("UPDATE sensor_devices SET config=? WHERE id=?", (json.dumps(new), device["device_id"]))
+    # A legacy client editing another property must not opt an existing unit in.
+    assert admin.put(route+"/config", json=new).json()["sleep_led_s"] == 0
+    for bad in (False, "10", 20, -1, None):
+        assert admin.put(route+"/config", json={**new,"sleep_led_s":bad}).status_code == 422
+    for desired in (10, 30, 0):
+        changed = admin.put(route+"/config", json={**new,"sleep_led_s":desired})
+        assert changed.status_code == 200
+        response = admin.post(route+"/sync", headers=auth, json={
+            "model":sensors.MODEL, "firmware":"1.48.0", "battery_mv":3900, "rssi":-60,
+            "next_seq":1,"lost":0,"records":[],"config_version":1,"boots":1})
+        assert response.status_code == 200, response.text
+        assert response.json()["config"]["sleep_led_s"] == desired
+        assert response.json()["ack_seq"] == 1
+        assert admin.put(route+"/config", json=new).json()["sleep_led_s"] == desired
+
+
 def test_admin_only_and_no_shared_enrollment_key(client):
     assert client.get("/api/sensors/devices").status_code == 401
     assert client.post("/api/sensors/devices", json={"name":"x","room_id":1}).status_code == 401

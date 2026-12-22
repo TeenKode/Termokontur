@@ -20,10 +20,17 @@ function renderSensorConfigFields(container,config){
     input.type="number";input.name=key;input.min=min;input.max=max;input.required=true;input.value=config[key];
     field.append(input);container.append(field);
   }
+  const field=el("label","","Индикатор датчика во сне"),select=el("select");
+  select.name="sleep_led_s";
+  for(const [value,label] of [[0,"Выключен"],[30,"Раз в 30 с"],[10,"Раз в 10 с"]])option(select,String(value),label);
+  select.value=String(config.sleep_led_s??0);
+  field.append(select,el("small","muted","Начиная с прошивки 1.48.0. Импульс 25 мс. Более частые вспышки быстрее расходуют заряд."));
+  container.append(field);
 }
 function readSensorConfig(form,base,enabled){
   const config={...base,enabled};
   for(const [key] of sensorConfigFields)config[key]=Number(form.elements[key].value);
+  config.sleep_led_s=Number(form.elements.sleep_led_s.value);
   if(config.wifi_min_mv)config.wifi_min_mv=Math.max(config.wifi_min_mv,config.cutoff_mv);
   config.ota_min_mv=Math.max(config.ota_min_mv,config.cutoff_mv,3300);
   return config;
