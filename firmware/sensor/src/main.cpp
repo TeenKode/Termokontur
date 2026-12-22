@@ -35,6 +35,7 @@
 #include "nvs_flash.h"
 #include "policy.hpp"
 #include "network_budget.hpp"
+#include "wifi_join.hpp"
 #include "boot_debug.hpp"
 #include "sensor_drivers.hpp"
 #include "serial_console.hpp"
@@ -72,9 +73,11 @@ static nvs_handle_t nv;
 static bool net_started = false;
 static bool station_started = false;
 static EventGroupHandle_t events;
-static constexpr EventBits_t WIFI_HAS_IP = BIT0, WIFI_DISCONNECTED = BIT1, WIFI_STOPPED = BIT2;
+static constexpr EventBits_t WIFI_HAS_IP = BIT0, WIFI_DISCONNECTED = BIT1, WIFI_STOPPED = BIT2,
+                                 WIFI_ASSOCIATED = BIT3;
 static esp_netif_t *ap_netif = nullptr, *sta_netif = nullptr;
 static int64_t deadline = 0;
+static bool radio_requires_usb = false;
 static std::string last_error;
 static std::string battery_error;
 static Config cfg{.version = 0};
@@ -129,8 +132,12 @@ static bool usb_host_for_setup(bool after_reset) {
   }
   return usb_serial_jtag_is_connected();
 }
+static bool radio_power_ok() {
+  return sensor::wifi::power_ok(charging(), radio_requires_usb,
+                                radio_requires_usb && usb_serial_jtag_is_connected());
+}
 static bool available() {
-  return !charging() && esp_timer_get_time() < deadline;
+  return radio_power_ok() && esp_timer_get_time() < deadline;
 }
 static void radio_pause(uint32_t ms) {
   const int64_t end = std::min(deadline, esp_timer_get_time() + int64_t(ms) * 1000);
@@ -360,13 +367,15 @@ static void stop_network() {
 static void wifi_event(void *, esp_event_base_t base, int32_t id, void *data) {
   if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP)
     xEventGroupSetBits(events, WIFI_HAS_IP);
+  else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED)
+    xEventGroupSetBits(events, WIFI_ASSOCIATED);
   else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
     const auto *disconnected = static_cast<const wifi_event_sta_disconnected_t *>(data);
     if (disconnected) printf("WIFI: disconnected reason=%u\n", (unsigned)disconnected->reason);
-    xEventGroupClearBits(events, WIFI_HAS_IP);
+    xEventGroupClearBits(events, WIFI_HAS_IP | WIFI_ASSOCIATED);
     xEventGroupSetBits(events, WIFI_DISCONNECTED);
   } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_STOP) {
-    xEventGroupClearBits(events, WIFI_HAS_IP);
+    xEventGroupClearBits(events, WIFI_HAS_IP | WIFI_ASSOCIATED);
     xEventGroupSetBits(events, WIFI_STOPPED);
   }
 }
@@ -374,7 +383,7 @@ static bool wifi_has_ip() {
   return events && (xEventGroupGetBits(events) & WIFI_HAS_IP);
 }
 static bool exchange_cancelled() {
-  return charging() || !wifi_has_ip();
+  return !radio_power_ok() || !wifi_has_ip();
 }
 static bool start_wifi(bool ap = false) {
   if (charging())
@@ -392,6 +401,7 @@ static bool start_wifi(bool ap = false) {
     esp_event_loop_create_default();
     esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event,
                                nullptr);
+    esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_CONNECTED, wifi_event, nullptr);
     esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED,
                                wifi_event, nullptr);
     esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_STOP, wifi_event, nullptr);
@@ -399,7 +409,7 @@ static bool start_wifi(bool ap = false) {
   auto &netif = ap ? ap_netif : sta_netif;
   if (!netif)
     netif = ap ? esp_netif_create_default_wifi_ap() : esp_netif_create_default_wifi_sta();
-  xEventGroupClearBits(events, WIFI_HAS_IP | WIFI_DISCONNECTED | WIFI_STOPPED);
+  xEventGroupClearBits(events, WIFI_HAS_IP | WIFI_ASSOCIATED | WIFI_DISCONNECTED | WIFI_STOPPED);
   wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
   if (esp_wifi_init(&init) != ESP_OK)
     return false;
@@ -477,23 +487,10 @@ static void log_wifi_link() {
   if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK)
     printf("WIFI: RSSI=%d dBm channel=%u\n", (int)ap.rssi, (unsigned)ap.primary);
 }
-static bool wifi_up(int64_t connect_end) {
-  if (!available()) return false;
-  if (!start_wifi() || !available()) {
-    last_error = "wifi_unavailable";
-    return false;
-  }
-  wifi_config_t w{};
-  memcpy(w.sta.ssid, ssid.data(), std::min(ssid.size(), sizeof w.sta.ssid));
-  memcpy(w.sta.password, password.data(),
-         std::min(password.size(), sizeof w.sta.password));
-  w.sta.threshold.authmode =
-      password.empty() ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
-  if (esp_wifi_set_config(WIFI_IF_STA, &w) != ESP_OK ||
-      !available() || esp_wifi_start() != ESP_OK) {
-    last_error = "wifi_unavailable";
-    return false;
-  }
+// Only stage timeouts restart the station, never ordinary disconnects. Drain
+// STA_STOP before another connect so delayed events cannot fail the next try.
+static bool enable_station() {
+  if (esp_wifi_start() != ESP_OK) { last_error = "wifi_unavailable"; return false; }
   station_started = true;
   if (esp_wifi_set_ps(WIFI_PS_NONE) != ESP_OK) {
     puts("TK WIFI result=failed reason=modem_sleep");
@@ -503,30 +500,83 @@ static bool wifi_up(int64_t connect_end) {
   puts("TK WIFI power_save=off");
   if (esp_wifi_set_max_tx_power(cfg.tx_qdbm) != ESP_OK)
     puts("WIFI: configured transmit power rejected");
-  for (int tries = 0; tries < 3 && available() && esp_timer_get_time() < connect_end; tries++) {
+  return true;
+}
+struct WifiJoinIO {
+  int64_t now() const { return esp_timer_get_time(); }
+  bool cancelled() const { return !radio_power_ok(); }
+  bool connect(unsigned attempt, int64_t end) const {
     xEventGroupClearBits(events, WIFI_DISCONNECTED);
-    puts("TK WIFI attempt=connect");
-    const auto connected = esp_wifi_connect();
-    if (connected != ESP_OK)
-      printf("WIFI: connect failed: %s\n", esp_err_to_name(connected));
-    const int64_t attempt = std::min<int64_t>(connect_end, esp_timer_get_time() + 10000000);
-    while (connected == ESP_OK && available() && esp_timer_get_time() < attempt) {
-      const auto bits = xEventGroupGetBits(events);
-      if (bits & WIFI_HAS_IP) {
-        log_wifi_link();
-        return prepare_dns();
+    printf("TK WIFI attempt=connect n=%u remaining_ms=%lld\n", attempt,
+           (long long)((end - now()) / 1000));
+    const auto result = esp_wifi_connect();
+    if (result != ESP_OK) printf("WIFI: connect failed: %s\n", esp_err_to_name(result));
+    return result == ESP_OK;
+  }
+  sensor::wifi::Link link() const {
+    using sensor::wifi::Link;
+    const auto bits = xEventGroupGetBits(events);
+    if (bits & WIFI_DISCONNECTED) return Link::disconnected;
+    if (bits & WIFI_HAS_IP) return Link::ipv4;
+    return bits & WIFI_ASSOCIATED ? Link::associated : Link::waiting;
+  }
+  void dhcp(unsigned attempt, int64_t end) const {
+    printf("TK WIFI stage=dhcp n=%u remaining_ms=%lld\n", attempt,
+           (long long)((end - now()) / 1000));
+  }
+  void failed(unsigned attempt, sensor::wifi::Phase phase) const {
+    printf("TK WIFI result=failed reason=%s n=%u\n",
+           phase == sensor::wifi::Phase::dhcp ? "dhcp" : "association", attempt);
+  }
+  void wait_until(int64_t end) const {
+    while (now() < end && !cancelled()) vTaskDelay(1);
+  }
+  bool retire(int64_t end) const {
+    xEventGroupClearBits(events, WIFI_STOPPED);
+    if (esp_wifi_stop() != ESP_OK) return false;
+    const auto stop_end = std::min<int64_t>(end, now() + 1000000);
+    while (now() < stop_end && !cancelled()) {
+      if (xEventGroupGetBits(events) & WIFI_STOPPED) {
+        station_started = false;
+        xEventGroupClearBits(events, WIFI_HAS_IP | WIFI_ASSOCIATED | WIFI_DISCONNECTED | WIFI_STOPPED);
+        return now() < end && !cancelled() && enable_station();
       }
-      if (bits & WIFI_DISCONNECTED) break;
-      radio_pause(100);
+      vTaskDelay(1);
     }
-    if (!available()) break;
-    puts("TK WIFI result=failed reason=association");
-    if (!(xEventGroupGetBits(events) & WIFI_DISCONNECTED) && esp_wifi_disconnect() == ESP_OK) {
-      xEventGroupWaitBits(events, WIFI_DISCONNECTED, pdFALSE, pdFALSE, pdMS_TO_TICKS(200));
-    }
+    return false;
+  }
+};
+static bool wifi_up(int64_t connect_end) {
+  connect_end = std::min(connect_end, deadline);
+  const auto allowed = [connect_end] { return radio_power_ok() && esp_timer_get_time() < connect_end; };
+  if (!allowed() || !start_wifi() || !allowed()) {
+    last_error = "wifi_unavailable";
+    return false;
+  }
+  wifi_config_t w{};
+  memcpy(w.sta.ssid, ssid.data(), std::min(ssid.size(), sizeof w.sta.ssid));
+  memcpy(w.sta.password, password.data(),
+         std::min(password.size(), sizeof w.sta.password));
+  w.sta.threshold.authmode =
+      password.empty() ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
+  if (esp_wifi_set_config(WIFI_IF_STA, &w) != ESP_OK || !allowed()) {
+    last_error = "wifi_unavailable";
+    return false;
+  }
+  if (!enable_station()) return false;
+  WifiJoinIO io;
+  const auto result = sensor::wifi::join(io, connect_end);
+  if (result == sensor::wifi::Result::ready && allowed()) {
+    log_wifi_link();
+    return prepare_dns();
   }
   last_error = "wifi_unavailable";
+  printf("TK WIFI end=%s\n", result == sensor::wifi::Result::cancelled ? "power_cancelled" :
+         result == sensor::wifi::Result::reset_failed ? "station_reset_failed" : "budget_exhausted");
   return false;
+}
+static bool initial_wifi_up() {
+  return wifi_up(sensor::wifi::initial_end(esp_timer_get_time(), deadline));
 }
 static int timeout_ms() {
   return sensor::http_timeout_ms(deadline - esp_timer_get_time());
@@ -727,7 +777,7 @@ static std::string post(const std::string &path, const std::string &body,
       // Leave part of the same radio budget for the actual HTTPS request.
       if (remaining < 3000000) break;
       stop_network();
-      if (!wifi_up(std::min<int64_t>(deadline - 1500000, now + 6000000))) return "";
+      if (!wifi_up(sensor::wifi::reconnect_end(now, deadline))) return "";
     }
     if (attempt > 1)
       printf("HTTPS: retry %u/3 for %s, remaining=%lld ms\n", attempt, path.c_str(),
@@ -1236,7 +1286,7 @@ static bool sync(sensor::Journal &journal, uint16_t mv, bool time_prepared,
                  SyncProgress &progress) {
   // Reuse the trusted server time and Wi-Fi connection if already obtained.
   if (!time_prepared) {
-    if (!wifi_up(deadline))
+    if (!initial_wifi_up())
       return false;
     if (!sync_time())
       return false;
@@ -2481,7 +2531,8 @@ extern "C" void app_main() {
     const auto budget = sensor::radio_budget_s(cfg.wifi_budget_s, true);
     printf("FACTORY: USB registration, Wi-Fi budget=%u s\n", (unsigned)budget);
     deadline = esp_timer_get_time() + (int64_t)budget * 1000000;
-    const bool registered = wifi_up(deadline) && sync_time() && enroll();
+    radio_requires_usb = true;
+    const bool registered = initial_wifi_up() && sync_time() && enroll();
     stop_network();
     if (!registered) {
       printf("FACTORY: registration not confirmed (%s); retry in 5 minutes or hold BOOT after RESET for manual setup\n", last_error.c_str());
@@ -2618,6 +2669,7 @@ extern "C" void app_main() {
   // The normal path and legacy one-shot BOOT run this loop exactly once.
   for (;;) {
   if (charging()) sleep_for(cfg.measure_s);
+  radio_requires_usb = usb_without_battery;
   const int64_t session_end = boot_session_active ? boot_debug_end_us : 0;
   if (!sensor::boot_work_allowed(esp_timer_get_time(), session_end, charging())) break;
 
@@ -2671,7 +2723,7 @@ extern "C" void app_main() {
   bool time_prepared = false;
   if (bootstrap_after_sample && !charging()) {
     deadline = sensor::boot_radio_end(esp_timer_get_time(), radio_budget, session_end);
-    if (wifi_up(deadline)) time_prepared = sync_time();
+    if (initial_wifi_up()) time_prepared = sync_time();
     if (time_prepared && !measurement.quality) {
       const auto restored = sensor::sample_epoch(time(nullptr), sampled_us, esp_timer_get_time());
       if (restored) {
