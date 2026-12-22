@@ -1,2 +1,2 @@
 """Termokontur — room temperature monitoring."""
-__version__ = "1.47.3"
+__version__ = "1.47.4"

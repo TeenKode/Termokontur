@@ -1,4 +1,5 @@
 #include "policy.hpp"
+#include "wifi_join_cases.hpp"
 #include "battery.hpp"
 #include "boot_debug.hpp"
 #include "serial_console.hpp"
@@ -29,6 +30,7 @@ static void test_serial_lines() {
 }
 
 int main() {
+  wifi_join_test::run();
   {
     assert(sensor::valid_clock_epoch(1700000000LL));
     assert(sensor::valid_clock_epoch(4102444800LL));
