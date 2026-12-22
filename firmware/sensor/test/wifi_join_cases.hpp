@@ -10,11 +10,13 @@ constexpr int64_t never = INT64_MAX;
 struct Attempt {
   int64_t down = never, assoc = never, ip = never;
   bool accepted = true;
+  unsigned reason = 2;
 };
 struct Fixture {
   std::vector<Attempt> script;
   std::vector<int64_t> starts, dhcp_ends;
   std::vector<Phase> failures;
+  std::vector<Scan> scans;
   int64_t clock = 0, cancel_at = never;
   int resets = 0;
   bool resets_ok = true;
@@ -22,7 +24,8 @@ struct Fixture {
   int64_t now() const { return clock; }
   bool cancelled() const { return clock >= cancel_at; }
   const Attempt &active() const { return script[std::min(script.size(), starts.size()) - 1]; }
-  bool connect(unsigned n, int64_t end) {
+  bool connect(unsigned n, int64_t end, Scan scan) {
+    scans.push_back(scan);
     assert(clock < end && !cancelled() && n == starts.size() + 1);
     starts.push_back(clock);
     return active().accepted;
@@ -37,11 +40,91 @@ struct Fixture {
   }
   void wait_until(int64_t end) { assert(end >= clock); clock = std::min(end, cancel_at); }
   void dhcp(unsigned, int64_t end) { dhcp_ends.push_back(end); }
-  void failed(unsigned, Phase phase) { failures.push_back(phase); }
+  Loss failed(unsigned, Phase phase, bool, bool) {
+    failures.push_back(phase);
+    return {active().reason, active().assoc <= now() - starts.back()};
+  }
   bool retire(int64_t end) { assert(now() < end && !cancelled()); ++resets; return resets_ok; }
 };
 
+// Driver-contract fixture, not a replacement AP selection algorithm: IDF
+// owns the scan, the threshold filter and sorting. Check which scan mode the
+// real join loop requests for differing AP topologies and failure histories.
+struct AirFixture : Fixture {
+  struct AP { int signal; bool matches, eligible, serves; };
+  std::vector<AP> air;
+  std::vector<int> chosen;
+  Attempt current;
+  explicit AirFixture(std::vector<AP> a) : Fixture({{}}), air(std::move(a)) {}
+  bool connect(unsigned n,int64_t end,Scan mode) {
+    Fixture::connect(n,end,mode);
+    int best=-1;
+    for (size_t i=0;i<air.size();++i) {
+      if (!air[i].matches || !air[i].eligible) continue;
+      if (best<0 || air[i].signal>air[best].signal) best=static_cast<int>(i);
+      if (mode==Scan::fast) break;
+    }
+    chosen.push_back(best);
+    current = best>=0 && air[best].serves ? Attempt{never,second,2*second} : Attempt{second};
+    return true;
+  }
+  Link link() const {
+    const auto age=now()-starts.back();
+    return age>=current.down ? Link::disconnected : age>=current.ip ? Link::ipv4 :
+           age>=current.assoc ? Link::associated : Link::waiting;
+  }
+};
+inline void scan_tests() {
+  const auto budget=initial_end(0,120*second);
+  AirFixture multi({{-76,true,true,false},{-18,true,false,true},{-12,false,true,true},{-54,true,true,true}});
+  assert(join(multi,budget)==Result::ready);
+  assert((multi.scans==std::vector<Scan>{Scan::fast,Scan::fast,Scan::all}));
+  assert((multi.chosen==std::vector<int>{0,0,3}));
+  assert(multi.resets==0);
+  AirFixture single({{-61,true,true,true}});
+  assert(join(single,budget)==Result::ready && single.scans.size()==1 && single.scans[0]==Scan::fast);
+
+  for (unsigned r:{2U,15U,39U,205U}) {
+    Fixture recovery({{second,never,never,true,r},{second,never,never,true,r},{never,second,2*second}});
+    assert(join(recovery,budget)==Result::ready && recovery.scans[2]==Scan::all);
+  }
+  for (unsigned r:{8U,202U,210U,211U,212U,245U}) {
+    Fixture excluded({{second,never,never,true,r},{second,never,never,true,r},{never,second,2*second}});
+    assert(join(excluded,budget)==Result::ready && excluded.scans[2]==Scan::fast);
+  }
+  Fixture stable_loss({{second,500000},{second,500000},{never,second,2*second}});
+  assert(join(stable_loss,budget)==Result::ready && stable_loss.scans[2]==Scan::fast);
+  Fixture short_window({{100000}});
+  assert(join(short_window,reconnect_end(0,budget))==Result::expired);
+  assert(std::count(short_window.scans.begin(),short_window.scans.end(),Scan::all)==0);
+  Fixture capped({{500000}});
+  assert(join(capped,budget)==Result::expired && capped.now()<=budget);
+  std::vector<int64_t> full;
+  for (size_t i=0;i<capped.scans.size();++i)
+    if (capped.scans[i]==Scan::all) full.push_back(capped.starts[i]);
+  assert(full.size()==2 && full[1]-full[0]>=20*second);
+  Fixture aborted({{second},{second},{}});
+  aborted.cancel_at=6*second;
+  assert(join(aborted,budget)==Result::cancelled && aborted.now()==aborted.cancel_at);
+  assert(aborted.scans.back()==Scan::all && aborted.resets==0);
+
+  Selection s;s.failed(true,true,false,{39,false});s.failed(true,true,false,{205,false});
+  assert(s.choose(0,8000000-1)==Scan::fast);assert(s.choose(0,8000000)==Scan::all);
+  AttemptTrace t;
+  assert(!t.ipv4());t.begin(1,20);assert(!t.ipv4());
+  assert(t.associate(1,3) && t.disconnect(39,1) && t.channel==3 && t.had_link);
+  assert(!t.ipv4() && !t.associate(1,3) && !t.disconnect(8,1) && t.reason==39);
+  t.begin(2,50);assert(!t.had_link && !t.ipv4() && !t.got_ip && !t.channel && !t.reason);
+  assert(t.associate(1,3) && t.ipv4() && t.disconnect(8,2) && !t.channel);
+  ApAliases aliases;
+  uint8_t a[6]{2,0,0,0,0,1}, invalid[6]{};
+  assert(aliases.alias(a)==1 && aliases.alias(invalid)==0 && aliases.alias(nullptr)==0);
+  for (unsigned i=2;i<=9;++i) { a[5]=i;assert(aliases.alias(a)==(i<=8?i:0)); }
+  a[5]=1;assert(aliases.alias(a)==1);ApAliases another_boot;a[5]=2;assert(another_boot.alias(a)==1);
+}
+
 inline void run() {
+  scan_tests();
   const auto boot_end = initial_end(0, 120 * second);
   assert(boot_end == 108 * second);
   const auto battery_end = initial_end(0, 45 * second);
