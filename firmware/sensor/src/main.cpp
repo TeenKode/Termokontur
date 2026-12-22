@@ -369,20 +369,54 @@ static void stop_network() {
   esp_deep_sleep_start();
   __builtin_unreachable();
 }
+// Event callbacks run on the default event-loop task. Serialize trace + bits
+// with attempt boundaries; never block this lock on radio operations or USB IO.
+static_assert(WIFI_REASON_AUTH_EXPIRE == 2 && WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT == 15 &&
+              WIFI_REASON_TIMEOUT == 39 && WIFI_REASON_CONNECTION_FAIL == 205);
+static std::mutex wifi_trace_mutex;
+static sensor::wifi::ApAliases wifi_aliases;
+static sensor::wifi::AttemptTrace wifi_trace;
 static void wifi_event(void *, esp_event_base_t base, int32_t id, void *data) {
-  if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP)
-    xEventGroupSetBits(events, WIFI_HAS_IP);
-  else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED)
-    xEventGroupSetBits(events, WIFI_ASSOCIATED);
-  else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
-    const auto *disconnected = static_cast<const wifi_event_sta_disconnected_t *>(data);
-    if (disconnected) printf("WIFI: disconnected reason=%u\n", (unsigned)disconnected->reason);
-    xEventGroupClearBits(events, WIFI_HAS_IP | WIFI_ASSOCIATED);
-    xEventGroupSetBits(events, WIFI_DISCONNECTED);
-  } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_STOP) {
-    xEventGroupClearBits(events, WIFI_HAS_IP | WIFI_ASSOCIATED);
-    xEventGroupSetBits(events, WIFI_STOPPED);
+  sensor::wifi::AttemptTrace t;
+  int rssi = 0;
+  const char *event = nullptr;
+  {
+    std::lock_guard<std::mutex> guard(wifi_trace_mutex);
+    if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+      const auto *e = static_cast<const ip_event_got_ip_t *>(data);
+      if (!e || !e->ip_info.ip.addr || e->esp_netif != sta_netif || !wifi_trace.ipv4()) return;
+      xEventGroupSetBits(events, WIFI_HAS_IP);
+      event = "ipv4";
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
+      const auto *e = static_cast<const wifi_event_sta_connected_t *>(data);
+      if (!wifi_trace.active || !e || !wifi_trace.associate(wifi_aliases.alias(e->bssid),e->channel)) return;
+      xEventGroupSetBits(events, WIFI_ASSOCIATED);
+      event = "associated";
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+      const auto *e = static_cast<const wifi_event_sta_disconnected_t *>(data);
+      if (!wifi_trace.active || !wifi_trace.disconnect(e ? e->reason : 0, e ? wifi_aliases.alias(e->bssid) : 0)) return;
+      rssi = e ? e->rssi : 0;
+      xEventGroupClearBits(events, WIFI_HAS_IP | WIFI_ASSOCIATED);
+      xEventGroupSetBits(events, WIFI_DISCONNECTED);
+      event = "disconnect";
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_STOP) {
+      wifi_trace.active = false;
+      xEventGroupClearBits(events, WIFI_HAS_IP | WIFI_ASSOCIATED);
+      xEventGroupSetBits(events, WIFI_STOPPED);
+      return;
+    } else return;
+    t = wifi_trace;
   }
+  char ap[16]="n/a", ch[12]="n/a", signal[12]="n/a";
+  if (t.ap) snprintf(ap,sizeof ap,"AP%u",t.ap);
+  if (t.channel) snprintf(ch,sizeof ch,"%u",t.channel);
+  if (rssi && rssi != INT8_MIN) snprintf(signal,sizeof signal,"%d",rssi);
+  char detail[108]{};
+  if (base==WIFI_EVENT && id==WIFI_EVENT_STA_DISCONNECTED)
+    snprintf(detail,sizeof detail," reason=%u(%s) event_rssi_dbm=%s",
+             t.reason,sensor::wifi::reason_name(t.reason),signal);
+  printf("TK WIFI event=%s n=%u stage=%s elapsed_ms=%lld ap=%s channel=%s%s\n",
+         event,t.number,t.stage(),(long long)((esp_timer_get_time()-t.start)/1000),ap,ch,detail);
 }
 static bool wifi_has_ip() {
   return events && (xEventGroupGetBits(events) & WIFI_HAS_IP);
@@ -508,13 +542,40 @@ static bool enable_station() {
   return true;
 }
 struct WifiJoinIO {
+  wifi_config_t &config;
+  sensor::wifi::Scan applied = sensor::wifi::Scan::fast;
   int64_t now() const { return esp_timer_get_time(); }
   bool cancelled() const { return !radio_power_ok(); }
-  bool connect(unsigned attempt, int64_t end) const {
-    xEventGroupClearBits(events, WIFI_DISCONNECTED);
-    printf("TK WIFI attempt=connect n=%u remaining_ms=%lld\n", attempt,
-           (long long)((end - now()) / 1000));
+  bool connect(unsigned attempt, int64_t end, sensor::wifi::Scan scan) {
+    if (now() >= end || cancelled()) return false;
+    if (scan != applied) {
+      // Only between terminal attempts (or after the STA_STOP barrier).
+      // Keep the exact original security, credential, channel and BSSID fields.
+      config.sta.scan_method = scan == sensor::wifi::Scan::all ? WIFI_ALL_CHANNEL_SCAN : WIFI_FAST_SCAN;
+      const auto err = esp_wifi_set_config(WIFI_IF_STA,&config);
+      if (err != ESP_OK) {
+        printf("TK WIFI config_scan_error=%s n=%u\n",esp_err_to_name(err),attempt);
+        return false;
+      }
+      applied = scan;
+    }
+    {
+      std::lock_guard<std::mutex> guard(wifi_trace_mutex);
+      wifi_trace.begin(attempt,now());
+      xEventGroupClearBits(events, WIFI_DISCONNECTED | WIFI_ASSOCIATED | WIFI_HAS_IP);
+    }
+    printf("TK WIFI attempt=connect n=%u scan=%s remaining_ms=%lld\n", attempt,
+           scan == sensor::wifi::Scan::all ? "all_by_signal" : "fast", (long long)((end - now()) / 1000));
+    if (now() >= end || cancelled()) {
+      std::lock_guard<std::mutex> guard(wifi_trace_mutex);
+      wifi_trace.active = false;
+      return false;
+    }
     const auto result = esp_wifi_connect();
+    if (result != ESP_OK) {
+      std::lock_guard<std::mutex> guard(wifi_trace_mutex);
+      wifi_trace.active = false;
+    }
     if (result != ESP_OK) printf("WIFI: connect failed: %s\n", esp_err_to_name(result));
     return result == ESP_OK;
   }
@@ -529,9 +590,18 @@ struct WifiJoinIO {
     printf("TK WIFI stage=dhcp n=%u remaining_ms=%lld\n", attempt,
            (long long)((end - now()) / 1000));
   }
-  void failed(unsigned attempt, sensor::wifi::Phase phase) const {
-    printf("TK WIFI result=failed reason=%s n=%u\n",
-           phase == sensor::wifi::Phase::dhcp ? "dhcp" : "association", attempt);
+  sensor::wifi::Loss failed(unsigned attempt, sensor::wifi::Phase phase, bool accepted, bool timeout) const {
+    sensor::wifi::AttemptTrace t;
+    {
+      std::lock_guard<std::mutex> guard(wifi_trace_mutex);
+      t = wifi_trace;
+    }
+    const bool current = accepted && t.number == attempt;
+    printf("TK WIFI result=failed n=%u stage=%s cause=%s elapsed_ms=%lld\n",attempt,
+           (current && t.had_link) || phase == sensor::wifi::Phase::dhcp ? "dhcp" : "association",
+           !accepted ? "start_rejected" : timeout ? "window_end" : "disconnect",
+           current ? (long long)((now()-t.start)/1000) : 0LL);
+    return current ? sensor::wifi::Loss{t.reason,t.had_link} : sensor::wifi::Loss{};
   }
   void wait_until(int64_t end) const {
     while (now() < end && !cancelled()) vTaskDelay(1);
@@ -562,6 +632,8 @@ static bool wifi_up(int64_t connect_end) {
   memcpy(w.sta.ssid, ssid.data(), std::min(ssid.size(), sizeof w.sta.ssid));
   memcpy(w.sta.password, password.data(),
          std::min(password.size(), sizeof w.sta.password));
+  w.sta.scan_method = WIFI_FAST_SCAN;
+  w.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
   w.sta.threshold.authmode =
       password.empty() ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
   if (esp_wifi_set_config(WIFI_IF_STA, &w) != ESP_OK || !allowed()) {
@@ -569,7 +641,7 @@ static bool wifi_up(int64_t connect_end) {
     return false;
   }
   if (!enable_station()) return false;
-  WifiJoinIO io;
+  WifiJoinIO io{w};
   const auto result = sensor::wifi::join(io, connect_end);
   if (result == sensor::wifi::Result::ready && allowed()) {
     log_wifi_link();

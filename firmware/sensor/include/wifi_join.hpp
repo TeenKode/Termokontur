@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <cstdint>
+#include "wifi_ap_policy.hpp"
 
 namespace sensor::wifi {
 constexpr int64_t second = 1000000;
@@ -30,10 +31,11 @@ template<class IO>
 Result join(IO &io, int64_t end) {
   constexpr auto association = 15 * second, dhcp = 30 * second;
   unsigned attempt = 0;
+  Selection selection;
   while (io.now() < end && !io.cancelled()) {
     const auto start = io.now();
     if (attempt && end - start < second) break;
-    const bool accepted = io.connect(++attempt, end);
+    const bool accepted = io.connect(++attempt, end, selection.choose(start,end));
     auto phase = Phase::association;
     auto phase_end = std::min(end, start + association);
     bool pending = accepted;
@@ -51,7 +53,8 @@ Result join(IO &io, int64_t end) {
       io.wait_until(std::min(phase_end, now + 50000));
     }
     if (io.cancelled()) return Result::cancelled;
-    io.failed(attempt, phase);
+    const Loss loss = io.failed(attempt, phase, accepted, pending);
+    selection.failed(accepted,phase == Phase::association,pending,loss);
     if (end - io.now() < second) break;
     if (pending && !io.retire(end))
       return io.cancelled() ? Result::cancelled :
