@@ -193,6 +193,9 @@ function readSensorWifi(form){
   if(password&&!ssid)throw Error("Укажите сеть Wi-Fi для пароля");
   return {ssid,password,dns_primary:dnsPrimary,dns_secondary:dnsSecondary};
 }
+// Device-local setup schema is strict in older firmware. Send the LED field
+// only to the server; every version receives its desired config on normal sync.
+function usbLocalConfig(config){const local={...config};delete local.sleep_led_s;return local;}
 function usbSettings(){
   const form=$("sensor-usb-form");if(!form.reportValidity())return null;
   const url=new URL($("usb-server").value);
@@ -242,7 +245,7 @@ async function usbRun(flash){
           usbStatus("Готовим одноразовое разрешение и записываем настройки вместе с прошивкой…");
           const auth=await api("/api/sensors/usb/prepare","POST",{hardware_id:hardware,name:data.name,room_id:data.room_id,sensor_type:data.sensor_type,config:data.config});
           if(!/^[a-f0-9]{64}$/.test(auth.ticket))throw Error("Сервер не выдал разрешение заводской настройки");
-          return {...data.settings,hardware_id:hardware,factory_ticket:auth.ticket,device:"",code:"",sensor_type:data.sensor_type,config:{...data.config,version:1}};
+          return {...data.settings,hardware_id:hardware,factory_ticket:auth.ticket,device:"",code:"",sensor_type:data.sensor_type,config:usbLocalConfig({...data.config,version:1})};
         }:null,
         checkBoard:hardware=>api("/api/sensors/usb/check/"+hardware),progress:value=>{$("usb-progress").value=value;},
         log:appendUsbLog});
@@ -277,7 +280,7 @@ async function usbRun(flash){
       hello.journal_recovery?{archive_recovery:true}:{};
     if(deferred&&hello.provisioned===false&&!hello.journal_device&&!hello.journal_recovery){
       usbStatus("Сохраняем параметры и проверяем память платы…");
-      await verifySaved({...base,device:"",config:data.config});
+      await verifySaved({...base,device:"",config:usbLocalConfig(data.config)});
       savedLocally=true;
     }else if(!deferred) usbStatus("Старая прошивка: проверка записи недоступна. Разрешаем подключение…");
     usbStatus("Проверяем подпись платы и разрешаем подключение…");
@@ -286,7 +289,7 @@ async function usbRun(flash){
     const approval=await api("/api/sensors/onboard","POST",{...identity,...archive,challenge:challenge.challenge,signature:signed.signature,name:data.name,room_id:data.room_id,config:data.config});
     approved=true;
     usbStatus("Доступ выдан. Сохраняем окончательные настройки…");
-    const final={...base,device:approval.device_id,config:approval.config};
+    const final={...base,device:approval.device_id,config:usbLocalConfig(approval.config)};
     if(deferred){
       await verifySaved(final);
       usbStatus("Настройки сверены с памятью. Завершаем настройку…");

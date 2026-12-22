@@ -23,7 +23,14 @@ with tempfile.TemporaryDirectory(prefix="termokontur-ui-") as tmp:
          "TERMOKONTUR_ADMIN_PASSWORD":"browser-smoke-password",
          "TERMOKONTUR_TZ":"Asia/Vladivostok"}
     log=open(Path(tmp)/"server.log","w+")
-    proc=subprocess.Popen([sys.executable,"-m","uvicorn","termokontur.app:app","--host","127.0.0.1","--port",str(port)],cwd=ROOT,env=env,stdout=log,stderr=log)
+    if binary := os.getenv("TERMOKONTUR_TEST_RUST_BIN"):
+        env.update(TERMOKONTUR_HOST="127.0.0.1", TERMOKONTUR_PORT=str(port),
+                   TERMOKONTUR_STATIC_DIR=str(ROOT/"termokontur"/"static"),
+                   TERMOKONTUR_FETCH_FIRMWARE="0", TERMOKONTUR_BACKUP_INTERVAL_DAYS="0")
+        command=[binary,"--serve-live",env["TERMOKONTUR_DB"]]
+    else:
+        command=[sys.executable,"-m","uvicorn","termokontur.app:app","--host","127.0.0.1","--port",str(port)]
+    proc=subprocess.Popen(command,cwd=ROOT,env=env,stdout=log,stderr=log)
     base=f"http://127.0.0.1:{port}"
     try:
         for _ in range(100):
@@ -61,6 +68,9 @@ with tempfile.TemporaryDirectory(prefix="termokontur-ui-") as tmp:
                     local.strftime("%d.%m, %H:%M GMT+10"))
                 assert "Датчик <тест>"==page.text_content("#sensor-title")
                 page.locator('#sensor-detail details summary').nth(0).click()
+                led=page.locator('#sensor-config-form select[name="sleep_led_s"]')
+                expect(led).to_have_value("30")
+                led.select_option("10")
                 page.fill('#sensor-config-form input[name="measure_s"]','3600')
                 page.click('#sensor-config-form button')
                 expect(page.locator('#sensor-detail-state')).to_contain_text('1 / 2')
@@ -74,7 +84,8 @@ with tempfile.TemporaryDirectory(prefix="termokontur-ui-") as tmp:
                 payload={"model":"c3-sht40-v1","firmware":"1.5.34","records":[],
                          "next_seq":49,"lost":0,"rssi":-65,"battery_mv":3910,
                          "config_version":2,"boots":49,"boot_debug_supported":True}
-                assert api.post(endpoint+'/sync',headers=headers,json=payload).status_code==200
+                configured=api.post(endpoint+'/sync',headers=headers,json=payload)
+                assert configured.status_code==200 and configured.json()["config"]["sleep_led_s"]==10
                 page.click("#sensor-refresh")
                 expect(page.locator("#sensor-boot-debug-queue")).to_be_enabled()
                 page.select_option("#sensor-boot-debug-duration","900")

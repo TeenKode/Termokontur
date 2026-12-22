@@ -42,8 +42,16 @@ class Config(Strict):
     cutoff_mv: int = Field(default=3300, ge=3000, le=4200)
     ota_min_mv: int = Field(default=3600, ge=0, le=4200)
     tx_qdbm: int = Field(default=34, ge=8, le=78)
+    sleep_led_s: int = Field(default=30, json_schema_extra={"enum": [0, 10, 30]})
     adc_scale_ppm: int = Field(default=2000000, ge=1600000, le=2400000)
     enabled: bool = True
+
+    @field_validator("sleep_led_s")
+    @classmethod
+    def permitted_led_interval(cls, value):
+        if value not in (0, 10, 30):
+            raise ValueError("Выберите 0, 10 или 30 секунд")
+        return value
 
     @model_validator(mode="after")
     def coherent(self):
@@ -412,6 +420,8 @@ def router(require_admin):
         with db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             d = get_supported_device(conn, device)
+            if "sleep_led_s" not in payload.model_fields_set:
+                payload.sleep_led_s = json.loads(d["config"]).get("sleep_led_s", 0)
             payload.version = next_config_version(conn, d)
             conn.execute("UPDATE sensor_devices SET config=? WHERE id=?", (payload.model_dump_json(), device))
             event(conn, device, "config", f"Ожидает доставки: версия {payload.version}")

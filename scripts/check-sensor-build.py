@@ -44,3 +44,5 @@ for line in (folder/'partitions.csv').read_text().splitlines():
     expected[name]=(start,length)
 assert actual==expected,(actual,expected)
 print(f'ESP32-C3 {version}, {len(image)} bytes; app descriptor, partitions, TLS dates and rollback config verified')
+
+run_path(str(root/"scripts/check-sensor-stub.py"))["guard"](folder/".pio/build/esp32-c3-supermini")

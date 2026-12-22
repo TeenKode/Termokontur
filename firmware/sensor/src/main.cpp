@@ -34,6 +34,8 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "policy.hpp"
+#include "sleep_heartbeat.hpp"
+void configure_sleep_led(uint32_t seconds, uint32_t mode);
 #include "network_budget.hpp"
 #include "wifi_join.hpp"
 #include "boot_debug.hpp"
@@ -81,6 +83,8 @@ static bool radio_requires_usb = false;
 static std::string last_error;
 static std::string battery_error;
 static Config cfg{.version = 0};
+// The original config blob/CRC/size stay unchanged for older OTA images.
+static sensor::heartbeat::Setting sleep_led{};
 static State state;
 static sensor::StateCheckpoint state_checkpoint;
 static std::string ssid, password, server, device, code, token, ca,
@@ -338,7 +342,7 @@ static void stop_network() {
     net_started = false;
   }
 }
-[[noreturn]] static void sleep_for(uint32_t seconds) {
+[[noreturn]] static void sleep_for(uint32_t seconds, uint32_t led_period = 0) {
   stop_network();
   // Idle wakes retain their diagnostic count in RTC; do not wear NVS
   // solely for this counter. Sequence and ACK writes remain synchronous.
@@ -351,7 +355,7 @@ static void stop_network() {
   esp_sleep_enable_timer_wakeup((uint64_t)seconds * 1000000);
   // Wake on the opposite level, avoiding an immediate wake loop while charging.
   gpio_wakeup_disable(CHARGE_PIN);
-  esp_deep_sleep_enable_gpio_wakeup(1ULL << CHARGE_PIN,
+  const auto charge_wake=esp_deep_sleep_enable_gpio_wakeup(1ULL << CHARGE_PIN,
                                     charger_present ? ESP_GPIO_WAKEUP_GPIO_HIGH
                                                     : ESP_GPIO_WAKEUP_GPIO_LOW);
   printf("TK SLEEP seconds=%u uptime_s=%llu next_measure=%llu next_send=%llu charging=%d\n",
@@ -361,6 +365,7 @@ static void stop_network() {
   gpio_reset_pin(GPIO_NUM_8);
   gpio_set_pull_mode(GPIO_NUM_8, GPIO_FLOATING);
   sensor::serial::flush();
+  configure_sleep_led(seconds, charger_present || charging() || charge_wake != ESP_OK ? 0 : led_period);
   esp_deep_sleep_start();
   __builtin_unreachable();
 }
@@ -928,7 +933,18 @@ static bool parse_config(cJSON *j, Config &c, bool local = false) {
     c.enabled = cJSON_IsTrue(en);
   return local ? sensor::valid_local_config(c) : valid_config(c);
 }
-static bool apply_server_config(const Config &candidate) {
+static bool stage_sleep_led(uint32_t version, uint32_t period) {
+  return sensor::heartbeat::stage(sleep_led,version,period,[](const auto &next) {
+    if (save_blob("sleep_led", &next, sizeof next)) return true;
+    last_error = "sleep_led_save_failed";
+    return false;
+  });
+}
+static bool apply_server_config(const Config &candidate, bool supplied, uint32_t period) {
+  // Write the feature separately, FIRST. A partial write cannot advertise a
+  // new config version; a mismatched pair fails off and sync retries it.
+  if (supplied && candidate.version >= cfg.version &&
+      !stage_sleep_led(candidate.version,period)) return false;
   return sensor::accept_config(cfg, candidate, [](const Config &c) {
     if (!save_blob("config", &c, sizeof c)) {
       last_error = "config_save_failed";
@@ -963,7 +979,9 @@ static bool finish_provision_intent(cJSON *j) {
                              setup_journal_is_current() && state.next == 1;
   next.next = state.next;
   const bool ok = sensor::finish_setup_transaction(
-      [&] { return save_blob("config", &candidate, sizeof candidate); },
+      // A different registration can reuse version 1. Never inherit its LED
+      // setting across local provisioning; the new server re-delivers it.
+      [&] { return stage_sleep_led(0,0) && save_blob("config", &candidate, sizeof candidate); },
       [&] { return persist_state(next); },
       [&] { return save_journal_binding(id, kind, empty_journal) &&
                    save_blob("provision", final_json.c_str(), final_json.size() + 1); });
@@ -1411,6 +1429,17 @@ static bool sync(sensor::Journal &journal, uint16_t mv, bool time_prepared,
     }
     auto *config_node = cJSON_GetObjectItemCaseSensitive(j, "config");
     Config candidate = cfg;
+    // No field on an older server or pre-migration row means OFF; no whole
+    // config at all means leave both the main settings and sidecar untouched.
+    const auto *led_node=cJSON_GetObjectItemCaseSensitive(config_node,"sleep_led_s");
+    uint32_t period=0;
+    if (led_node) {
+      if (!cJSON_IsNumber(led_node) || !(led_node->valuedouble==0 ||
+          led_node->valuedouble==10 || led_node->valuedouble==30)) {
+        cJSON_Delete(j); last_error="invalid_server_config"; return false;
+      }
+      period=static_cast<uint32_t>(led_node->valuedouble);
+    }
     // Missing config remains valid for older servers. A malformed supplied
     // configuration is rejected before moving the durable journal cursor.
     if (config_node && !cJSON_IsNull(config_node) &&
@@ -1439,7 +1468,7 @@ static bool sync(sensor::Journal &journal, uint16_t mv, bool time_prepared,
       cJSON_Delete(j);
       return false;
     }
-    if (!apply_server_config(candidate)) {
+    if (!apply_server_config(candidate, cJSON_IsObject(config_node), period)) {
       progress.config_failed = true;
       cJSON_Delete(j);
       return false; // The ACK is durable; retry from the updated cursor.
@@ -2365,8 +2394,8 @@ extern "C" void app_main() {
   // bare SuperMini connected for USB setup.
   g.pull_up_en = GPIO_PULLUP_ENABLE;
   gpio_config(&g);
-  gpio_set_direction(GPIO_NUM_8, GPIO_MODE_OUTPUT);
   gpio_set_level(GPIO_NUM_8, 1);
+  gpio_set_direction(GPIO_NUM_8, GPIO_MODE_OUTPUT);
   const auto wake = esp_sleep_get_wakeup_cause();
   const bool after_reset = wake == ESP_SLEEP_WAKEUP_UNDEFINED;
   const bool magic_valid = rt.magic == RTC_MAGIC;
@@ -2433,6 +2462,8 @@ extern "C" void app_main() {
   }
   if (loaded == 1) state_checkpoint.loaded(state);
   const int config_loaded = load_blob("config", &cfg, sizeof cfg);
+  if (load_blob("sleep_led", &sleep_led, sizeof sleep_led) != 1 ||
+      !sensor::heartbeat::valid_period(sleep_led.seconds)) sleep_led={};
   const bool config_ok = config_loaded >= 0 && sensor::valid_local_config(cfg);
   if (!config_ok) {
     printf("Config invalid; using defaults\n");
@@ -2899,5 +2930,8 @@ extern "C" void app_main() {
       (!usb_without_battery || rt.next_send_uptime > uptime);
   sleep_for(sensor::next_sleep_s(interval, cfg.enabled ? remaining : 0,
       wake_for_radio, rt.next_send_uptime, uptime,
-      console.repeat_delivery && !rt.charging));
+      console.repeat_delivery && !rt.charging),
+      !usb_without_battery && !rt.charging && mv >= cfg.cutoff_mv + 100 &&
+      !setup_repair_mode && cfg.enabled && config_ok
+        ? sensor::heartbeat::effective(sleep_led,cfg.version) : 0);
 }
