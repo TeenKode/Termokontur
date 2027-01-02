@@ -161,6 +161,47 @@ with tempfile.TemporaryDirectory(prefix="termokontur-ui-") as tmp:
                 local = datetime.fromtimestamp(rec["measured_at"], ZoneInfo("UTC"))
                 expect(page.locator("#sensor-records tr").first.locator("td").nth(1)).to_have_text(
                     local.strftime("%d.%m, %H:%M UTC"))
+                # Desktop legibility: exercise real rendered settings and matrix cells.
+                page.click('[data-tab="settings"]')
+                page.click('[data-settings-target="summary"]')
+                expect(page.locator(".settings-summary-grid")).to_be_visible()
+                assert page.locator(".settings-nav-caption").first.evaluate(
+                    "(el) => parseFloat(getComputedStyle(el).fontSize)") >= 12
+                assert page.locator(".settings-summary-grid").evaluate(
+                    "(el) => getComputedStyle(el).gridTemplateColumns.split(' ').length") == 3
+                page.click('[data-settings-target="appearance"]')
+                page.select_option('#tk-density', 'compact')
+                page.click('[data-tab="sensors"]')
+                expect(page.locator(".sensor-card").first).to_have_css("padding-top", "12px")
+                page.click('[data-tab="settings"]')
+                page.click('[data-settings-target="appearance"]')
+                page.select_option('#tk-density', 'wide')
+                page.click('[data-tab="sensors"]')
+                expect(page.locator(".sensor-card").first).to_have_css("padding-top", "22px")
+                page.click('[data-tab="settings"]')
+                page.click('[data-settings-target="appearance"]')
+                page.select_option('#tk-density', 'normal')
+                assert api.post('/api/readings',json={"room_id":room["id"],"value":21}).status_code==201
+                page.click('[data-tab="overview"]')
+                page.select_option('#history-period', '14')
+                expect(page.locator('.building-day.full').first).to_be_visible()
+                expect(page.locator('.building-day.empty').first).to_be_visible()
+                if not page.locator('#room-drilldown').evaluate("(el) => el.open"):
+                    page.click('#room-drilldown > summary')
+                contrast = """el => {
+                  const luminance = value => value.match(/[0-9.]+/g).slice(0,3)
+                    .map(v => Number(v)/255).map(v => v<=.04045 ? v/12.92 : ((v+.055)/1.055)**2.4)
+                    .reduce((sum,v,i) => sum+v*[.2126,.7152,.0722][i],0);
+                  let bg=el;
+                  while(bg && getComputedStyle(bg).backgroundColor === "rgba(0, 0, 0, 0)") bg=bg.parentElement;
+                  const a=luminance(getComputedStyle(el).color),b=luminance(getComputedStyle(bg).backgroundColor);
+                  return (Math.max(a,b)+.05)/(Math.min(a,b)+.05);
+                }"""
+                for theme in ("light", "dark"):
+                    page.evaluate("(v) => window.termokonturTheme.setPreference(v)",theme)
+                    for selector in (".building-day.full", ".building-day.empty", ".heatmap-guide-normal"):
+                        assert page.locator(selector).first.evaluate(contrast)>=4.5,(theme,selector)
+                assert page.evaluate('document.documentElement.scrollWidth <= innerWidth + 1')
                 assert not errors,errors
                 browser.close()
         print("Browser smoke passed: login, create/enroll, 48 records, config delivery, desktop/mobile, light/dark, no JS errors or page overflow")
